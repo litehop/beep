@@ -19,6 +19,7 @@ use hyper::Method;
 use politeia::HyperApiClient;
 use serde_json::Value;
 
+use crate::event::{NodeCondition, NodeEvents};
 use crate::reconcile::{
     self, DesiredEntries, Endpoint, EndpointPolicy, EndpointSliceView, NodeContext, Protocol,
     ServicePort, ServiceView,
@@ -1134,6 +1135,23 @@ pub fn is_resource_expired(err: &anyhow::Error) -> bool {
     format!("{err:#}").contains("410")
 }
 
+/// Whether the apiserver refused the request for lack of RBAC permission.
+fn is_forbidden(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains("HTTP 403")
+}
+
+fn observe_forbidden(events: &NodeEvents, resource_path: &str, err: &anyhow::Error) {
+    if is_forbidden(err) {
+        events.observe(
+            NodeCondition::WatchForbidden,
+            resource_path,
+            Some(&format!(
+                "the apiserver refused to list or watch {resource_path} (check this controller's ClusterRole): {err:#}"
+            )),
+        );
+    }
+}
+
 /// Whether a watch ended only because no frame arrived within the client's
 /// idle window -- routine on a quiet cluster, not a fault.
 fn is_idle_timeout(err: &anyhow::Error) -> bool {
@@ -1220,6 +1238,7 @@ pub async fn run_list_watch(
     resource_path: &str,
     mut on_event: impl FnMut(Value),
     mut on_relist: impl FnMut(Vec<Value>) -> anyhow::Result<()>,
+    events: &NodeEvents,
 ) -> anyhow::Result<()> {
     let mut backoff = INITIAL_BACKOFF;
     let mut resource_version: Option<String> = None;
@@ -1235,6 +1254,7 @@ pub async fn run_list_watch(
                 }
                 Err(e) => {
                     eprintln!("controller: list {resource_path} failed: {e:#}");
+                    observe_forbidden(events, resource_path, &e);
                     backoff = next_backoff(backoff, false);
                     tokio::time::sleep(backoff).await;
                     continue;
@@ -1262,6 +1282,7 @@ pub async fn run_list_watch(
         }
         match result {
             Ok(()) => {
+                events.observe(NodeCondition::WatchForbidden, resource_path, None);
                 // Clean EOF (apiserver closed the connection, e.g. its own
                 // watch timeout) -- resume at the same resourceVersion, no
                 // backoff needed.
@@ -1270,8 +1291,10 @@ pub async fn run_list_watch(
             Err(e) => {
                 if is_idle_timeout(&e) {
                     eprintln!("controller: INFO watch {path} idle; reconnecting: {e:#}");
+                    events.observe(NodeCondition::WatchForbidden, resource_path, None);
                 } else {
                     eprintln!("controller: WARN watch {path} failed: {e:#}");
+                    observe_forbidden(events, resource_path, &e);
                 }
                 if is_resource_expired(&e) {
                     resource_version = None;
@@ -2461,6 +2484,19 @@ mod tests {
             "a transient idle-timeout disconnect must resume at the same resourceVersion, not \
              pay for a full relist"
         );
+    }
+
+    // WatchForbidden is for an RBAC gap the operator must fix; a 500 or a
+    // reset heals itself, and an Event for it would be noise.
+    #[test]
+    fn only_http_403_is_reported_as_forbidden() {
+        assert!(is_forbidden(&anyhow::anyhow!(
+            "list /api/v1/nodes returned HTTP 403 Forbidden"
+        )));
+        assert!(!is_forbidden(&anyhow::anyhow!("watch returned HTTP 500")));
+        assert!(!is_forbidden(&anyhow::anyhow!(
+            "watch stream idle timeout after 300s"
+        )));
     }
 
     // A BOOKMARK must advance the resume point and never be handed to the

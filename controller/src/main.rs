@@ -24,7 +24,10 @@ use beep::{
 };
 use beep_controller::{
     apply::PinnedMaps,
-    event::{report_restore_failure, PodRef},
+    event::{
+        report_restore_failure, run_event_poster, NodeCondition, NodeEvents, PodRef,
+        LEASE_FAILURES_BEFORE_EVENT,
+    },
     lease::{
         confirmed_pruned_ingress, lease_name, list_leases, may_prune, renew_lease, withdraw_lease,
         LeaseTracker, PruneSuspects, LEASE_RENEW, PRUNE_JITTER_MAX,
@@ -328,11 +331,16 @@ fn apply_reconcile(
     maps: &Mutex<PinnedMaps>,
     retry: &Mutex<RetryBackoff>,
     node: &NodeContext,
+    events: &NodeEvents,
 ) {
     let desired = state.lock().unwrap().desired(node);
     warn_on_rejected_endpoints(&desired, node);
     reconcile_once(
-        || maps.lock().unwrap().apply(&desired),
+        || {
+            let result = maps.lock().unwrap().apply(&desired);
+            events.observe_front_result(&result);
+            result
+        },
         retry,
         Instant::now(),
     );
@@ -347,11 +355,12 @@ async fn run_retry_loop(
     maps: Arc<Mutex<PinnedMaps>>,
     retry: Arc<Mutex<RetryBackoff>>,
     node: NodeContext,
+    events: NodeEvents,
 ) -> anyhow::Result<()> {
     loop {
         tokio::time::sleep(RETRY_POLL).await;
         let ran = retry_tick(&retry, Instant::now(), || {
-            apply_reconcile(&state, &maps, &retry, &node)
+            apply_reconcile(&state, &maps, &retry, &node, &events)
         });
         follow_up_tick(
             ran,
@@ -360,7 +369,7 @@ async fn run_retry_loop(
                     .unwrap()
                     .previous_generations_due(Instant::now())
             },
-            || apply_reconcile(&state, &maps, &retry, &node),
+            || apply_reconcile(&state, &maps, &retry, &node, &events),
         );
     }
 }
@@ -483,15 +492,36 @@ async fn run_lease_loop(
     namespace: String,
     node_name: String,
     node_ip: IpAddr,
+    events: NodeEvents,
 ) -> anyhow::Result<()> {
+    let mut consecutive_failures = 0u32;
     loop {
         let ips = state.lock().unwrap().lease_ips(node_ip);
         let Some(ips) = ips else {
             tokio::time::sleep(RETRY_POLL).await;
             continue;
         };
-        if let Err(e) = renew_lease(&client, &namespace, &node_name, &ips).await {
-            eprintln!("controller: WARN renewing node Lease failed (will retry): {e:#}");
+        match renew_lease(&client, &namespace, &node_name, &ips).await {
+            Ok(()) => {
+                consecutive_failures = 0;
+                events.observe(NodeCondition::LeaseUnavailable, "", None);
+            }
+            Err(e) => {
+                eprintln!("controller: WARN renewing node Lease failed (will retry): {e:#}");
+                consecutive_failures += 1;
+                if consecutive_failures >= LEASE_FAILURES_BEFORE_EVENT {
+                    events.observe(
+                        NodeCondition::LeaseUnavailable,
+                        "",
+                        Some(&format!(
+                            "renewing node Lease {} in {namespace} failed {consecutive_failures} \
+                             times in a row: {e:#}. Peers will drop this node's addresses when the \
+                             Lease expires.",
+                            lease_name(&node_name)
+                        )),
+                    );
+                }
+            }
         }
         tokio::time::sleep(LEASE_RENEW).await;
     }
@@ -936,6 +966,7 @@ async fn run_controller_loop(
     maps: Arc<Mutex<PinnedMaps>>,
     node: NodeContext,
     ready_file: PathBuf,
+    events: NodeEvents,
 ) -> anyhow::Result<()> {
     let retry = Arc::new(Mutex::new(RetryBackoff::default()));
     let pending = Arc::new(Mutex::new(PublishRetry::default()));
@@ -943,11 +974,12 @@ async fn run_controller_loop(
         let state = Arc::clone(&state);
         let maps = Arc::clone(&maps);
         let retry = Arc::clone(&retry);
+        let events = events.clone();
         let client = Arc::clone(&client);
         let pending = Arc::clone(&pending);
         move |event: Value| {
             let changed = state.lock().unwrap().apply_service_event(&event);
-            apply_reconcile(&state, &maps, &retry, &node);
+            apply_reconcile(&state, &maps, &retry, &node, &events);
             for (work, key) in service_event_work(changed, &event) {
                 run_ingress_work(&client, &pending, &state, &node, work, key);
             }
@@ -957,13 +989,14 @@ async fn run_controller_loop(
         let state = Arc::clone(&state);
         let maps = Arc::clone(&maps);
         let retry = Arc::clone(&retry);
+        let events = events.clone();
         let client = Arc::clone(&client);
         let pending = Arc::clone(&pending);
         let ready_file = ready_file.clone();
         move |items: Vec<Value>| {
             let was_ready = state.lock().unwrap().ingress_decidable();
             let keys = state.lock().unwrap().replace_services(&items)?;
-            apply_reconcile(&state, &maps, &retry, &node);
+            apply_reconcile(&state, &maps, &retry, &node, &events);
             for (work, key) in services_relist_work(keys, &items) {
                 run_ingress_work(&client, &pending, &state, &node, work, key);
             }
@@ -975,11 +1008,12 @@ async fn run_controller_loop(
         let state = Arc::clone(&state);
         let maps = Arc::clone(&maps);
         let retry = Arc::clone(&retry);
+        let events = events.clone();
         let client = Arc::clone(&client);
         let pending = Arc::clone(&pending);
         move |event: Value| {
             let local_policy_key = state.lock().unwrap().apply_endpoint_slice_event(&event);
-            apply_reconcile(&state, &maps, &retry, &node);
+            apply_reconcile(&state, &maps, &retry, &node, &events);
             if let Some(key) = local_policy_key {
                 publish_ingress_for(&client, &pending, &state, &node, key);
             }
@@ -989,13 +1023,14 @@ async fn run_controller_loop(
         let state = Arc::clone(&state);
         let maps = Arc::clone(&maps);
         let retry = Arc::clone(&retry);
+        let events = events.clone();
         let client = Arc::clone(&client);
         let pending = Arc::clone(&pending);
         let ready_file = ready_file.clone();
         move |items: Vec<Value>| {
             let was_ready = state.lock().unwrap().ingress_decidable();
             state.lock().unwrap().replace_endpoint_slices(&items)?;
-            apply_reconcile(&state, &maps, &retry, &node);
+            apply_reconcile(&state, &maps, &retry, &node, &events);
             let keys = state.lock().unwrap().local_policy_service_keys();
             for key in keys {
                 publish_ingress_for(&client, &pending, &state, &node, key);
@@ -1008,12 +1043,13 @@ async fn run_controller_loop(
         let state = Arc::clone(&state);
         let maps = Arc::clone(&maps);
         let retry = Arc::clone(&retry);
+        let events = events.clone();
         let client = Arc::clone(&client);
         let pending = Arc::clone(&pending);
         move |event: Value| {
             let before = state.lock().unwrap().own_node_ips(node.node_ip);
             state.lock().unwrap().apply_node_event(&event);
-            apply_reconcile(&state, &maps, &retry, &node);
+            apply_reconcile(&state, &maps, &retry, &node, &events);
             republish_if_own_ips_changed(&client, &pending, &state, &node, &before);
         }
     };
@@ -1025,6 +1061,7 @@ async fn run_controller_loop(
         let state = Arc::clone(&state);
         let maps = Arc::clone(&maps);
         let retry = Arc::clone(&retry);
+        let events = events.clone();
         let client = Arc::clone(&client);
         let pending = Arc::clone(&pending);
         let ready_file = ready_file.clone();
@@ -1032,7 +1069,7 @@ async fn run_controller_loop(
             let was_ready = state.lock().unwrap().ingress_decidable();
             let before = state.lock().unwrap().own_node_ips(node.node_ip);
             state.lock().unwrap().replace_nodes(&items, node.node_ip)?;
-            apply_reconcile(&state, &maps, &retry, &node);
+            apply_reconcile(&state, &maps, &retry, &node, &events);
             republish_if_own_ips_changed(&client, &pending, &state, &node, &before);
             after_list(&client, &pending, &state, &node, &ready_file, was_ready);
             Ok(())
@@ -1043,15 +1080,22 @@ async fn run_controller_loop(
     // error (if any) wins here never matters at runtime -- `and` just gives
     // the whole function a single `Result` to return.
     let (services, endpoint_slices, nodes, retrier, publish_retrier) = tokio::join!(
-        run_list_watch(&client, "/api/v1/services", on_service, on_services_relist),
+        run_list_watch(
+            &client,
+            "/api/v1/services",
+            on_service,
+            on_services_relist,
+            &events
+        ),
         run_list_watch(
             &client,
             "/apis/discovery.k8s.io/v1/endpointslices",
             on_endpoint_slice,
             on_endpoint_slices_relist,
+            &events,
         ),
-        run_list_watch(&client, "/api/v1/nodes", on_node, on_nodes_relist),
-        run_retry_loop(Arc::clone(&state), maps, retry, node),
+        run_list_watch(&client, "/api/v1/nodes", on_node, on_nodes_relist, &events),
+        run_retry_loop(Arc::clone(&state), maps, retry, node, events.clone()),
         run_publish_retry_loop(Arc::clone(&client), pending, state, node),
     );
     services
@@ -1252,14 +1296,16 @@ async fn main() -> anyhow::Result<()> {
         .node_name
         .clone()
         .expect("clap requires --node-name unless --node-prep, which already returned above");
+    let (events, events_rx) = NodeEvents::new(&node_name);
     let controller = async {
-        let (watches, seed, lease, prune, sweep) = tokio::join!(
+        let (watches, seed, lease, prune, sweep, poster) = tokio::join!(
             run_controller_loop(
                 Arc::clone(&client),
                 Arc::clone(&state),
                 Arc::clone(&maps),
                 node,
                 args.ready_file.clone(),
+                events.clone(),
             ),
             run_seed_loop(
                 Arc::clone(&client),
@@ -1273,6 +1319,7 @@ async fn main() -> anyhow::Result<()> {
                 args.lease_namespace.clone(),
                 node_name.clone(),
                 node.node_ip,
+                events.clone(),
             ),
             run_prune_loop(
                 Arc::clone(&client),
@@ -1286,8 +1333,14 @@ async fn main() -> anyhow::Result<()> {
                 Duration::from_secs(args.udp_idle_sweep_secs),
                 Duration::from_secs(args.tcp_idle_sweep_secs),
             ),
+            run_event_poster(Arc::clone(&client), events_rx),
         );
-        watches.and(seed).and(lease).and(prune).and(sweep)
+        watches
+            .and(seed)
+            .and(lease)
+            .and(prune)
+            .and(sweep)
+            .and(poster)
     };
 
     // As the container's PID 1 this process ignores SIGTERM without a handler,
