@@ -448,9 +448,10 @@ fn shares_family(local: &[IpAddr], peer: &[IpAddr]) -> bool {
 }
 
 /// The Service's key when an ADDED/MODIFIED event shows a non-`LoadBalancer`
-/// Service still carrying `status.loadBalancer.ingress`: beep no longer
-/// forwards for it, so the entries this node published must be withdrawn.
-/// Reading the ingress off the event itself avoids a GET per non-LB Service.
+/// Service still carrying `status.loadBalancer.ingress` or beep's
+/// `status.conditions` entry: beep no longer forwards for it, so what this
+/// node published must be withdrawn. Reading both off the event itself avoids
+/// a GET per non-LB Service.
 pub fn stale_ingress_key(event: &Value) -> Option<ServiceKey> {
     if !matches!(event_kind(event)?, EventKind::Upsert) {
         return None;
@@ -460,7 +461,11 @@ pub fn stale_ingress_key(event: &Value) -> Option<ServiceKey> {
     let has_ingress = obj["status"]["loadBalancer"]["ingress"]
         .as_array()
         .is_some_and(|ingress| !ingress.is_empty());
-    (service_type != "LoadBalancer" && has_ingress)
+    let has_condition = obj["status"]["conditions"].as_array().is_some_and(|cs| {
+        cs.iter()
+            .any(|c| c["type"].as_str() == Some(crate::status::AFFINITY_CONDITION_TYPE))
+    });
+    (service_type != "LoadBalancer" && (has_ingress || has_condition))
         .then(|| service_key(obj))
         .flatten()
 }
@@ -1152,6 +1157,12 @@ fn observe_forbidden(events: &NodeEvents, resource_path: &str, err: &anyhow::Err
     }
 }
 
+/// A successful LIST proves the list verb is permitted again. A bare watch
+/// success does not clear it: a ClusterRole missing only `watch` would flap.
+fn list_succeeded(events: &NodeEvents, resource_path: &str) {
+    events.observe(NodeCondition::WatchForbidden, resource_path, None);
+}
+
 /// Whether a watch ended only because no frame arrived within the client's
 /// idle window -- routine on a quiet cluster, not a fault.
 fn is_idle_timeout(err: &anyhow::Error) -> bool {
@@ -1249,6 +1260,7 @@ pub async fn run_list_watch(
                 .and_then(|(items, rv)| on_relist(items).map(|()| rv))
             {
                 Ok(rv) => {
+                    list_succeeded(events, resource_path);
                     resource_version = Some(rv);
                     backoff = INITIAL_BACKOFF;
                 }
@@ -2497,6 +2509,22 @@ mod tests {
         assert!(!is_forbidden(&anyhow::anyhow!(
             "watch stream idle timeout after 300s"
         )));
+    }
+
+    // After RBAC is fixed the relist succeeds before any watch EOF; without
+    // clearing there the Warning stays unresolved on the Node.
+    #[tokio::test]
+    async fn a_successful_list_resolves_a_watch_forbidden_warning() {
+        let (events, mut rx) = NodeEvents::new("n1");
+        let err = anyhow::anyhow!("list /api/v1/services returned HTTP 403 Forbidden");
+        observe_forbidden(&events, "/api/v1/services", &err);
+        list_succeeded(&events, "/api/v1/services");
+        let (_, warn) = rx.try_recv().expect("the Warning is posted");
+        assert_eq!(warn["type"], "Warning");
+        let (_, ok) = rx
+            .try_recv()
+            .expect("the list success must post the recovery");
+        assert_eq!(ok["type"], "Normal");
     }
 
     // A BOOKMARK must advance the resume point and never be handed to the
@@ -4482,6 +4510,22 @@ mod tests {
                 "a {service_type} Service still carrying a beep ingress must be cleared"
             );
         }
+    }
+
+    // A Service that lost its ingress but kept the timeout condition would
+    // otherwise advertise a warning for a Service beep no longer fronts.
+    #[test]
+    fn non_load_balancer_service_with_only_the_timeout_condition_is_flagged_for_clearing() {
+        let mut obj = svc_with_type_and_ingress("ClusterIP", &[]);
+        obj["status"]["conditions"] = serde_json::json!([
+            {"type": "Other", "status": "True"},
+            {"type": crate::status::AFFINITY_CONDITION_TYPE, "status": "True"},
+        ]);
+        let event = serde_json::json!({"type": "MODIFIED", "object": obj});
+        assert!(
+            stale_ingress_key(&event).is_some(),
+            "the condition must be cleared even when status.loadBalancer.ingress is empty"
+        );
     }
 
     // Clearing a Service that never had an ingress, still is a LoadBalancer,

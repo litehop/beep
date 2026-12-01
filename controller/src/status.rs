@@ -202,6 +202,27 @@ impl std::fmt::Display for ServiceGone {
 
 impl std::error::Error for ServiceGone {}
 
+/// The merge-patch body for `/status`: only the parts that changed, so an
+/// untouched `status.conditions` (merge patch replaces the whole list) is
+/// never overwritten.
+fn status_patch(
+    resource_version: &str,
+    ingress: Option<Vec<Value>>,
+    conditions: Option<Vec<Value>>,
+) -> Value {
+    let mut status = serde_json::Map::new();
+    if let Some(ingress) = ingress {
+        status.insert("loadBalancer".into(), json!({"ingress": ingress}));
+    }
+    if let Some(conditions) = conditions {
+        status.insert("conditions".into(), json!(conditions));
+    }
+    json!({
+        "metadata": {"resourceVersion": resource_version},
+        "status": status,
+    })
+}
+
 /// The get-modify-patch loop shared by every writer of the atomic ingress
 /// list: `compute` maps the live list to the corrected one, or `None` to skip
 /// the ingress part of the PATCH. `fronted` also reconciles the affinity
@@ -254,17 +275,7 @@ pub async fn update_ingress(
         // patch, same as a PUT: a resourceVersion that no longer matches the
         // live object (another node's PATCH landed first) is rejected with
         // 409 Conflict rather than silently applied over a stale read.
-        let mut status_patch = serde_json::Map::new();
-        if let Some(ingress) = new_ingress {
-            status_patch.insert("loadBalancer".into(), json!({"ingress": ingress}));
-        }
-        if let Some(conditions) = new_conditions {
-            status_patch.insert("conditions".into(), json!(conditions));
-        }
-        let patch = json!({
-            "metadata": {"resourceVersion": resource_version},
-            "status": status_patch,
-        });
+        let patch = status_patch(resource_version, new_ingress, new_conditions);
         let (status, resp_body) = client
             .request_with_content_type(
                 Method::PATCH,
@@ -291,6 +302,34 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
+
+    // Merge patch replaces `status.conditions` wholesale, so an ingress-only
+    // update must not carry it or it would wipe other writers' conditions.
+    #[test]
+    fn ingress_only_patch_omits_conditions() {
+        let patch = status_patch("7", Some(vec![json!({"ip": "10.0.0.5"})]), None);
+        assert_eq!(patch["metadata"]["resourceVersion"], "7");
+        assert!(patch["status"].get("conditions").is_none());
+        assert_eq!(
+            patch["status"]["loadBalancer"]["ingress"][0]["ip"],
+            "10.0.0.5"
+        );
+    }
+
+    // Both parts in one body keeps the update atomic under one resourceVersion.
+    #[test]
+    fn patch_carries_ingress_and_conditions_together() {
+        let patch = status_patch(
+            "7",
+            Some(vec![json!({"ip": "10.0.0.5"})]),
+            Some(vec![json!({"type": "T"})]),
+        );
+        assert_eq!(
+            patch["status"]["loadBalancer"]["ingress"][0]["ip"],
+            "10.0.0.5"
+        );
+        assert_eq!(patch["status"]["conditions"][0]["type"], "T");
+    }
 
     // Without a backoff, N nodes racing to add their own entry to the same
     // Service would retry a 409 Conflict back-to-back -- each attempt lands

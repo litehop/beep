@@ -244,6 +244,13 @@ impl ConditionTracker {
     fn forget(&mut self, condition: NodeCondition, scope: &str) {
         self.warned.remove(&(condition, scope.to_owned()));
     }
+
+    /// Re-arms a Warning whose recovery post was dropped, so the next clear
+    /// observation posts the recovery again instead of leaving the Warning
+    /// unresolved.
+    fn restore(&mut self, condition: NodeCondition, scope: &str, now: Instant) {
+        self.warned.insert((condition, scope.to_owned()), now);
+    }
 }
 
 fn node_condition_event(
@@ -327,8 +334,10 @@ impl NodeEvents {
                 "controller: WARN Event queue full or closed; dropping {} Event",
                 condition.reason()
             );
-            if transition == Transition::Warn {
-                self.tracker.lock().unwrap().forget(condition, scope);
+            let mut tracker = self.tracker.lock().unwrap();
+            match transition {
+                Transition::Warn => tracker.forget(condition, scope),
+                Transition::Recovered => tracker.restore(condition, scope, Instant::now()),
             }
         }
     }
@@ -618,6 +627,27 @@ mod tests {
             .try_recv()
             .expect("the dropped Warning must be re-queued");
         assert_eq!(body["message"], "again");
+    }
+
+    // A dropped recovery must be retried, or the Warning stays unresolved in
+    // `kubectl describe node` after the problem is fixed.
+    #[tokio::test]
+    async fn a_dropped_recovery_is_retried_on_the_next_clear_observation() {
+        let (events, mut rx) = NodeEvents::new("n1");
+        events.observe(C, "", Some("down"));
+        for _ in 0..QUEUE_CAPACITY {
+            events.observe(NodeCondition::LeaseUnavailable, "", Some("x"));
+            events.observe(NodeCondition::LeaseUnavailable, "", None);
+        }
+        // The queue is full; this recovery is dropped.
+        events.observe(C, "", None);
+        while rx.try_recv().is_ok() {}
+        events.observe(C, "", None);
+        let (_, body) = rx
+            .try_recv()
+            .expect("the dropped recovery must be re-queued");
+        assert_eq!(body["type"], "Normal");
+        assert_eq!(body["reason"], format!("{}Resolved", C.reason()));
     }
 
     #[test]
