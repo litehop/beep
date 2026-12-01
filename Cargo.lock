@@ -726,8 +726,8 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "politeia"
-version = "0.3.2"
-source = "git+https://github.com/litehop/politeia?tag=v0.3.2#ad8fecedd0fcd3d5164fff226e838fa027f53278"
+version = "0.4.0"
+source = "git+https://github.com/litehop/politeia?tag=v0.4.0#0c4e69e588d12440627e2f870cdd6851693e3e23"
 dependencies = [
  "anyhow",
  "base64",

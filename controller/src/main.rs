@@ -1128,11 +1128,7 @@ async fn main() -> anyhow::Result<()> {
             let creds = parse_kubeconfig(path).context("parsing kubeconfig")?;
             let connector =
                 build_tls_connector(&creds).context("building TLS connector from kubeconfig")?;
-            HyperApiClient {
-                server: creds.server,
-                connector: connector.into(),
-                bearer: None,
-            }
+            HyperApiClient::new(creds.server, connector.into(), None)
         }
         ClientSource::InCluster => {
             in_cluster_client().context("building in-cluster ServiceAccount client")?
