@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Kubernetes Events on the Node (namespace `default`, no RBAC change) for
+  `FrontMapCapacity`, `FrontMapOutOfMemory`, `LeaseUnavailable` and
+  `WatchForbidden`. Each posts one Warning when the fault starts, repeats it
+  every 30 minutes while it persists, and posts a Normal `<Reason>Resolved`
+  when it clears. See them with `kubectl describe node` or
+  `kubectl get events -n default`.
+- A `type=LoadBalancer` Service with `sessionAffinity: ClientIP` and a
+  non-default `sessionAffinityConfig.clientIP.timeoutSeconds` (not 10800) now
+  carries a `beep.litehop.io/SessionAffinityTimeoutIgnored` entry in
+  `status.conditions`: beep pins a client IP to one endpoint with no idle
+  timeout and ignores `timeoutSeconds`.
+
 ### Changed
 
 - `deploy/README.md` "MTU requirement": pod MTU must be at most the underlay

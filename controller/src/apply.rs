@@ -262,21 +262,47 @@ impl PinnedMaps {
 /// within about 3 s of the commit.
 const PREVIOUS_GENERATION_GRACE: Duration = Duration::from_secs(2);
 
+/// The front writes that failed in one pass, typed so the reconcile caller can
+/// classify them (`event::front_map_observations`).
+#[derive(Debug)]
+pub struct FrontWritesFailed {
+    /// Each failure's kind and its per-front log line.
+    pub failures: Vec<(FailureKind, String)>,
+    /// Cap-flag remedy, non-empty only when a `Capacity` failure is present.
+    pub advice: String,
+}
+
+impl std::fmt::Display for FrontWritesFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} front write(s) failed -- see per-front errors above{}",
+            self.failures.len(),
+            self.advice
+        )
+    }
+}
+
+impl std::error::Error for FrontWritesFailed {}
+
 fn report_front_failures(failures: &[(LbFrontKey, FrontFailure)]) -> anyhow::Result<()> {
+    let mut lines = Vec::new();
     for (front, failure) in failures {
-        eprintln!(
-            "controller: front {} {}",
+        let line = format!(
+            "front {} {}",
             describe_lb_front_key(front),
             front_failure_line(failure)
         );
+        eprintln!("controller: {line}");
+        lines.push((failure.kind, line));
     }
     if !failures.is_empty() {
         let kinds: Vec<FailureKind> = failures.iter().map(|(_, f)| f.kind).collect();
-        anyhow::bail!(
-            "{} front write(s) failed -- see per-front errors above{}",
-            failures.len(),
-            front_failure_advice(&kinds)
-        );
+        return Err(FrontWritesFailed {
+            failures: lines,
+            advice: front_failure_advice(&kinds),
+        }
+        .into());
     }
     Ok(())
 }

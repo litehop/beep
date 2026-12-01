@@ -82,6 +82,71 @@ pub fn merged_ingress(
     changed.then_some(merged)
 }
 
+/// `status.conditions` type reporting that `timeoutSeconds` is ignored.
+pub const AFFINITY_CONDITION_TYPE: &str = "beep.litehop.io/SessionAffinityTimeoutIgnored";
+
+/// The apiserver's default `sessionAffinityConfig.clientIP.timeoutSeconds`,
+/// filled into every ClientIP Service, so it carries no user intent.
+const DEFAULT_CLIENT_IP_TIMEOUT_SECONDS: i64 = 10800;
+
+/// Whether `obj` asks for a ClientIP `timeoutSeconds` beep cannot honour
+/// (beep pins a client IP to an endpoint with no idle timer).
+fn affinity_timeout_ignored(obj: &Value) -> Option<i64> {
+    if obj["spec"]["sessionAffinity"].as_str() != Some("ClientIP") {
+        return None;
+    }
+    obj["spec"]["sessionAffinityConfig"]["clientIP"]["timeoutSeconds"]
+        .as_i64()
+        .filter(|t| *t != DEFAULT_CLIENT_IP_TIMEOUT_SECONDS)
+}
+
+/// The corrected `status.conditions` list, or `None` if already correct.
+/// The merge patch replaces the whole list, so every entry of another writer
+/// is carried over. The condition is present only while `fronted` (this node
+/// fronts the Service) and the Service sets a non-default ClientIP
+/// `timeoutSeconds`. `lastTransitionTime` moves only when the entry appears.
+pub fn merged_conditions(obj: &Value, fronted: bool, now: &str) -> Option<Vec<Value>> {
+    let existing = obj["status"]["conditions"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let is_ours = |c: &Value| c["type"].as_str() == Some(AFFINITY_CONDITION_TYPE);
+    let current = existing.iter().find(|c| is_ours(c));
+    let timeout = fronted.then(|| affinity_timeout_ignored(obj)).flatten();
+
+    let Some(timeout) = timeout else {
+        return current.map(|_| existing.iter().filter(|c| !is_ours(c)).cloned().collect());
+    };
+    let wanted = json!({
+        "type": AFFINITY_CONDITION_TYPE,
+        "status": "True",
+        "reason": "TimeoutSecondsNotSupported",
+        "message": format!(
+            "beep pins a client IP to one endpoint with no idle timeout; \
+             sessionAffinityConfig.clientIP.timeoutSeconds={timeout} is ignored"
+        ),
+        "observedGeneration": obj["metadata"]["generation"],
+        "lastTransitionTime": current
+            .map_or(json!(now), |c| c["lastTransitionTime"].clone()),
+    });
+    match current {
+        Some(c) if *c == wanted => None,
+        Some(_) => Some(
+            existing
+                .iter()
+                .map(|c| {
+                    if is_ours(c) {
+                        wanted.clone()
+                    } else {
+                        c.clone()
+                    }
+                })
+                .collect(),
+        ),
+        None => Some(existing.iter().cloned().chain([wanted]).collect()),
+    }
+}
+
 /// Bounds the get-modify-patch loop against a persistently contended Service
 /// (e.g. every node in a large DaemonSet racing to add its own entry at
 /// once) -- an unbounded retry would let one hot Service wedge this node's
@@ -113,10 +178,15 @@ pub async fn ensure_node_ingress(
     name: &str,
     own_ips: &[IpAddr],
     desired_ips: &[IpAddr],
+    fronted: bool,
 ) -> anyhow::Result<()> {
-    update_ingress(client, namespace, name, |existing| {
-        merged_ingress(existing, own_ips, desired_ips)
-    })
+    update_ingress(
+        client,
+        namespace,
+        name,
+        |existing| merged_ingress(existing, own_ips, desired_ips),
+        Some(fronted),
+    )
     .await
 }
 
@@ -132,14 +202,38 @@ impl std::fmt::Display for ServiceGone {
 
 impl std::error::Error for ServiceGone {}
 
+/// The merge-patch body for `/status`: only the parts that changed, so an
+/// untouched `status.conditions` (merge patch replaces the whole list) is
+/// never overwritten.
+fn status_patch(
+    resource_version: &str,
+    ingress: Option<Vec<Value>>,
+    conditions: Option<Vec<Value>>,
+) -> Value {
+    let mut status = serde_json::Map::new();
+    if let Some(ingress) = ingress {
+        status.insert("loadBalancer".into(), json!({"ingress": ingress}));
+    }
+    if let Some(conditions) = conditions {
+        status.insert("conditions".into(), json!(conditions));
+    }
+    json!({
+        "metadata": {"resourceVersion": resource_version},
+        "status": status,
+    })
+}
+
 /// The get-modify-patch loop shared by every writer of the atomic ingress
 /// list: `compute` maps the live list to the corrected one, or `None` to skip
-/// the PATCH.
+/// the ingress part of the PATCH. `fronted` also reconciles the affinity
+/// condition (`merged_conditions`) in the same PATCH; `None` leaves
+/// `status.conditions` alone. No PATCH is sent when neither part changes.
 pub async fn update_ingress(
     client: &HyperApiClient,
     namespace: &str,
     name: &str,
     compute: impl Fn(&[Value]) -> Option<Vec<Value>>,
+    fronted: Option<bool>,
 ) -> anyhow::Result<()> {
     let get_path = format!("/api/v1/namespaces/{namespace}/services/{name}");
     let status_path = format!("{get_path}/status");
@@ -164,19 +258,24 @@ pub async fn update_ingress(
             .cloned()
             .unwrap_or_default();
 
-        let Some(new_ingress) = compute(&existing) else {
+        let new_ingress = compute(&existing);
+        let new_conditions = fronted.and_then(|f| {
+            merged_conditions(
+                &obj,
+                f,
+                &crate::lease::micro_time(std::time::SystemTime::now()),
+            )
+        });
+        if new_ingress.is_none() && new_conditions.is_none() {
             return Ok(());
-        };
+        }
 
         // Including `metadata.resourceVersion` in a JSON merge patch body
         // gives the apiserver's own optimistic-concurrency check on this
         // patch, same as a PUT: a resourceVersion that no longer matches the
         // live object (another node's PATCH landed first) is rejected with
         // 409 Conflict rather than silently applied over a stale read.
-        let patch = json!({
-            "metadata": {"resourceVersion": resource_version},
-            "status": {"loadBalancer": {"ingress": new_ingress}},
-        });
+        let patch = status_patch(resource_version, new_ingress, new_conditions);
         let (status, resp_body) = client
             .request_with_content_type(
                 Method::PATCH,
@@ -203,6 +302,34 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
+
+    // Merge patch replaces `status.conditions` wholesale, so an ingress-only
+    // update must not carry it or it would wipe other writers' conditions.
+    #[test]
+    fn ingress_only_patch_omits_conditions() {
+        let patch = status_patch("7", Some(vec![json!({"ip": "10.0.0.5"})]), None);
+        assert_eq!(patch["metadata"]["resourceVersion"], "7");
+        assert!(patch["status"].get("conditions").is_none());
+        assert_eq!(
+            patch["status"]["loadBalancer"]["ingress"][0]["ip"],
+            "10.0.0.5"
+        );
+    }
+
+    // Both parts in one body keeps the update atomic under one resourceVersion.
+    #[test]
+    fn patch_carries_ingress_and_conditions_together() {
+        let patch = status_patch(
+            "7",
+            Some(vec![json!({"ip": "10.0.0.5"})]),
+            Some(vec![json!({"type": "T"})]),
+        );
+        assert_eq!(
+            patch["status"]["loadBalancer"]["ingress"][0]["ip"],
+            "10.0.0.5"
+        );
+        assert_eq!(patch["status"]["conditions"][0]["type"], "T");
+    }
 
     // Without a backoff, N nodes racing to add their own entry to the same
     // Service would retry a 409 Conflict back-to-back -- each attempt lands
@@ -392,6 +519,106 @@ mod tests {
             merged,
             vec![other_node, json!({"ip": "203.0.113.5"})],
             "only the ExternalIP of this node may remain, alongside the other node's entry"
+        );
+    }
+
+    fn svc(affinity: &str, timeout: Option<i64>, conditions: Value) -> Value {
+        let mut spec = json!({"sessionAffinity": affinity});
+        if let Some(t) = timeout {
+            spec["sessionAffinityConfig"] = json!({"clientIP": {"timeoutSeconds": t}});
+        }
+        json!({
+            "metadata": {"generation": 3},
+            "spec": spec,
+            "status": {"conditions": conditions},
+        })
+    }
+
+    fn ours(msg_timeout: i64, time: &str) -> Value {
+        json!({
+            "type": AFFINITY_CONDITION_TYPE,
+            "status": "True",
+            "reason": "TimeoutSecondsNotSupported",
+            "message": format!(
+                "beep pins a client IP to one endpoint with no idle timeout; \
+                 sessionAffinityConfig.clientIP.timeoutSeconds={msg_timeout} is ignored"
+            ),
+            "observedGeneration": 3,
+            "lastTransitionTime": time,
+        })
+    }
+
+    // A user who sets timeoutSeconds expects idle release; without the
+    // condition nothing on the Service tells them beep silently ignores it.
+    #[test]
+    fn non_default_client_ip_timeout_sets_the_condition() {
+        let obj = svc("ClientIP", Some(60), json!([]));
+        assert_eq!(
+            merged_conditions(&obj, true, "T1"),
+            Some(vec![ours(60, "T1")])
+        );
+    }
+
+    // The apiserver fills 10800 into every ClientIP Service, so flagging it
+    // would put a false warning on every affinity Service.
+    #[test]
+    fn default_timeout_is_not_flagged() {
+        let obj = svc("ClientIP", Some(10800), json!([]));
+        assert_eq!(merged_conditions(&obj, true, "T1"), None);
+    }
+
+    // A stale timeoutSeconds under sessionAffinity=None is not in effect, so
+    // reporting it as ignored would mislead.
+    #[test]
+    fn timeout_without_client_ip_affinity_is_not_flagged() {
+        let obj = svc("None", Some(60), json!([]));
+        assert_eq!(merged_conditions(&obj, true, "T1"), None);
+    }
+
+    // A Service edited back to the default (or off ClientIP) must lose the
+    // warning, or users keep chasing a limitation that no longer applies.
+    #[test]
+    fn condition_is_cleared_when_no_longer_applicable() {
+        let obj = svc("ClientIP", Some(10800), json!([ours(60, "T1")]));
+        assert_eq!(merged_conditions(&obj, true, "T2"), Some(vec![]));
+    }
+
+    // A Service that left LoadBalancer is no longer fronted by beep.
+    #[test]
+    fn condition_is_cleared_when_service_is_no_longer_fronted() {
+        let obj = svc("ClientIP", Some(60), json!([ours(60, "T1")]));
+        assert_eq!(merged_conditions(&obj, false, "T2"), Some(vec![]));
+    }
+
+    // The merge patch replaces the whole list; dropping another writer's
+    // condition would silently erase its status.
+    #[test]
+    fn other_writers_conditions_are_preserved() {
+        let foreign = json!({"type": "LoadBalancerPortsError", "status": "True"});
+        let obj = svc("ClientIP", Some(60), json!([foreign.clone()]));
+        assert_eq!(
+            merged_conditions(&obj, true, "T1"),
+            Some(vec![foreign.clone(), ours(60, "T1")])
+        );
+        let obj = svc(
+            "ClientIP",
+            Some(10800),
+            json!([foreign.clone(), ours(60, "T1")]),
+        );
+        assert_eq!(merged_conditions(&obj, true, "T2"), Some(vec![foreign]));
+    }
+
+    // All K nodes reconcile the same Service; an already-correct condition
+    // must not be re-patched, and a changed timeout must not reset the
+    // transition time (it only moves when the condition appears).
+    #[test]
+    fn up_to_date_is_a_noop_and_message_change_keeps_transition_time() {
+        let obj = svc("ClientIP", Some(60), json!([ours(60, "T1")]));
+        assert_eq!(merged_conditions(&obj, true, "T2"), None);
+        let obj = svc("ClientIP", Some(120), json!([ours(60, "T1")]));
+        assert_eq!(
+            merged_conditions(&obj, true, "T2"),
+            Some(vec![ours(120, "T1")])
         );
     }
 

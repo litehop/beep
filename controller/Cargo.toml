@@ -21,7 +21,7 @@ dhat = { version = "0.3", optional = true }
 hyper = "1"
 libc = "0.2"
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "macros", "time", "signal"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "signal", "sync"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
