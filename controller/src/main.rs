@@ -527,14 +527,20 @@ async fn run_prune_loop(
         }
         let keys = state.lock().unwrap().service_keys();
         for key in keys {
-            let result = update_ingress(&client, &key.namespace, &key.name, |existing| {
-                confirmed_pruned_ingress(
-                    existing,
-                    tracker.leases(),
-                    now,
-                    &mut suspects.lock().unwrap(),
-                )
-            })
+            let result = update_ingress(
+                &client,
+                &key.namespace,
+                &key.name,
+                |existing| {
+                    confirmed_pruned_ingress(
+                        existing,
+                        tracker.leases(),
+                        now,
+                        &mut suspects.lock().unwrap(),
+                    )
+                },
+                None,
+            )
             .await;
             if let Err(e) = result {
                 eprintln!(
@@ -607,8 +613,15 @@ fn publish_ingress(
     let client = Arc::clone(client);
     let pending = Arc::clone(pending);
     tokio::spawn(async move {
-        let result =
-            ensure_node_ingress(&client, &key.namespace, &key.name, &own_ips, &desired_ips).await;
+        let result = ensure_node_ingress(
+            &client,
+            &key.namespace,
+            &key.name,
+            &own_ips,
+            &desired_ips,
+            !clear,
+        )
+        .await;
         if let Err(e) = &result {
             eprintln!(
                 "controller: publishing status.loadBalancer.ingress for {}/{} failed (will retry): {e:#}",
