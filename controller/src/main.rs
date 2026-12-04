@@ -34,10 +34,10 @@ use beep_controller::{
     },
     reconcile::{DesiredEntries, IpCidr, Ipv4Cidr, Ipv6Cidr, NodeContext, PodCidrs},
     seed::{converge_seed, load_or_create_seed, read_config_parity, write_config_parity},
-    status::{ensure_node_ingress, update_ingress, ServiceGone},
+    status::{ensure_node_ingress, update_ingress, ConditionSync, Notice, ServiceGone},
     watch::{
-        deleted_service_key, run_list_watch, stale_ingress_key, stale_ingress_keys, ServiceKey,
-        WatchState,
+        deleted_service_key, run_list_watch, stale_ingress_key, stale_ingress_keys, PortOwners,
+        ServiceKey, WatchState,
     },
 };
 use clap::Parser;
@@ -140,6 +140,13 @@ struct Args {
 
     #[arg(long, env = "POD_UID")]
     pod_uid: Option<String>,
+
+    /// Ports no Service may front on a node address: a front shadows the
+    /// host's own listener on that port. A Service port in this list gets a
+    /// condition and an Event instead. Pass `0` to disable. Must be the same
+    /// on every node.
+    #[arg(long, value_delimiter = ',', default_value = "22,6443,10250")]
+    reserved_ports: Vec<u16>,
 
     /// Namespace for the per-node Leases; must be the namespace
     /// `deploy/base/rbac.yaml` grants Lease access in.
@@ -638,18 +645,24 @@ fn publish_ingress(
     key: ServiceKey,
     own_ips: Vec<IpAddr>,
     desired_ips: Vec<IpAddr>,
+    conditions: (Vec<Notice>, String),
     clear: bool,
 ) {
     let client = Arc::clone(client);
     let pending = Arc::clone(pending);
     tokio::spawn(async move {
+        let (notices, node_name) = conditions;
         let result = ensure_node_ingress(
             &client,
             &key.namespace,
             &key.name,
             &own_ips,
             &desired_ips,
-            !clear,
+            ConditionSync {
+                fronted: !clear,
+                notices: &notices,
+                node: &node_name,
+            },
         )
         .await;
         if let Err(e) = &result {
@@ -682,7 +695,7 @@ fn publish_ingress_for(
     node: &NodeContext,
     key: ServiceKey,
 ) {
-    let (own_ips, desired_ips) = {
+    let (own_ips, desired_ips, conditions) = {
         let state = state.lock().unwrap();
         if !state.ingress_decidable() {
             return;
@@ -690,9 +703,18 @@ fn publish_ingress_for(
         (
             state.own_node_ips(node.node_ip),
             state.ips_to_publish(&key, node.node_ip),
+            (state.notices(&key), state.node_name.clone()),
         )
     };
-    publish_ingress(client, pending, key, own_ips, desired_ips, false);
+    publish_ingress(
+        client,
+        pending,
+        key,
+        own_ips,
+        desired_ips,
+        conditions,
+        false,
+    );
 }
 
 /// Withdraws this node's own entries from `key`'s ingress: a Service that left
@@ -709,7 +731,15 @@ fn clear_ingress_for(
         pending.lock().unwrap().defer_clear(&key);
         return;
     };
-    publish_ingress(client, pending, key, own_ips, Vec::new(), true);
+    publish_ingress(
+        client,
+        pending,
+        key,
+        own_ips,
+        Vec::new(),
+        (Vec::new(), String::new()),
+        true,
+    );
 }
 
 /// The addresses a clear must withdraw, or `None` while they are not yet
@@ -745,6 +775,22 @@ fn service_event_work(
         .chain(stale_ingress_key(event).map(|key| (IngressWork::Clear, key)))
         .chain(deleted_service_key(event).map(|key| (IngressWork::Forget, key)))
         .collect()
+}
+
+/// The other Services whose port ownership an event changed (a loser promoted
+/// when the older Service went away, or demoted by a newly created one), whose
+/// ingress and conditions need re-asserting. `changed` is already republished.
+fn ports_affected(
+    state: &Mutex<WatchState>,
+    owners_before: &PortOwners,
+    changed: Option<&ServiceKey>,
+) -> Vec<ServiceKey> {
+    let mut keys = state
+        .lock()
+        .unwrap()
+        .services_with_changed_ports(owners_before);
+    keys.retain(|key| Some(key) != changed);
+    keys
 }
 
 /// `service_event_work` over a complete Service LIST.
@@ -978,9 +1024,14 @@ async fn run_controller_loop(
         let client = Arc::clone(&client);
         let pending = Arc::clone(&pending);
         move |event: Value| {
+            let owners_before = state.lock().unwrap().port_owners();
             let changed = state.lock().unwrap().apply_service_event(&event);
+            let promoted = ports_affected(&state, &owners_before, changed.as_ref());
             apply_reconcile(&state, &maps, &retry, &node, &events);
-            for (work, key) in service_event_work(changed, &event) {
+            let work = service_event_work(changed, &event)
+                .into_iter()
+                .chain(promoted.into_iter().map(|key| (IngressWork::Publish, key)));
+            for (work, key) in work {
                 run_ingress_work(&client, &pending, &state, &node, work, key);
             }
         }
@@ -1285,17 +1336,20 @@ async fn main() -> anyhow::Result<()> {
             .expect("clap requires --node-ip unless --node-prep, which already returned above"),
         pod_cidr: PodCidrs::new(args.pod_cidr).map_err(anyhow::Error::msg)?,
     };
-    let state = Arc::new(Mutex::new(WatchState::default()));
+    let node_name = args
+        .node_name
+        .clone()
+        .expect("clap requires --node-name unless --node-prep, which already returned above");
+    let state = Arc::new(Mutex::new(WatchState::for_node(
+        node_name.clone(),
+        args.reserved_ports.clone(),
+    )));
     let maps = Arc::new(Mutex::new(
         PinnedMaps::open(&args.pin_dir).context("opening pinned dataplane maps")?,
     ));
 
     eprintln!("all 3 hooks attached; watching Service/EndpointSlice/Node");
 
-    let node_name = args
-        .node_name
-        .clone()
-        .expect("clap requires --node-name unless --node-prep, which already returned above");
     let (events, events_rx) = NodeEvents::new(&node_name);
     let controller = async {
         let (watches, seed, lease, prune, sweep, poster) = tokio::join!(
@@ -1667,6 +1721,18 @@ mod tests {
         let args = Args::try_parse_from(REQUIRED).unwrap();
         assert_eq!(args.node_allow_max_entries, 32);
         assert_eq!(args.pod_targets_max_entries, 128);
+    }
+
+    // A front on a node address shadows the host's listener on that port;
+    // fronting sshd, the apiserver or the kubelet locks operators out.
+    #[test]
+    fn reserved_ports_default_to_ssh_apiserver_and_kubelet_and_are_overridable() {
+        let args = Args::try_parse_from(REQUIRED).unwrap();
+        assert_eq!(args.reserved_ports, vec![22, 6443, 10250]);
+        let mut argv = REQUIRED.to_vec();
+        argv.push("--reserved-ports=22,2379");
+        let args = Args::try_parse_from(argv).unwrap();
+        assert_eq!(args.reserved_ports, vec![22, 2379]);
     }
 
     #[test]

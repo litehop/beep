@@ -21,6 +21,10 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["list", "watch", "get"]
+  # Warning Events on Services, which live in any namespace.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create"]
 ---
 # Cluster-wide flow-hash seed Secret: the first controller to start creates
 # it, the rest read it. `create` cannot be limited by resourceNames (the

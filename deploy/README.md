@@ -354,9 +354,9 @@ Each node's controller derives a front's endpoints from the Service spec
   upstream Local semantics:** a node without a usable local pod forwards to
   every ready, non-terminating endpoint cluster-wide over Geneve (client IP
   preserved) instead of dropping, so a client still holding a node's address
-  after the pod moved is served. The front is count 0 (silent drop) only when
-  no pod is ready anywhere; a remote serving-but-terminating pod keeps the
-  Service published but is not a fallback target. It ignores
+  after the pod moved is served. With no ready pod anywhere it uses
+  serving-but-terminating pods cluster-wide; the front is count 0 (silent
+  drop) only when none is serving either. It ignores
   `spec.trafficDistribution`. Once any node has a usable pod, a node without
   one removes its own address from `status.loadBalancer.ingress`. While no
   node has a usable pod (per address family), every node stays listed
@@ -367,6 +367,10 @@ Each node's controller derives a front's endpoints from the Service spec
   beep has no zone model, so the latter two behave as `PreferSameNode`.
 - No `trafficDistribution`, or an unknown value (logged as a WARN), spreads
   uniformly over all ready endpoints, and every node is listed in `ingress`.
+- Like kube-proxy, every policy falls back to serving-but-terminating
+  endpoints when no endpoint is ready, so a single-replica rollout keeps
+  accepting new connections. While any endpoint is ready, terminating ones
+  get no new flows.
 
 Switching policy does not evict pinned flows; they drain naturally. Pins are
 swept only when their backend pod leaves every EndpointSlice or its IP is
@@ -386,8 +390,47 @@ There is no affinity table, so the semantics are weaker than kube-proxy's:
   endpoints, so a client reaching different nodes can land on different pods.
   kube-proxy's affinity is likewise per node.
 - `spec.sessionAffinityConfig.clientIP.timeoutSeconds` is not honoured; a
-  client is not released after an idle period. No
-  Event or Service condition reports this.
+  client is not released after an idle period. A non-default value sets the
+  Service condition `beep.litehop.io/SessionAffinityTimeoutIgnored` and posts a
+  Warning Event.
+
+### Port ownership
+
+A front is `node address : port : protocol`, shared by every `LoadBalancer`
+Service, so a port and protocol can be fronted by one Service per address
+family. When several Services claim the same one, the oldest wins on every
+node: by `metadata.creationTimestamp`, ties by namespace then name. Each
+other Service:
+
+- gets no front for that port,
+- does not publish this node's address in `status.loadBalancer.ingress` unless
+  one of its other ports is fronted,
+- carries the condition `beep.litehop.io/PortNotFronted`, naming the port and
+  the owning Service, and a Warning Event with reason `PortNotFronted`.
+
+A Service with several ports loses only the clashing port; its other ports stay
+fronted and its address stays published, since ingress is per address, not per
+port. When the owner is deleted, the next oldest Service takes the port.
+
+`--reserved-ports` (default `22,6443,10250`, comma separated, `0` disables)
+lists ports that are never fronted: a front on a node address shadows the
+host's own listener on that port (sshd, kube-apiserver, kubelet). A Service
+port in the list is reported like a clash. Set the flag identically on every
+node.
+
+### Not supported
+
+beep does not forward these parts of a Service, and reports each on the
+Service: the condition
+`beep.litehop.io/UnsupportedSpecIgnored` names what is dropped and a Warning
+Event with reason `UnsupportedSpec` is posted when it appears or changes. Both
+clear once the Service no longer carries the content.
+
+- SCTP ports. Only TCP and UDP are fronted; other ports of the same Service
+  keep working.
+- EndpointSlice endpoints without a `nodeName` (a Service with no selector
+  backed by hand-written Endpoints or EndpointSlices pointing at external
+  addresses). Only pod backends on cluster nodes are load balanced.
 
 ## Security & underlay assumptions
 
