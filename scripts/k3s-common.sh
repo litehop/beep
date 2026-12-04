@@ -311,6 +311,8 @@ k3s_deploy_controller_daemonset() { # k3s_deploy_controller_daemonset <repo-root
     if [ "$deployed_image" != "$image" ]; then
       echo "FAIL: image override did not apply -- deployed image is '$deployed_image', expected '$image' (deploy/base/daemonset.yaml's hardcoded image line may have drifted from k3s_deploy_controller_daemonset's sed pattern)" >&2
       controller_deploy_failed=1
+    else
+      echo "RC-IMAGE: $deployed_image"
     fi
   else
     kube apply -f - < "$repo_root/deploy/base/daemonset.yaml"
