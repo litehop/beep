@@ -33,6 +33,8 @@ k3s_seed_lan_v6() { # k3s_seed_lan_v6 <vm> <addr> [<vm> <addr> ...] -- idempoten
     addrs+=("$2")
     shift 2
   done
+  # unattended-upgrade restarts systemd-networkd, dropping the ULA, route and neighbors seeded below.
+  "$(dirname "${BASH_SOURCE[0]}")/vm-quiesce-apt.sh" "${vms[@]}"
   for i in "${!vms[@]}"; do
     limactl shell "${vms[$i]}" -- sudo ip -6 addr replace "${addrs[$i]}/64" dev eth0
     macs[$i]="$(limactl shell "${vms[$i]}" -- cat /sys/class/net/eth0/address)"

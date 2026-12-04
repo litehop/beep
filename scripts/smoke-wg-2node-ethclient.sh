@@ -103,6 +103,7 @@ for vm in "$VM_A" "$VM_B"; do
   if ! limactl list --format '{{.Name}}\t{{.Status}}' 2>/dev/null | grep -qE "^${vm}[[:space:]]+Running"; then
     limactl start "$vm"
   fi
+  "$SCRIPT_DIR/vm-quiesce-apt.sh" "$vm"
   limactl shell "$vm" -- bash -c 'command -v wg >/dev/null || sudo apt-get install -y wireguard-tools' >/dev/null
 done
 

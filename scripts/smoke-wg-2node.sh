@@ -192,11 +192,13 @@ for vm in "$VM_A" "$VM_B"; do
   if ! limactl list --format '{{.Name}}\t{{.Status}}' 2>/dev/null | grep -qE "^${vm}[[:space:]]+Running"; then
     limactl start "$vm"
   fi
+  "$SCRIPT_DIR/vm-quiesce-apt.sh" "$vm"
   limactl shell "$vm" -- bash -c 'command -v wg >/dev/null || sudo apt-get install -y wireguard-tools' >/dev/null
 done
 if ! limactl list --format '{{.Name}}\t{{.Status}}' 2>/dev/null | grep -qE "^${VM_CLIENT}[[:space:]]+Running"; then
   limactl start "$VM_CLIENT"
 fi
+"$SCRIPT_DIR/vm-quiesce-apt.sh" "$VM_CLIENT"
 
 # --family 6 now drives a full beep dataplane round trip too (not just the
 # WireGuard transport check), so both families need the cross-built binary
