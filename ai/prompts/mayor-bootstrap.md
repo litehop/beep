@@ -46,7 +46,9 @@ block (paste verbatim into every editing dispatch), and the Lima VM protocol. Th
 resume command, then "what needs the operator now" (decisions, blockers, files
 they are editing), then in-flight work, open PRs, recent merges. Short enough
 that a returning operator re-orients in 30 seconds. Update on every signal —
-don't batch. Don't push dashboard-only commits (waste of CI time).
+don't batch. Don't push dashboard-only commits (waste of CI time). The
+`**Updated <date> <time> JST**` header is hook-stamped on every edit; never type
+wall-clock times (the hook rejects them).
 
 It is a live SNAPSHOT, not an append-only log — REPLACE stale content, never
 accumulate it:

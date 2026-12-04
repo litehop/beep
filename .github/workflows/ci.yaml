@@ -423,6 +423,7 @@ jobs:
             echo "apt attempt $attempt stalled or failed; retrying" >&2
             sudo dpkg --configure -a
           done
+          sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
           vng --version
           cd /tmp
           curl -sSLO https://github.com/libbpf/bpftool/releases/download/v7.7.0/bpftool-v7.7.0-amd64.tar.gz
