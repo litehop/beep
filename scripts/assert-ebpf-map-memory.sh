@@ -15,8 +15,8 @@
 # ambiguity a fresh single-tick file avoids by construction rather than by
 # parsing around it.
 #
-# Asserts the discovered map set is EXACTLY the 10 known beep maps, not
-# just a byte-count ceiling: a partial-discovery regression (e.g. only 9 of 10
+# Asserts the discovered map set is EXACTLY the 11 known beep maps, not
+# just a byte-count ceiling: a partial-discovery regression (e.g. only 10 of 11
 # maps found) still sums to a smaller, still-passing total -- this is the
 # gate this script exists to close. Also asserts their summed bytes_memlock
 # is > 0 and under a gross-regression ceiling of 6 MiB.
@@ -81,7 +81,7 @@ total=$(awk -F, 'NR>1 { sum += $6 } END { print sum+0 }' "$csv")
 echo "discovered maps (${#names[@]}): ${names[*]:-none}"
 echo "total bytes_memlock: $total"
 
-expected=(CONFIG FWD_PENDING REV_PENDING FLOW_TABLE FRONT_ENDPOINTS FRONT_META FRONT_MISSES POD_TARGETS NODE_ALLOW UPLINK_CONFIG)
+expected=(CONFIG FWD_PENDING REV_PENDING FLOW_TABLE FRONT_ENDPOINTS FRONT_META FRONT_MISSES POD_TARGETS NODE_ALLOW UPLINK_CONFIG SOURCE_RANGES)
 actual_sorted="$(printf '%s\n' "${names[@]}" | sort -u)"
 expected_sorted="$(printf '%s\n' "${expected[@]}" | sort -u)"
 

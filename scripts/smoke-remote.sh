@@ -183,14 +183,25 @@ AFF_CONNECTIONS=24
 # UDP front onto an unbound pod port, decapped on this node, so its datagrams
 # write backend rows but never get a reply. `LOADER_EXTRA_ARGS` is read by
 # `start_loader` at call time.
-CAP_FRONT_PORT="19112"
-CAP_TARGET_PORT="18092"
-CAP_UDP_FRONT_PORT="19113"
-CAP_UDP_TARGET_PORT="18093"
+CAP_FRONT_PORT="19120"
+CAP_TARGET_PORT="18100"
+CAP_UDP_FRONT_PORT="19121"
+CAP_UDP_TARGET_PORT="18101"
 CAP_TABLE_ENTRIES=64
 CAP_TCP_CONNECTIONS=100
 CAP_UDP_DATAGRAMS=100
 LOADER_EXTRA_ARGS=()
+
+# loadBalancerSourceRanges fixtures: two fronts onto one pod. The allowed
+# front's range covers the smoke client (CLIENT_IP is in 203.0.113.0/24); the
+# denied front's range (RFC 2544 benchmarking space) does not.
+SRC_ALLOW_FRONT_PORT="19112"
+SRC_ALLOW_TARGET_PORT="18090"
+SRC_ALLOW_RANGE="203.0.113.0/24"
+SRC_DENY_FRONT_PORT="19113"
+SRC_DENY_TARGET_PORT="18091"
+SRC_DENY_RANGE="198.18.0.0/15"
+SRC_DENY_BACKEND_LOG="/tmp/beep-smoke-srcrange-deny-backend.log"
 
 cmd="${1:-}"
 
@@ -228,7 +239,9 @@ cleanup() {
   rm -f /tmp/beep-smoke-cap-*
   pkill -f "nc -l -N ${AFF_POD_A} ${AFF_TARGET_PORT}" 2>/dev/null || true
   pkill -f "nc -l -N ${AFF_POD_B} ${AFF_TARGET_PORT}" 2>/dev/null || true
-  rm -f /tmp/beep-smoke-affinity-a /tmp/beep-smoke-affinity-b
+  pkill -f "nc -l -N ${POD_IP} ${SRC_ALLOW_TARGET_PORT}" 2>/dev/null || true
+  pkill -f "nc -l -N ${POD_IP} ${SRC_DENY_TARGET_PORT}" 2>/dev/null || true
+  rm -f /tmp/beep-smoke-affinity-a /tmp/beep-smoke-affinity-b "$SRC_DENY_BACKEND_LOG"
   ip addr del "${AFF_POD_A}/32" dev lo 2>/dev/null || true
   ip addr del "${AFF_POD_B}/32" dev lo 2>/dev/null || true
   pkill -9 -f "nc -l .*${REMAP_TARGET_PORT}" 2>/dev/null || true
@@ -355,6 +368,8 @@ start_loader() {
     --fixture "${FRONT_IP}:${PEND_FRONT_PORT}:udp:${PEND_BACKEND_NODE_IP}:${POD_IP}:${PEND_TARGET_PORT}" \
     --fixture "${FRONT_IP}:${AFF_FRONT_PORT}:tcp:${FRONT_IP}:${AFF_POD_A}:${AFF_TARGET_PORT}:affinity" \
     --fixture "${FRONT_IP}:${AFF_FRONT_PORT}:tcp:${FRONT_IP}:${AFF_POD_B}:${AFF_TARGET_PORT}:affinity" \
+    --fixture "${FRONT_IP}:${SRC_ALLOW_FRONT_PORT}:tcp:${FRONT_IP}:${POD_IP}:${SRC_ALLOW_TARGET_PORT}:${SRC_ALLOW_RANGE}" \
+    --fixture "${FRONT_IP}:${SRC_DENY_FRONT_PORT}:tcp:${FRONT_IP}:${POD_IP}:${SRC_DENY_TARGET_PORT}:${SRC_DENY_RANGE}" \
     --fixture "${FRONT_IP}:${CAP_FRONT_PORT}:tcp:${FRONT_IP}:${POD_IP}:${CAP_TARGET_PORT}" \
     --fixture "${FRONT_IP}:${CAP_UDP_FRONT_PORT}:udp:${FRONT_IP}:${POD_IP}:${CAP_UDP_TARGET_PORT}" \
     ${LOADER_EXTRA_ARGS[@]+"${LOADER_EXTRA_ARGS[@]}"} \
@@ -505,6 +520,27 @@ body2=$(ip netns exec smoke-client curl -sS -m 5 "http://${FRONT_IP}:${FRONT_POR
   exit 1
 }
 echo "MULTI-PORT ROUND-TRIP: PASS (client ${CLIENT_IP} -> front ${FRONT_IP}:${FRONT_PORT2} -> backend ${POD_IP}:${TARGET_PORT2} -> response 'OK2', distinct from the first Service port's target)"
+
+echo "==> loadBalancerSourceRanges: a client inside the front's ranges is admitted, one outside is refused"
+nohup nc -l -N "$POD_IP" "$SRC_ALLOW_TARGET_PORT" < "$RESPONSE_FILE" >/dev/null 2>&1 &
+disown
+nohup nc -l -N "$POD_IP" "$SRC_DENY_TARGET_PORT" < "$RESPONSE_FILE" >"$SRC_DENY_BACKEND_LOG" 2>&1 &
+disown
+wait_for_listener "$SRC_ALLOW_TARGET_PORT" 5 "$POD_IP"
+wait_for_listener "$SRC_DENY_TARGET_PORT" 5 "$POD_IP"
+src_allow_body=$(ip netns exec smoke-client curl -sS -m 5 "http://${FRONT_IP}:${SRC_ALLOW_FRONT_PORT}/") || src_allow_body=""
+[ "$src_allow_body" = "OK" ] || {
+  echo "FAIL: client ${CLIENT_IP} is inside ${SRC_ALLOW_RANGE} but front ${FRONT_IP}:${SRC_ALLOW_FRONT_PORT} did not admit it (body: '$src_allow_body')" >&2
+  exit 1
+}
+src_deny_body=""
+src_deny_rc=0
+src_deny_body=$(ip netns exec smoke-client curl -sS -m 3 "http://${FRONT_IP}:${SRC_DENY_FRONT_PORT}/" 2>/dev/null) || src_deny_rc=$?
+if [ "$src_deny_rc" -eq 0 ] || [ -n "$src_deny_body" ] || [ -s "$SRC_DENY_BACKEND_LOG" ]; then
+  echo "FAIL: client ${CLIENT_IP} is outside ${SRC_DENY_RANGE} but reached the backend via front ${FRONT_IP}:${SRC_DENY_FRONT_PORT} (curl rc=$src_deny_rc, body='$src_deny_body', backend saw: $(wc -c < "$SRC_DENY_BACKEND_LOG") bytes) -- loadBalancerSourceRanges is not enforced" >&2
+  exit 1
+fi
+echo "SOURCE-RANGES: PASS (client ${CLIENT_IP} admitted by ${SRC_ALLOW_RANGE} on front port ${SRC_ALLOW_FRONT_PORT}; refused by ${SRC_DENY_RANGE} on front port ${SRC_DENY_FRONT_PORT}, backend saw 0 bytes)"
 
 echo "==> ClientIP affinity: ${AFF_CONNECTIONS} new connections from one client IP to a two-pod front must all reach one pod"
 # Each iteration listens on both pods, makes ONE new connection from the

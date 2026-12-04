@@ -110,6 +110,41 @@ same pod from any ingress node. Terminating pods get no new flows while any pod 
 pinned flows drain. Switching eTP between Cluster and Local does not
 evict pinned flows. `healthCheckNodePort` is not served by beep.
 
+## Source ranges
+
+`spec.loadBalancerSourceRanges` is enforced on the ingress node, in
+`uplink_ingress`, before any steering or rewrite, so the address checked is the
+original client's. beep never SNATs (the Geneve inner packet keeps the client
+address end to end), so `externalTrafficPolicy: Cluster` cannot hide the client
+from the check.
+
+- **Map:** `SOURCE_RANGES`, a `BPF_MAP_TYPE_LPM_TRIE` keyed
+  `{prefix_len, front tuple (20 B), client address (16 B)}` with
+  `prefix_len = 160 + client prefix bits`. The front part matches exactly, the
+  client part by longest prefix, so one lookup answers "is this client inside
+  any range of this front". Both families share the IPv4-mapped-IPv6 key
+  shape; the controller programs only ranges of the front's own family so a v6
+  `::/0` cannot match v4 clients through the mapped space. Value is an
+  existence marker.
+- **Flag:** `FrontMeta.flags & FRONT_FLAG_SOURCE_RANGES` marks a restricted
+  front, so an unrestricted front pays one flag test and never touches the
+  trie. A restricted front with no matching row admits nobody; this is also how
+  an invalid CIDR fails closed (flag set, no rows).
+- **Where:** `ingress_backend`, only when the flow has neither a
+  `FLOW_TABLE` forward row nor a `FWD_PENDING` pin. A refused client gets
+  `TC_ACT_SHOT` before the pending row is minted, so a flood from a disallowed
+  range cannot touch conntrack. Cost: per NEW flow of a restricted front, one
+  trie lookup (O(key bits), 288 at most); per packet of an admitted flow, none.
+- **Established flows** are not re-checked when ranges tighten; they live until
+  their rows expire. Re-checking every packet would put a trie lookup on the
+  hot path for a case kube-proxy does not cover either.
+- **Write order (controller):** new rows go in before the flag that requires
+  them; rows for a removed range or front go out after the flag change. A
+  tightening or loosening therefore never opens a window in which a restricted
+  front lacks a row it should have. A loader restart that recreates an
+  unmatched `SOURCE_RANGES` pin leaves the flagged fronts failing closed until
+  the controller's next reconcile refills it.
+
 ## Decap trust model
 
 Decap admits a packet if its outer source is in `NODE_ALLOW` and the
@@ -180,7 +215,7 @@ forward-write and return-read).
 | `FRONT_META` (front tuple -> live generation, count, flags) | ~17 KiB bucket floor + ~96 B/front used | `BPF_F_NO_PREALLOC`, so only used entries cost memory. `max_entries` = `--max-fronts` (1024 by default): nodes × Service ports. |
 | `FRONT_ENDPOINTS` ((front, generation, slot) -> backend node, pod, target port) | ~129 KiB bucket floor + ~128 B/row used | `BPF_F_NO_PREALLOC`. `max_entries` = `--max-fronts` × `--endpoints-per-front` (4) × 2 = 8192 by default; the 2 is swap headroom (a front's next generation is written next to the live one; the previous one is deleted ~2 s after the commit). Full map on every node. |
 | `FRONT_MISSES` | <1 KiB | Per-CPU counter of ingress lookups where `FRONT_META` hit but no endpoint could be chosen (count 0 with no pin, or an unreadable row): silently dropped. |
-| Other maps, shared (`FLOW_TABLE` ~2.25 MiB, `FWD_PENDING` and `REV_PENDING` ~0.30 MiB each, `POD_TARGETS`, `NODE_ALLOW`, `UPLINK_CONFIG`, `CONFIG`) | ~2.86 MiB | Preallocated at full `max_entries`; ceilings/sizing: `servicelb-flow-admission-affinity.md`. Figure is `EXPECTED_PREALLOCATED_BYTES` in `scripts/assert-ebpf-map-memory.sh` (highest across `memory-smoke` runs). |
+| Other maps, shared (`FLOW_TABLE` ~2.25 MiB, `FWD_PENDING` and `REV_PENDING` ~0.30 MiB each, `POD_TARGETS`, `NODE_ALLOW`, `UPLINK_CONFIG`, `CONFIG`; `SOURCE_RANGES` is an empty-by-default no-prealloc trie, ~0) | ~2.86 MiB | Preallocated at full `max_entries`; ceilings/sizing: `servicelb-flow-admission-affinity.md`. Figure is `EXPECTED_PREALLOCATED_BYTES` in `scripts/assert-ebpf-map-memory.sh` (highest across `memory-smoke` runs). |
 | **Total** | **~9.9 MiB** | ~6.9 MiB control-plane RSS (above) + ~3.0 MiB kernel map memory (`bytes_memlock` ~3.16 MB) at defaults. The 6 MiB gross ceiling in `scripts/assert-ebpf-map-memory.sh` bounds the kernel-map part only, not this total; that script also asserts per map and in total (1.15× tripwire on expected usage). Independent of vCPU count except `FRONT_MISSES` (per-CPU, <1 KiB per CPU). |
 
 Every map except the two front maps preallocates its full ceiling —

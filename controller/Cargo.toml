@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 beep-common = { path = "../common", features = ["user"] }
 beep = { path = ".." }
-politeia = { git = "https://github.com/litehop/politeia", tag = "v0.5.0" }
+politeia = { git = "https://github.com/litehop/politeia", tag = "v0.6.0" }
 aya = { version = "0.16", default-features = false }
 anyhow = "1"
 base64 = "0.23"
@@ -24,7 +24,12 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt", "macros", "time", "signal", "sync"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+bytes = "1"
+h2 = "0.4"
+rcgen = "0.14"
+rustls = "0.23"
+tokio = { version = "1", features = ["test-util", "net", "io-util"] }
+tokio-rustls = "0.26"
 
 # Heap-profiling build for attributing idle RSS to allocation sites -- off
 # by default, so the shipped binary never links dhat's allocator wrapper.

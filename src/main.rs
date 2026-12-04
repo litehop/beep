@@ -30,7 +30,10 @@ use std::{
 
 use anyhow::{anyhow, Context};
 use aya::{
-    maps::{HashMap as AyaHashMap, Map, MapData},
+    maps::{
+        lpm_trie::{Key as LpmKey, LpmTrie},
+        HashMap as AyaHashMap, Map, MapData,
+    },
     programs::TcAttachType,
     Ebpf,
 };
@@ -44,8 +47,8 @@ use beep::{
 };
 use beep_common::{
     wire_port, FlowKey, FlowValue, FrontEndpoint, FrontEndpointKey, FrontMeta, LbFrontBackend,
-    LbFrontKey, PendingForwardValue, PendingReverseValue, TcpFlowKey,
-    FRONT_FLAG_CLIENT_IP_AFFINITY,
+    LbFrontKey, PendingForwardValue, PendingReverseValue, SourceRangeData, TcpFlowKey,
+    FRONT_FLAG_CLIENT_IP_AFFINITY, FRONT_FLAG_SOURCE_RANGES,
 };
 use clap::Parser;
 
@@ -642,6 +645,10 @@ fn fixture_fronts(fixtures: &[Fixture]) -> HashMap<LbFrontKey, DesiredFront> {
                         FRONT_FLAG_CLIENT_IP_AFFINITY
                     } else {
                         0
+                    } | if fixture.source_range.is_some() {
+                        FRONT_FLAG_SOURCE_RANGES
+                    } else {
+                        0
                     },
                     endpoints: vec![endpoint],
                 },
@@ -656,6 +663,24 @@ fn fixture_fronts(fixtures: &[Fixture]) -> HashMap<LbFrontKey, DesiredFront> {
             front.endpoints.extend(next.endpoints);
             fronts
         })
+}
+
+/// The `SOURCE_RANGES` rows the fixtures ask for.
+fn fixture_source_ranges(fixtures: &[Fixture]) -> Vec<(SourceRangeData, u32)> {
+    let mut rows: Vec<_> = fixtures
+        .iter()
+        .filter_map(|f| f.source_range?.row(fixture_key(f)))
+        .collect();
+    rows.sort_by_key(|(data, len)| {
+        (
+            data.front.front_ip,
+            data.front.front_port,
+            data.client,
+            *len,
+        )
+    });
+    rows.dedup();
+    rows
 }
 
 /// The fixture loader is the sole writer of the front maps (POD_TARGETS and
@@ -692,6 +717,29 @@ fn populate_fixtures(
     node_ip: IpAddr,
     pin_dir: &Path,
 ) -> anyhow::Result<()> {
+    {
+        // Fixture mode is the sole writer, so the trie is rewritten to exactly
+        // the fixture set. Rows go in before the front flag that requires
+        // them (written below).
+        let path = pin_dir.join("SOURCE_RANGES");
+        let mut ranges: LpmTrie<_, SourceRangeData, u8> =
+            LpmTrie::try_from(Map::LpmTrie(MapData::from_pin(&path).with_context(
+                || format!("opening pinned map `SOURCE_RANGES` from {}", path.display()),
+            )?))?;
+        let wanted = fixture_source_ranges(fixtures);
+        let existing: Vec<LpmKey<SourceRangeData>> = ranges.keys().collect::<Result<_, _>>()?;
+        for key in existing {
+            if !wanted.contains(&(key.data(), key.prefix_len())) {
+                ranges.remove(&key)?;
+            }
+        }
+        for (data, prefix_len) in wanted {
+            ranges
+                .insert(&LpmKey::new(prefix_len, data), &1u8, 0)
+                .context("writing SOURCE_RANGES")?;
+        }
+    }
+
     {
         // Opened from the pins `load_ebpf` just created: both maps are needed
         // at once, and taking them out of `ebpf` would close the fds the
