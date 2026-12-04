@@ -125,11 +125,12 @@ async fn watch_traffic_beyond_the_shared_window_does_not_delay_lease_renewal() {
         }
     });
     let renewals = tokio::spawn(renew_forever(client));
-    support::advance(Duration::from_secs(60)).await;
 
-    // Real loopback TLS throughput on a loaded host is not tied to the paused
-    // clock, so the flood may still be in flight after 60 virtual seconds.
-    // Wait for it on real time, with the clock frozen, rather than racing it.
+    // Loopback TLS throughput is real time, not virtual time. Stepping the
+    // clock while the flood is in flight lets politeia's PING timeout expire
+    // before the acks get scheduled, tearing the connection down mid-flood. So
+    // hold the clock still until the whole flood is delivered; a leaked window
+    // stalls it and trips the deadline.
     let wanted = FLOOD / (64 * 1024);
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     while events.load(std::sync::atomic::Ordering::SeqCst) <= wanted
@@ -137,6 +138,7 @@ async fn watch_traffic_beyond_the_shared_window_does_not_delay_lease_renewal() {
     {
         tokio::task::yield_now().await;
     }
+    support::advance(Duration::from_secs(60)).await;
     renewals.abort();
 
     let delivered = events.load(std::sync::atomic::Ordering::SeqCst);
