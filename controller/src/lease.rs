@@ -177,6 +177,11 @@ pub async fn renew_lease(
 /// How often `run_lease_loop` re-checks `lease_ips` while it yields `None`.
 const LEASE_IPS_POLL: Duration = Duration::from_secs(1);
 
+/// Pause after a failed renewal. Each failed attempt can take two request
+/// timeouts (GET and PUT), so waiting a full `LEASE_RENEW` would let two
+/// failures in a row consume `LEASE_DURATION`.
+const LEASE_RETRY: Duration = Duration::from_secs(2);
+
 /// Renews this node's Lease every `LEASE_RENEW`. The first renew runs as soon
 /// as `lease_ips` yields an address set (after the initial Node LIST), so the
 /// Lease exists before peers' warm-up ends and never carries a partial set.
@@ -193,10 +198,11 @@ pub async fn run_lease_loop(
             tokio::time::sleep(LEASE_IPS_POLL).await;
             continue;
         };
-        match renew_lease(client, namespace, node_name, &ips).await {
+        let pause = match renew_lease(client, namespace, node_name, &ips).await {
             Ok(()) => {
                 consecutive_failures = 0;
                 events.observe(NodeCondition::LeaseUnavailable, "", None);
+                LEASE_RENEW
             }
             Err(e) => {
                 eprintln!("controller: WARN renewing node Lease failed (will retry): {e:#}");
@@ -213,9 +219,10 @@ pub async fn run_lease_loop(
                         )),
                     );
                 }
+                LEASE_RETRY
             }
-        }
-        tokio::time::sleep(LEASE_RENEW).await;
+        };
+        tokio::time::sleep(pause).await;
     }
 }
 
@@ -387,6 +394,22 @@ fn is_live_ip(leases: &HashMap<String, ObservedLease>, now: Instant, ip: &str) -
         .any(|l| l.is_live(now) && l.ips.iter().any(|i| i == ip))
 }
 
+/// The Services a prune pass must GET: those whose last observed ingress names
+/// an address no live Lease carries. A Service whose cached ingress is all live
+/// needs no request; if the cache lags the apiserver, the event that catches it
+/// up makes the next pass visit it.
+pub fn services_to_prune<K>(
+    published: impl IntoIterator<Item = (K, Vec<String>)>,
+    leases: &HashMap<String, ObservedLease>,
+    now: Instant,
+) -> Vec<K> {
+    published
+        .into_iter()
+        .filter(|(_, ips)| ips.iter().any(|ip| !is_live_ip(leases, now, ip)))
+        .map(|(key, _)| key)
+        .collect()
+}
+
 /// Addresses found without a live Lease on the previous prune pass. A node's
 /// Lease annotation can lag its published address by up to one renew, so an
 /// address is only pruned once it is unmatched on two consecutive passes.
@@ -474,6 +497,41 @@ mod tests {
         let now = base + LEASE_DURATION + Duration::from_secs(1);
         let pruned = pruned_ingress(&ingress(&["10.0.0.1", "10.0.0.2"]), t.leases(), now);
         assert_eq!(pruned, Some(vec![])); // both silent for > duration
+    }
+
+    // Every prune pass on every node used to GET every LoadBalancer Service even
+    // when all nodes were live (S x N GETs per pass cluster-wide). Only a
+    // Service whose ingress names a dead node's address needs a request, and a
+    // Service that gains such an address (event arrives later) is picked up
+    // by the next pass.
+    #[test]
+    fn prune_pass_visits_only_services_naming_a_dead_nodes_address() {
+        let base = Instant::now();
+        let t = tracker_with(
+            base,
+            vec![
+                listed("beep-node-a", "t0", &["10.0.0.1"]),
+                listed("beep-node-b", "t0", &["10.0.0.2"]),
+            ],
+        );
+        let now = base + Duration::from_secs(1);
+        let cache = |svc_b: &[&str]| {
+            vec![
+                ("svc-a", vec!["10.0.0.1".to_owned(), "10.0.0.2".to_owned()]),
+                ("svc-b", svc_b.iter().map(|s| s.to_string()).collect()),
+                ("svc-c", vec![]),
+            ]
+        };
+        assert_eq!(
+            services_to_prune(cache(&["10.0.0.2"]), t.leases(), now),
+            Vec::<&str>::new(),
+            "all nodes live: a pass must issue no Service requests"
+        );
+        assert_eq!(
+            services_to_prune(cache(&["10.0.0.2", "10.0.0.9"]), t.leases(), now),
+            vec!["svc-b"],
+            "a Service whose ingress names an address with no Lease must still be visited"
+        );
     }
 
     // A node renewing on schedule must survive the prune, or every healthy

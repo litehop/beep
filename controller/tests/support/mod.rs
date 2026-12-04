@@ -56,6 +56,8 @@ pub struct Server {
 pub struct State {
     /// Arrival time of every PUT, i.e. every Lease write peers can observe.
     pub puts: Mutex<Vec<Instant>>,
+    /// Method and path of every request received.
+    pub requests: Mutex<Vec<(hyper::Method, String)>>,
     /// `watch=true` requests received.
     pub watches: AtomicUsize,
     /// Handshaken connections accepted so far.
@@ -237,6 +239,10 @@ async fn handle(
     mut respond: h2::server::SendResponse<Bytes>,
     st: Arc<State>,
 ) {
+    st.requests
+        .lock()
+        .unwrap()
+        .push((req.method().clone(), req.uri().path().to_owned()));
     let put = req.method() == hyper::Method::PUT;
     let watch = req.uri().query().is_some_and(|q| q.contains("watch=true"));
     let mut body = req.into_body();

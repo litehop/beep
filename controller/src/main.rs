@@ -27,7 +27,8 @@ use beep_controller::{
     event::{report_restore_failure, run_event_poster, NodeEvents, PodRef},
     lease::{
         confirmed_pruned_ingress, lease_name, list_leases, may_prune, run_lease_loop,
-        withdraw_lease, LeaseTracker, PruneSuspects, LEASE_RENEW, PRUNE_JITTER_MAX,
+        services_to_prune, withdraw_lease, LeaseTracker, PruneSuspects, LEASE_RENEW,
+        PRUNE_JITTER_MAX,
     },
     reconcile::{DesiredEntries, IpCidr, Ipv4Cidr, Ipv6Cidr, NodeContext, PodCidrs},
     seed::{converge_seed, load_or_create_seed, read_config_parity, write_config_parity},
@@ -335,24 +336,95 @@ fn retry_tick(retry: &Mutex<RetryBackoff>, now: Instant, run: impl FnOnce()) -> 
     due
 }
 
+/// The desired state the maps were last successfully programmed to; `None`
+/// before the first apply and after a failed one.
+type LastApplied = Mutex<Option<DesiredEntries>>;
+
+/// Whether `desired` needs an apply. An apply of a state identical to the last
+/// successful one reads back every map and writes nothing, so a watch event
+/// that changed nothing the dataplane sees (a Service status echo, an
+/// unrelated EndpointSlice) skips it. `force` is for ticks that apply for a
+/// reason other than a changed state, such as a swapped front's previous
+/// generation outliving its grace.
+fn needs_apply(last: Option<&DesiredEntries>, desired: &DesiredEntries, force: bool) -> bool {
+    force || last != Some(desired)
+}
+
 fn apply_reconcile(
     state: &Mutex<WatchState>,
     maps: &Mutex<PinnedMaps>,
     retry: &Mutex<RetryBackoff>,
+    last_applied: &LastApplied,
     node: &NodeContext,
     events: &NodeEvents,
+    force: bool,
 ) {
     let desired = state.lock().unwrap().desired(node);
+    if !needs_apply(last_applied.lock().unwrap().as_ref(), &desired, force) {
+        return;
+    }
     warn_on_rejected_endpoints(&desired, node);
+    let mut applied = false;
     reconcile_once(
         || {
             let result = maps.lock().unwrap().apply(&desired);
             events.observe_front_result(&result);
+            applied = result.is_ok();
             result
         },
         retry,
         Instant::now(),
     );
+    *last_applied.lock().unwrap() = applied.then_some(desired);
+}
+
+/// How long a watch event waits for more before the reconcile runs: a rollout
+/// delivers dozens of EndpointSlice updates within milliseconds, and one
+/// reconcile after them replaces one per event.
+const RECONCILE_DEBOUNCE: Duration = Duration::from_millis(75);
+
+/// Coalesces reconcile requests from the watch handlers into batches.
+#[derive(Default)]
+struct ReconcileTrigger {
+    wake: tokio::sync::Notify,
+    dirty: std::sync::atomic::AtomicBool,
+}
+
+impl ReconcileTrigger {
+    fn request(&self) {
+        self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    /// Resolves once per batch of requests: after the first one, waits
+    /// `RECONCILE_DEBOUNCE` for the rest. State changes made before it
+    /// resolves are covered by the reconcile it triggers; a request made
+    /// during the wait does not cause a second one.
+    async fn next_batch(&self) {
+        loop {
+            self.wake.notified().await;
+            tokio::time::sleep(RECONCILE_DEBOUNCE).await;
+            if self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+        }
+    }
+}
+
+/// Reconciles once per batch of watch events. Never returns.
+async fn run_reconcile_loop(
+    trigger: Arc<ReconcileTrigger>,
+    state: Arc<Mutex<WatchState>>,
+    maps: Arc<Mutex<PinnedMaps>>,
+    retry: Arc<Mutex<RetryBackoff>>,
+    last_applied: Arc<LastApplied>,
+    node: NodeContext,
+    events: NodeEvents,
+) -> anyhow::Result<()> {
+    loop {
+        trigger.next_batch().await;
+        apply_reconcile(&state, &maps, &retry, &last_applied, &node, &events, false);
+    }
 }
 
 /// Re-runs the full reconcile whenever `retry` says a failed apply is due, and
@@ -363,13 +435,14 @@ async fn run_retry_loop(
     state: Arc<Mutex<WatchState>>,
     maps: Arc<Mutex<PinnedMaps>>,
     retry: Arc<Mutex<RetryBackoff>>,
+    last_applied: Arc<LastApplied>,
     node: NodeContext,
     events: NodeEvents,
 ) -> anyhow::Result<()> {
     loop {
         tokio::time::sleep(RETRY_POLL).await;
         let ran = retry_tick(&retry, Instant::now(), || {
-            apply_reconcile(&state, &maps, &retry, &node, &events)
+            apply_reconcile(&state, &maps, &retry, &last_applied, &node, &events, true)
         });
         follow_up_tick(
             ran,
@@ -378,7 +451,7 @@ async fn run_retry_loop(
                     .unwrap()
                     .previous_generations_due(Instant::now())
             },
-            || apply_reconcile(&state, &maps, &retry, &node, &events),
+            || apply_reconcile(&state, &maps, &retry, &last_applied, &node, &events, true),
         );
     }
 }
@@ -520,12 +593,13 @@ async fn run_prune_loop(
             suspects.lock().unwrap().reset();
             continue;
         }
-        let keys = state.lock().unwrap().service_keys();
-        for key in keys {
+        let published = state.lock().unwrap().published_ingress_ips();
+        for key in services_to_prune(published, tracker.leases(), now) {
             let result = update_ingress(
                 &client,
                 &key.namespace,
                 &key.name,
+                None,
                 |existing| {
                     confirmed_pruned_ingress(
                         existing,
@@ -597,6 +671,7 @@ fn own_node_ips_changed(before: &[IpAddr], after: &[IpAddr]) -> bool {
 /// not an async fn, so a network round trip here can't be awaited inline
 /// without blocking the single `current_thread` runtime this process's
 /// other two list-watches also depend on.
+#[allow(clippy::too_many_arguments)]
 fn publish_ingress(
     client: &Arc<HyperApiClient>,
     pending: &Arc<Mutex<PublishRetry>>,
@@ -605,6 +680,7 @@ fn publish_ingress(
     desired_ips: Vec<IpAddr>,
     conditions: (Vec<Notice>, String),
     clear: bool,
+    seed: Option<Value>,
 ) {
     let client = Arc::clone(client);
     let pending = Arc::clone(pending);
@@ -616,6 +692,7 @@ fn publish_ingress(
             &key.name,
             &own_ips,
             &desired_ips,
+            seed,
             ConditionSync {
                 fronted: !clear,
                 notices: &notices,
@@ -645,13 +722,15 @@ fn attempt_done(clear: bool, result: &anyhow::Result<()>) -> bool {
     }
 }
 
-/// Publishes `key`'s ingress from the current state.
+/// Publishes `key`'s ingress from the current state. `seed` is the Service
+/// object the triggering watch event carried, if any.
 fn publish_ingress_for(
     client: &Arc<HyperApiClient>,
     pending: &Arc<Mutex<PublishRetry>>,
     state: &Mutex<WatchState>,
     node: &NodeContext,
     key: ServiceKey,
+    seed: Option<Value>,
 ) {
     let (own_ips, desired_ips, conditions) = {
         let state = state.lock().unwrap();
@@ -672,6 +751,7 @@ fn publish_ingress_for(
         desired_ips,
         conditions,
         false,
+        seed,
     );
 }
 
@@ -697,6 +777,7 @@ fn clear_ingress_for(
         Vec::new(),
         (Vec::new(), String::new()),
         true,
+        None,
     );
 }
 
@@ -782,9 +863,10 @@ fn run_ingress_work(
     node: &NodeContext,
     work: IngressWork,
     key: ServiceKey,
+    seed: Option<Value>,
 ) {
     match work {
-        IngressWork::Publish => publish_ingress_for(client, pending, state, node, key),
+        IngressWork::Publish => publish_ingress_for(client, pending, state, node, key, seed),
         IngressWork::Clear => clear_ingress_for(client, pending, state, node, key),
         IngressWork::Forget => pending
             .lock()
@@ -886,7 +968,7 @@ async fn run_publish_retry_loop(
             state.lock().unwrap().service_keys().into_iter().collect();
         for (key, clear) in due {
             let work = retry_work(tracked.contains(&key), clear);
-            run_ingress_work(&client, &pending, &state, &node, work, key);
+            run_ingress_work(&client, &pending, &state, &node, work, key, None);
         }
     }
 }
@@ -916,7 +998,7 @@ fn republish_if_own_ips_changed(
         state.lock().unwrap().local_policy_service_keys()
     };
     for key in keys {
-        publish_ingress_for(client, pending, state, node, key);
+        publish_ingress_for(client, pending, state, node, key, None);
     }
 }
 
@@ -950,7 +1032,7 @@ fn after_list(
     if !was_ready && state.lock().unwrap().ingress_decidable() {
         let keys = state.lock().unwrap().service_keys();
         for key in &keys {
-            publish_ingress_for(client, pending, state, node, key.clone());
+            publish_ingress_for(client, pending, state, node, key.clone(), None);
         }
         let clears = pending.lock().unwrap().pending_clears();
         for key in clears.into_iter().filter(|k| !keys.contains(k)) {
@@ -974,23 +1056,26 @@ async fn run_controller_loop(
 ) -> anyhow::Result<()> {
     let retry = Arc::new(Mutex::new(RetryBackoff::default()));
     let pending = Arc::new(Mutex::new(PublishRetry::default()));
+    let last_applied = Arc::new(LastApplied::default());
+    let trigger = Arc::new(ReconcileTrigger::default());
     let on_service = {
         let state = Arc::clone(&state);
-        let maps = Arc::clone(&maps);
-        let retry = Arc::clone(&retry);
-        let events = events.clone();
+        let trigger = Arc::clone(&trigger);
         let client = Arc::clone(&client);
         let pending = Arc::clone(&pending);
         move |event: Value| {
             let owners_before = state.lock().unwrap().port_owners();
             let changed = state.lock().unwrap().apply_service_event(&event);
             let promoted = ports_affected(&state, &owners_before, changed.as_ref());
-            apply_reconcile(&state, &maps, &retry, &node, &events);
+            trigger.request();
+            let changed_key = changed.clone();
             let work = service_event_work(changed, &event)
                 .into_iter()
                 .chain(promoted.into_iter().map(|key| (IngressWork::Publish, key)));
             for (work, key) in work {
-                run_ingress_work(&client, &pending, &state, &node, work, key);
+                let seed = (work == IngressWork::Publish && Some(&key) == changed_key.as_ref())
+                    .then(|| event["object"].clone());
+                run_ingress_work(&client, &pending, &state, &node, work, key, seed);
             }
         }
     };
@@ -998,6 +1083,7 @@ async fn run_controller_loop(
         let state = Arc::clone(&state);
         let maps = Arc::clone(&maps);
         let retry = Arc::clone(&retry);
+        let last_applied = Arc::clone(&last_applied);
         let events = events.clone();
         let client = Arc::clone(&client);
         let pending = Arc::clone(&pending);
@@ -1005,9 +1091,9 @@ async fn run_controller_loop(
         move |items: Vec<Value>| {
             let was_ready = state.lock().unwrap().ingress_decidable();
             let keys = state.lock().unwrap().replace_services(&items)?;
-            apply_reconcile(&state, &maps, &retry, &node, &events);
+            apply_reconcile(&state, &maps, &retry, &last_applied, &node, &events, false);
             for (work, key) in services_relist_work(keys, &items) {
-                run_ingress_work(&client, &pending, &state, &node, work, key);
+                run_ingress_work(&client, &pending, &state, &node, work, key, None);
             }
             after_list(&client, &pending, &state, &node, &ready_file, was_ready);
             Ok(())
@@ -1015,16 +1101,14 @@ async fn run_controller_loop(
     };
     let on_endpoint_slice = {
         let state = Arc::clone(&state);
-        let maps = Arc::clone(&maps);
-        let retry = Arc::clone(&retry);
-        let events = events.clone();
+        let trigger = Arc::clone(&trigger);
         let client = Arc::clone(&client);
         let pending = Arc::clone(&pending);
         move |event: Value| {
             let local_policy_key = state.lock().unwrap().apply_endpoint_slice_event(&event);
-            apply_reconcile(&state, &maps, &retry, &node, &events);
+            trigger.request();
             if let Some(key) = local_policy_key {
-                publish_ingress_for(&client, &pending, &state, &node, key);
+                publish_ingress_for(&client, &pending, &state, &node, key, None);
             }
         }
     };
@@ -1032,6 +1116,7 @@ async fn run_controller_loop(
         let state = Arc::clone(&state);
         let maps = Arc::clone(&maps);
         let retry = Arc::clone(&retry);
+        let last_applied = Arc::clone(&last_applied);
         let events = events.clone();
         let client = Arc::clone(&client);
         let pending = Arc::clone(&pending);
@@ -1039,10 +1124,10 @@ async fn run_controller_loop(
         move |items: Vec<Value>| {
             let was_ready = state.lock().unwrap().ingress_decidable();
             state.lock().unwrap().replace_endpoint_slices(&items)?;
-            apply_reconcile(&state, &maps, &retry, &node, &events);
+            apply_reconcile(&state, &maps, &retry, &last_applied, &node, &events, false);
             let keys = state.lock().unwrap().local_policy_service_keys();
             for key in keys {
-                publish_ingress_for(&client, &pending, &state, &node, key);
+                publish_ingress_for(&client, &pending, &state, &node, key, None);
             }
             after_list(&client, &pending, &state, &node, &ready_file, was_ready);
             Ok(())
@@ -1050,15 +1135,13 @@ async fn run_controller_loop(
     };
     let on_node = {
         let state = Arc::clone(&state);
-        let maps = Arc::clone(&maps);
-        let retry = Arc::clone(&retry);
-        let events = events.clone();
+        let trigger = Arc::clone(&trigger);
         let client = Arc::clone(&client);
         let pending = Arc::clone(&pending);
         move |event: Value| {
             let before = state.lock().unwrap().own_node_ips(node.node_ip);
             state.lock().unwrap().apply_node_event(&event);
-            apply_reconcile(&state, &maps, &retry, &node, &events);
+            trigger.request();
             republish_if_own_ips_changed(&client, &pending, &state, &node, &before);
         }
     };
@@ -1070,6 +1153,7 @@ async fn run_controller_loop(
         let state = Arc::clone(&state);
         let maps = Arc::clone(&maps);
         let retry = Arc::clone(&retry);
+        let last_applied = Arc::clone(&last_applied);
         let events = events.clone();
         let client = Arc::clone(&client);
         let pending = Arc::clone(&pending);
@@ -1078,7 +1162,7 @@ async fn run_controller_loop(
             let was_ready = state.lock().unwrap().ingress_decidable();
             let before = state.lock().unwrap().own_node_ips(node.node_ip);
             state.lock().unwrap().replace_nodes(&items, node.node_ip)?;
-            apply_reconcile(&state, &maps, &retry, &node, &events);
+            apply_reconcile(&state, &maps, &retry, &last_applied, &node, &events, false);
             republish_if_own_ips_changed(&client, &pending, &state, &node, &before);
             after_list(&client, &pending, &state, &node, &ready_file, was_ready);
             Ok(())
@@ -1088,7 +1172,7 @@ async fn run_controller_loop(
     // None of the branches actually complete in practice, so which
     // error (if any) wins here never matters at runtime -- `and` just gives
     // the whole function a single `Result` to return.
-    let (services, endpoint_slices, nodes, retrier, publish_retrier) = tokio::join!(
+    let (services, endpoint_slices, nodes, reconciler, retrier, publish_retrier) = tokio::join!(
         run_list_watch(
             &client,
             "/api/v1/services",
@@ -1104,12 +1188,29 @@ async fn run_controller_loop(
             &events,
         ),
         run_list_watch(&client, "/api/v1/nodes", on_node, on_nodes_relist, &events),
-        run_retry_loop(Arc::clone(&state), maps, retry, node, events.clone()),
+        run_reconcile_loop(
+            trigger,
+            Arc::clone(&state),
+            Arc::clone(&maps),
+            Arc::clone(&retry),
+            Arc::clone(&last_applied),
+            node,
+            events.clone(),
+        ),
+        run_retry_loop(
+            Arc::clone(&state),
+            maps,
+            retry,
+            last_applied,
+            node,
+            events.clone()
+        ),
         run_publish_retry_loop(Arc::clone(&client), pending, state, node),
     );
     services
         .and(endpoint_slices)
         .and(nodes)
+        .and(reconciler)
         .and(retrier)
         .and(publish_retrier)
 }
@@ -1958,6 +2059,169 @@ mod tests {
 
     fn failing() -> anyhow::Result<()> {
         Err(anyhow::anyhow!("map full"))
+    }
+
+    fn state_with_one_service() -> WatchState {
+        let local = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        let mut state = WatchState::default();
+        state
+            .replace_nodes(&[node_json(&[])], local)
+            .expect("node list");
+        state
+            .replace_services(&[serde_json::json!({
+                "metadata": {"namespace": "default", "name": "web"},
+                "spec": {
+                    "type": "LoadBalancer",
+                    "ports": [{"port": 80, "protocol": "TCP"}],
+                    "ipFamilies": ["IPv4"],
+                },
+            })])
+            .expect("service list");
+        state
+            .replace_endpoint_slices(&[slice_json("web-a", &["10.244.0.9"])])
+            .expect("slice list");
+        state
+    }
+
+    fn node_json(labels: &[(&str, &str)]) -> Value {
+        serde_json::json!({
+            "metadata": {"name": "node-a", "labels": labels.iter().cloned().collect::<HashMap<_, _>>()},
+            "status": {"addresses": [{"type": "InternalIP", "address": "10.0.0.5"}]},
+        })
+    }
+
+    fn slice_json(name: &str, pods: &[&str]) -> Value {
+        serde_json::json!({
+            "metadata": {
+                "namespace": "default",
+                "name": name,
+                "labels": {"kubernetes.io/service-name": "web"},
+            },
+            "ports": [{"port": 8080, "protocol": "TCP"}],
+            "endpoints": pods
+                .iter()
+                .map(|ip| serde_json::json!({
+                    "addresses": [ip],
+                    "nodeName": "node-a",
+                    "conditions": {"ready": true},
+                }))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    fn test_node() -> NodeContext {
+        NodeContext {
+            node_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+            pod_cidr: PodCidrs::new([IpCidr::V4(Ipv4Cidr::new(Ipv4Addr::new(10, 244, 0, 0), 16))])
+                .unwrap(),
+        }
+    }
+
+    // Every no-op watch event used to rebuild the desired state and read back
+    // every pinned map. Events that change nothing the dataplane sees must
+    // skip the apply, but a real change right after them must not be skipped,
+    // or the dataplane silently keeps serving the old backends.
+    #[test]
+    fn no_op_events_skip_the_apply_and_a_real_change_after_them_does_not() {
+        let mut state = state_with_one_service();
+        let node = test_node();
+        let applied = state.desired(&node);
+
+        let status_echo = serde_json::json!({
+            "type": "MODIFIED",
+            "object": {
+                "metadata": {"namespace": "default", "name": "web"},
+                "spec": {
+                    "type": "LoadBalancer",
+                    "ports": [{"port": 80, "protocol": "TCP"}],
+                    "ipFamilies": ["IPv4"],
+                },
+                "status": {"loadBalancer": {"ingress": [{"ip": "10.0.0.5"}]}},
+            },
+        });
+        state.apply_service_event(&status_echo);
+        state.apply_node_event(&serde_json::json!({
+            "type": "MODIFIED",
+            "object": node_json(&[("beta.kubernetes.io/os", "linux")]),
+        }));
+        let unrelated_slice = serde_json::json!({
+            "type": "MODIFIED",
+            "object": {
+                "metadata": {
+                    "namespace": "default",
+                    "name": "other-a",
+                    "labels": {"kubernetes.io/service-name": "other"},
+                },
+                "ports": [{"port": 80, "protocol": "TCP"}],
+                "endpoints": [],
+            },
+        });
+        state.apply_endpoint_slice_event(&unrelated_slice);
+        let after_noops = state.desired(&node);
+        assert!(
+            !needs_apply(Some(&applied), &after_noops, false),
+            "a Service status echo, a Node label change and an unrelated EndpointSlice change \
+             leave the programmed maps correct; applying anyway re-reads every map per event"
+        );
+        assert!(
+            needs_apply(Some(&applied), &after_noops, true),
+            "a forced tick (previous-generation grace) must apply even an unchanged state"
+        );
+
+        state.apply_endpoint_slice_event(&serde_json::json!({
+            "type": "MODIFIED",
+            "object": slice_json("web-a", &["10.244.0.9", "10.244.0.10"]),
+        }));
+        let after_change = state.desired(&node);
+        assert!(
+            needs_apply(Some(&applied), &after_change, false),
+            "a new backend after a burst of no-ops must still be programmed"
+        );
+    }
+
+    // A failed apply stores nothing, so the retry that follows it is never
+    // mistaken for a no-op.
+    #[test]
+    fn nothing_is_skipped_before_the_first_successful_apply() {
+        let state = state_with_one_service();
+        let desired = state.desired(&test_node());
+        assert!(needs_apply(None, &desired, false));
+    }
+
+    // One reconcile per rollout burst instead of one per event; an event after
+    // the burst still gets its own reconcile.
+    #[tokio::test(start_paused = true)]
+    async fn burst_of_watch_events_is_reconciled_once_and_a_later_event_again() {
+        let trigger = Arc::new(ReconcileTrigger::default());
+        let batches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let consumer = tokio::spawn({
+            let (trigger, batches) = (Arc::clone(&trigger), Arc::clone(&batches));
+            async move {
+                loop {
+                    trigger.next_batch().await;
+                    batches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+        for _ in 0..20 {
+            trigger.request();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            batches.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "20 events inside the debounce window must produce one reconcile"
+        );
+
+        trigger.request();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            batches.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "an event after the burst must still trigger a reconcile"
+        );
+        consumer.abort();
     }
 
     #[test]

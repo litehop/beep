@@ -34,9 +34,10 @@ fn max_gap(puts: &[Instant]) -> Duration {
 // A peer prunes a node whose Lease has not been written for LEASE_DURATION.
 // A blackhole right after a renew leaves the next GET stuck; the 5s Lease
 // request timeout fires at 10s + 5s, evicts the dead connection, and the retry
-// after the 10s sleep dials fresh: 10 + 5 + 10 = 25s without a write, well
-// inside LEASE_DURATION. Without the per-request timeout the stuck GET waits
-// politeia's 30s default and the gap is 50s, so a live node is pruned.
+// after the 2s post-failure pause dials fresh: 10 + 5 + 2 = 17s without a
+// write, well inside LEASE_DURATION. Without the per-request timeout the stuck
+// GET waits politeia's 30s default and the gap is 47s, so a live node is
+// pruned.
 #[tokio::test(start_paused = true)]
 async fn blackholed_shared_connection_does_not_stall_lease_renewal_past_the_lease_duration() {
     let server = support::Server::start().await;
@@ -55,8 +56,37 @@ async fn blackholed_shared_connection_does_not_stall_lease_renewal_past_the_leas
     );
     assert_eq!(
         gap,
-        Duration::from_secs(25),
-        "10s renew interval + 5s Lease request timeout + 10s sleep before the retry on a new connection"
+        Duration::from_secs(17),
+        "10s renew interval + 5s Lease request timeout + 2s pause before the retry on a new connection"
+    );
+}
+
+// Each failed renewal can burn 5s (a stuck request), and peers prune after
+// LEASE_DURATION. If the pause after a failure were the full 10s renew
+// interval, two failures in a row would leave a gap of 10+5+10+5+10 = 40s and
+// a live node would be pruned. The blackhole kills the first attempt and a
+// stalled dial kills the retry; with the short pause the third attempt lands
+// 10 + 5 + 2 + 5 + 2 = 24s after the last write.
+#[tokio::test(start_paused = true)]
+async fn two_consecutive_failed_renewals_still_renew_well_inside_the_lease_duration() {
+    let server = support::Server::start().await;
+    let renewals = tokio::spawn(renew_forever(Arc::new(server.client())));
+
+    support::advance(Duration::from_secs(1)).await;
+    server.blackhole_open_connections();
+    support::advance(Duration::from_secs(15)).await;
+    server
+        .st
+        .stall_dials
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    support::advance(Duration::from_secs(120)).await;
+    renewals.abort();
+
+    let gap = max_gap(&server.st.puts.lock().unwrap());
+    assert!(
+        gap < LEASE_DURATION - Duration::from_secs(10),
+        "Lease went unwritten for {gap:?} across two failed renewals; peers prune a node after \
+         {LEASE_DURATION:?}, so a failed renewal must be retried sooner than the 10s renew interval"
     );
 }
 
