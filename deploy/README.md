@@ -518,6 +518,16 @@ A CNI that sizes pods as `underlay - its own overhead` (for example flannel
 VXLAN, 1460 - 50 = 1410) is too large by 24 B on a v4 underlay and 44 B on a
 v6 underlay; set it explicitly to the value from the table.
 
+## QUIC / HTTP/3
+
+QUIC (HTTP/3) is balanced as ordinary UDP: each 5-tuple is pinned to one
+backend for the life of the flow. Set `sessionAffinity: ClientIP` on QUIC
+Services so a client whose NAT rebinds only its source port keeps its backend.
+
+QUIC connection migration is not supported. A client that changes IP address,
+or lands on a different node, loses the connection and must reconnect. See
+`docs/decisions/quic-cid-keying.md`.
+
 ## Deployment model
 
 Per `docs/design/ebpf-lb-dataplane.md`'s "Userspace control plane" section:

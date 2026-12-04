@@ -1,7 +1,7 @@
-# QUIC keying stays 4-tuple; future CID routing uses server_id, not a CID map
+# QUIC connection migration is deferred; keying stays 5-tuple
 
-**Status:** Proposed
-**Date:** 2026-10-09
+**Status:** Deferred
+**Date:** 2026-12-04
 
 ## Context
 
@@ -12,21 +12,23 @@ backend (RFC 9000 section 7.2), so beep cannot mint them. Analysis:
 
 ## Decision
 
-- Keep 4-tuple keying for QUIC. No CID parsing and no new map now.
-- If migration affinity is required later, route on a server_id carried in
-  the backend-issued CID (QUIC-LB draft), resolved through a replicated
-  `server_id -> endpoint` map on every node.
-- Do not build a CID-to-flow map: it is per-node state, costs an entry per
-  CID, and cannot serve a client that lands on another node.
+Defer QUIC connection migration; it is not a v1.0 blocker. beep keeps 5-tuple
+keying: no CID parsing, no new map. HTTP/3 traffic is expected eventually.
 
-## Consequences
+Settled facts:
 
-Migrating clients lose affinity (stateless reset, reconnect) until the
-server_id route exists. Building it later obliges beep to own server_id
-assignment and distribution (Envoy publishes none), plus backend injection
-and, for encrypted CIDs, a lockstep-rotated secret.
+- Without a cooperating L7, a port-only NAT rebind survives with
+  `sessionAffinity: ClientIP`; an IP change or a different node breaks the
+  connection.
+- Migration needs an L7 emitting QUIC-LB CIDs. Envoy can (config-only
+  `quic_lb` generator); beep would add a CID parser, a `server_id` map and a
+  controller registry. Plaintext mode works on the 6.6 floor; encrypted
+  (RFC-compliant) mode needs the `bpf_crypto` kfuncs, 6.10+.
+- Envoy is too heavy for 1 GiB / 1 vCPU nodes (200-250 MiB sidecars measured).
+- A CID-to-flow map is rejected: per-node state, one entry per CID, useless
+  when the client lands on another node.
 
-## Alternatives
+## Reopen trigger
 
-CID-to-flow map (rejected above); LB-minted CIDs (impossible for a
-non-terminating dataplane); terminating QUIC in beep (out of scope).
+Traefik ships QUIC-LB CID support (traefik PR #14287), or a lightweight
+QUIC-LB-capable L7 or our own L7 (`bd show mayor-88n36`) becomes viable.
