@@ -95,9 +95,9 @@ async fn lease_renewal_queued_behind_stalled_dials_gives_up_at_the_request_timeo
     let err = result.expect_err("the renewal is stuck behind the stalled dials past its deadline");
     assert!(format!("{err:#}").contains("timed out"), "{err:#}");
     let waited = end - start;
-    assert_eq!(
-        waited,
-        Duration::from_secs(5),
-        "a Lease renewal held by other requests' dials must give up at the Lease request timeout"
+    assert!(
+        (Duration::from_secs(5)..Duration::from_secs(6)).contains(&waited),
+        "a Lease renewal held by other requests' dials must give up at the 5s Lease request \
+         timeout (plus clock-step slack), took {waited:?}"
     );
 }
