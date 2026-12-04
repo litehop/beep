@@ -57,5 +57,18 @@ provision:
     script: |
       #!/bin/bash
       set -euo pipefail
+
+      # unattended-upgrade restarts systemd-networkd, dropping the static v6 state the rigs seed.
+      units="apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service"
+      systemctl mask $units
+      for _ in $(seq 150); do
+        systemctl is-active --quiet $units || pgrep -x "(dpkg|unattended-upgr)" >/dev/null || break
+        sleep 2
+      done
+      if systemctl is-active --quiet $units || pgrep -x "(dpkg|unattended-upgr)" >/dev/null; then
+        echo "FAIL: apt/dpkg still busy after 300s" >&2
+        exit 1
+      fi
+
       apt-get update -qq
       apt-get install -y netcat-openbsd curl
