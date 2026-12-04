@@ -126,11 +126,24 @@ async fn watch_traffic_beyond_the_shared_window_does_not_delay_lease_renewal() {
     });
     let renewals = tokio::spawn(renew_forever(client));
     support::advance(Duration::from_secs(60)).await;
+
+    // Real loopback TLS throughput on a loaded host is not tied to the paused
+    // clock, so the flood may still be in flight after 60 virtual seconds.
+    // Wait for it on real time, with the clock frozen, rather than racing it.
+    let wanted = FLOOD / (64 * 1024);
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while events.load(std::sync::atomic::Ordering::SeqCst) <= wanted
+        && std::time::Instant::now() < deadline
+    {
+        tokio::task::yield_now().await;
+    }
     renewals.abort();
 
+    let delivered = events.load(std::sync::atomic::Ordering::SeqCst);
     assert!(
-        events.load(std::sync::atomic::Ordering::SeqCst) > FLOOD / (64 * 1024),
-        "the watch did not deliver the flood, so it proved nothing about the window"
+        delivered > wanted,
+        "the watch delivered {delivered} events, not the {wanted} needed to exceed the \
+         shared window: the flood was stuck, so this proved nothing about renewal"
     );
     let gap = max_gap(&server.st.puts.lock().unwrap());
     assert_eq!(
