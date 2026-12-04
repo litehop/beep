@@ -3,10 +3,10 @@
 **Answer:** keep 4-tuple pass-through (today's behaviour); if QUIC connection
 migration must survive, route on a server_id carried in the backend-chosen
 Connection ID and resolved statelessly on every node, not on a CID-to-flow
-map, and do not build it until the operator questions below are answered.
+map. Deferred by operator decision 2026-12-04; see the last section.
 
 Settles the open cost question of `docs/design/ebpf-lb-dataplane.md` (Conntrack
-section: "CID-based keying is deferred"). Status: proposal, not implemented.
+section: "CID-based keying is deferred"). Status: deferred, not implemented.
 
 ## What migration breaks today
 
@@ -90,24 +90,8 @@ steer from the stored pin.
   endpoint, tiny next to `FRONT_ENDPOINTS` (8192). Option A would instead
   contest the 16384-entry `FLOW_TABLE` (`main.rs:360`) with per-CID entries.
 
-## Needs data, deferred, operator questions
 
-Deferred (not designed here): encrypted CID decode; CID rotation handling
-beyond "decode every packet"; QUIC v2 and long-header edge cases.
+## Decision: deferred (operator, 2026-12-04)
 
-Needs data:
-
-- Fraction of client traffic that actually migrates or re-lands on another
-  node; if small, C remains right.
-- Whether any in-scope backend emits QUIC-LB CIDs at all.
-- Kernel support for crypto in tc eBPF on the target kernels.
-
-Operator questions:
-
-1. Is cross-node client landing real (ECMP/anycast on the front) or are
-   clients pinned to one node by upstream routing?
-2. Does beep own server_id assignment (CRD or ConfigMap and injection into
-   backends), or is QUIC migration out of scope for beep?
-3. Is plaintext server_id acceptable, avoiding the shared secret?
-4. May the wire format of beep's own state (`FlowKey`) stay unchanged, with
-   `SERVER_IDS` as a new map only?
+Migration support is not a v1.0 blocker. The reopen trigger and the settled
+facts are in `docs/decisions/quic-cid-keying.md`.
