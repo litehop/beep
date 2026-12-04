@@ -418,6 +418,32 @@ host's own listener on that port (sshd, kube-apiserver, kubelet). A Service
 port in the list is reported like a clash. Set the flag identically on every
 node.
 
+### Source ranges
+
+`spec.loadBalancerSourceRanges` restricts which clients may open a **new**
+connection to the Service's fronts. A client outside every listed CIDR is
+dropped at the front on the ingress node and creates no conntrack row. An
+empty or unset list admits every client, as before. IPv4 and IPv6 CIDRs are
+both honoured; a range only applies to fronts of its own address family, so a
+v6-only list admits no client on the Service's v4 fronts.
+
+- The check sees the original client address: beep never source-NATs, so
+  `externalTrafficPolicy: Cluster` needs no special handling.
+- Only new flows are checked. A connection admitted before a range was removed
+  or tightened keeps working until its conntrack rows expire (the same as
+  kube-proxy, whose rules only see a connection's first packet). The cost is
+  one flag test per new flow, plus one LPM-trie lookup when the Service sets
+  ranges; established packets pay nothing.
+- An entry that is not a CIDR fails closed: the Service's fronts admit no
+  client until the list is fixed, and the Service carries the condition
+  `beep.litehop.io/SourceRangesInvalid` and a Warning Event with reason
+  `InvalidSourceRanges`.
+- `SOURCE_RANGES` holds one row per front x allowed range (16384 rows; a front
+  exists per node address and Service port). A write that finds it full fails
+  the reconcile; the affected fronts admit no new client.
+- Non-first IPv4 fragments of a restricted front are not inspected and pass to
+  the host untouched, like every fragment of every front.
+
 ### Not supported
 
 beep does not forward these parts of a Service, and reports each on the

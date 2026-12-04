@@ -96,6 +96,10 @@ pub const UNSUPPORTED_CONDITION_TYPE: &str = "beep.litehop.io/UnsupportedSpecIgn
 /// because another Service owns them or they are reserved.
 pub const PORT_CONDITION_TYPE: &str = "beep.litehop.io/PortNotFronted";
 
+/// `status.conditions` type reporting `loadBalancerSourceRanges` entries that
+/// are not CIDRs.
+pub const SOURCE_RANGES_CONDITION_TYPE: &str = "beep.litehop.io/SourceRangesInvalid";
+
 /// One condition beep wants set on a Service. It also becomes a Warning Event
 /// when it first appears or its message changes.
 #[derive(Debug, Clone, PartialEq, Eq)]

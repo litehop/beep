@@ -62,7 +62,7 @@ use aya_ebpf::{
         bpf_skb_get_tunnel_opt, bpf_skb_set_tunnel_key, bpf_skb_set_tunnel_opt,
     },
     macros::{classifier, map},
-    maps::{Array, HashMap, LruHashMap, PerCpuArray},
+    maps::{lpm_trie::Key as LpmKey, Array, HashMap, LpmTrie, LruHashMap, PerCpuArray},
     programs::TcContext,
     EbpfContext,
 };
@@ -72,15 +72,15 @@ use beep_common::{
     encode_pod_id_option, encode_tcp_flow_key, flow_step, flow_step_flags, forward_admission,
     front_flow_hash, fwd_pending_affinity_pin, geneve_vni_class, ingress_steer, ipv4_fragment,
     ipv4_mapped_v6, is_redirected_return_mark, occupant_conflicts, peer_node_admission,
-    resolve_backend_src_port, return_authorization, reverse_occupant, tunnel_remote_addr,
-    unmap_ipv4, AddressRewriteChecksums, BackendPortDecision, BackendPortResolution, Config,
-    DecapForwardPodAdmission, EgressReturnAdmission, EgressReturnOutcome, FlowDirection, FlowKey,
-    FlowSide, FlowStep, FlowValue, ForwardAdmission, ForwardFlowValue, FrontEndpoint,
-    FrontEndpointKey, FrontMeta, FwdPendingPin, GcParity, GeneveVniClass, IngressSteer,
-    Ipv4Fragment, LbFrontBackend, LbFrontKey, PeerNodeAdmission, PortMemoValue,
-    ReturnAuthorization, RevFlowValue, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC,
-    GENEVE_OPT_CLASS, IPPROTO_TCP, IPPROTO_UDP, POD_ID_OPT_LEN, REDIRECTED_RETURN_MARK, VNI_FWD,
-    VNI_RET,
+    resolve_backend_src_port, return_authorization, reverse_occupant, source_admitted,
+    source_range_prefix_len, tunnel_remote_addr, unmap_ipv4, AddressRewriteChecksums,
+    BackendPortDecision, BackendPortResolution, Config, DecapForwardPodAdmission,
+    EgressReturnAdmission, EgressReturnOutcome, FlowDirection, FlowKey, FlowSide, FlowStep,
+    FlowValue, ForwardAdmission, ForwardFlowValue, FrontEndpoint, FrontEndpointKey, FrontMeta,
+    FwdPendingPin, GcParity, GeneveVniClass, IngressSteer, Ipv4Fragment, LbFrontBackend,
+    LbFrontKey, PeerNodeAdmission, PortMemoValue, ReturnAuthorization, RevFlowValue,
+    SourceRangeData, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC, GENEVE_OPT_CLASS, IPPROTO_TCP,
+    IPPROTO_UDP, POD_ID_OPT_LEN, REDIRECTED_RETURN_MARK, VNI_FWD, VNI_RET,
 };
 
 // `VNI_FWD`/`VNI_RET` (beep_common) distinguish the two directions;
@@ -175,6 +175,17 @@ static FRONT_META: HashMap<LbFrontKey, FrontMeta> =
 #[map]
 static FRONT_ENDPOINTS: HashMap<FrontEndpointKey, FrontEndpoint> =
     HashMap::with_max_entries(8192, BPF_F_NO_PREALLOC);
+
+/// Allowed client prefixes of fronts whose `FrontMeta.flags` carries
+/// `FRONT_FLAG_SOURCE_RANGES` (`spec.loadBalancerSourceRanges`). Key: LPM
+/// `{prefix_len, SourceRangeData}` -- the 160-bit front tuple matches exactly
+/// and the client address by longest prefix (`beep_common::source_range_prefix_len`).
+/// Read only to admit a NEW flow of a restricted front (`ingress_backend`);
+/// established and pending flows never consult it. The kernel adds
+/// `BPF_F_NO_PREALLOC` to every LPM trie; `max_entries` is a fixed cap, one
+/// row per front x allowed prefix, written by the controller only.
+#[map]
+static SOURCE_RANGES: LpmTrie<SourceRangeData, u8> = LpmTrie::with_max_entries(16384, 0);
 
 /// Single-slot per-CPU counter: lookups where `FRONT_META` named a front
 /// but its endpoint was missing (or the count was zero). Traffic for that
@@ -402,6 +413,15 @@ fn front_meta_get(front: LbFrontKey) -> Option<FrontMeta> {
 }
 
 #[inline(always)]
+fn client_in_source_ranges(front: LbFrontKey, client: [u8; 16]) -> bool {
+    let key = LpmKey::new(
+        source_range_prefix_len(128),
+        SourceRangeData { front, client },
+    );
+    SOURCE_RANGES.get(&key).is_some()
+}
+
+#[inline(always)]
 fn front_endpoints_get(key: FrontEndpointKey) -> Option<FrontEndpoint> {
     // SAFETY: as `flow_table_get_forward`.
     FRONT_ENDPOINTS.get_ptr(&key).map(|p| unsafe { *p })
@@ -522,6 +542,14 @@ fn ingress_backend(
     } else {
         fwd_pending_get(flow_key)
     };
+    // Only a flow with no pin is new; an admitted flow keeps going after its
+    // range is tightened, until its rows expire.
+    if established.is_none()
+        && pending.is_none()
+        && !source_admitted(meta.flags, || client_in_source_ranges(front, client_ip))
+    {
+        return Err(TC_ACT_SHOT);
+    }
     let steer = ingress_steer(
         meta,
         established,
