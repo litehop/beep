@@ -24,6 +24,7 @@ use crate::reconcile::{
     self, DesiredEntries, Endpoint, EndpointPolicy, EndpointSliceView, NodeContext, Protocol,
     ServicePort, ServiceView,
 };
+use crate::source_ranges::SourceRanges;
 use crate::status::Notice;
 
 /// Namespace+name identity for a Service and the EndpointSlices that back
@@ -74,6 +75,7 @@ struct RawService {
     ip_families: Vec<Family>,
     policy: EndpointPolicy,
     client_ip_affinity: bool,
+    source_ranges: SourceRanges,
     /// `port/PROTOCOL` of every port beep cannot front (SCTP).
     unsupported_ports: Vec<String>,
     /// `metadata.creationTimestamp` (RFC 3339 UTC, so it sorts as text).
@@ -350,6 +352,14 @@ fn parse_service(obj: &Value) -> Option<RawService> {
         ip_families,
         policy,
         client_ip_affinity: reconcile::client_ip_affinity(obj["spec"]["sessionAffinity"].as_str()),
+        source_ranges: SourceRanges::parse(
+            obj["spec"]["loadBalancerSourceRanges"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .map(|e| e.as_str().unwrap_or("<non-string entry>")),
+        ),
         unsupported_ports,
         created: obj["metadata"]["creationTimestamp"]
             .as_str()
@@ -838,11 +848,26 @@ impl WatchState {
         })
     }
 
+    /// `spec.loadBalancerSourceRanges` entries that are not CIDRs. The Service
+    /// stays restricted and admits no client until they are fixed.
+    fn source_ranges_notice(&self, key: &ServiceKey) -> Option<Notice> {
+        let invalid = self.services.get(key)?.source_ranges.invalid();
+        (!invalid.is_empty()).then(|| Notice {
+            type_: crate::status::SOURCE_RANGES_CONDITION_TYPE,
+            reason: "InvalidSourceRanges",
+            message: format!(
+                "loadBalancerSourceRanges has invalid CIDR(s) {invalid:?}; the Service admits \
+                 no client until they are fixed"
+            ),
+        })
+    }
+
     /// Every condition `key` should carry on this node.
     pub fn notices(&self, key: &ServiceKey) -> Vec<Notice> {
         self.unsupported_notice(key)
             .into_iter()
             .chain(self.port_notice(key))
+            .chain(self.source_ranges_notice(key))
             .collect()
     }
 
@@ -1348,7 +1373,7 @@ impl WatchState {
                         family_label(*front_ip),
                     ));
                 }
-                aggregate.fronts.extend(desired.fronts);
+                aggregate.add_source_ranges(&svc.source_ranges, desired.fronts);
             }
         }
         for msg in newly_warned(&mut self.other_family_warned.lock().unwrap(), warnings) {
@@ -4763,6 +4788,78 @@ mod tests {
             beep_common::FRONT_FLAG_CLIENT_IP_AFFINITY,
             "sessionAffinity is read from the Service spec; ignoring it breaks sticky sessions"
         );
+    }
+
+    fn desired_for_source_ranges(ranges: Option<Value>) -> (DesiredEntries, Vec<Notice>) {
+        let mut state = WatchState::default();
+        let fields = match ranges {
+            Some(r) => serde_json::json!({"loadBalancerSourceRanges": r}),
+            None => serde_json::json!({}),
+        };
+        state.apply_service_event(&policy_service("restricted", fields));
+        state.apply_node_event(&serde_json::json!({
+            "type": "ADDED",
+            "object": {
+                "metadata": {"name": "node-a"},
+                "status": {"addresses": [{"type": "InternalIP", "address": "10.0.0.5"}]},
+            },
+        }));
+        state.mark_fully_listed();
+        state.apply_endpoint_slice_event(&policy_slice(
+            "restricted",
+            &[("10.244.0.9", "node-a", true, true)],
+        ));
+        let key = ServiceKey {
+            namespace: "default".into(),
+            name: "restricted".into(),
+        };
+        let notices = state.notices(&key);
+        (state.desired(&node(Ipv4Addr::new(10, 0, 0, 5))), notices)
+    }
+
+    #[test]
+    fn load_balancer_source_ranges_reach_the_front_flag_and_the_trie_rows() {
+        let (desired, notices) =
+            desired_for_source_ranges(Some(serde_json::json!(["192.0.2.0/24", "198.51.100.7/32"])));
+        let front = desired.fronts.values().next().expect("one front");
+        assert_eq!(
+            front.flags & beep_common::FRONT_FLAG_SOURCE_RANGES,
+            beep_common::FRONT_FLAG_SOURCE_RANGES,
+            "ignoring the field leaves the front open to every client"
+        );
+        assert_eq!(desired.source_ranges.len(), 2);
+        assert!(notices.is_empty(), "valid ranges raise no condition");
+    }
+
+    #[test]
+    fn unset_or_empty_source_ranges_leave_the_front_unrestricted() {
+        for ranges in [None, Some(serde_json::json!([]))] {
+            let (desired, _) = desired_for_source_ranges(ranges);
+            let front = desired.fronts.values().next().expect("one front");
+            assert_eq!(front.flags & beep_common::FRONT_FLAG_SOURCE_RANGES, 0);
+            assert!(desired.source_ranges.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_invalid_source_range_restricts_the_front_to_nobody_and_raises_a_condition() {
+        let (desired, notices) =
+            desired_for_source_ranges(Some(serde_json::json!(["192.0.2.0/24", "not-a-cidr"])));
+        let front = desired.fronts.values().next().expect("one front");
+        assert_ne!(
+            front.flags & beep_common::FRONT_FLAG_SOURCE_RANGES,
+            0,
+            "an invalid list must not fall back to an open front"
+        );
+        assert!(
+            desired.source_ranges.is_empty(),
+            "no row may admit a client while an entry is invalid"
+        );
+        let notice = notices
+            .iter()
+            .find(|n| n.type_ == crate::status::SOURCE_RANGES_CONDITION_TYPE)
+            .expect("an invalid entry must be reported on the Service");
+        assert!(notice.message.contains("not-a-cidr"), "{}", notice.message);
     }
 
     fn svc_with_type_and_ingress(service_type: &str, ingress: &[&str]) -> Value {

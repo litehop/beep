@@ -30,9 +30,10 @@ use aya::{
     Ebpf, EbpfLoader,
 };
 use beep_common::{
-    decode_tcp_flow_key, encode_flow_key, ipv4_mapped_v6, parity_sweep_deletes, port_memo_wanted,
-    sweep_class, wire_ip, Config, FlowDirection, FlowKey, FlowValue, ForwardFlowValue, GcParity,
-    TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC, IPPROTO_TCP, IPPROTO_UDP, TCP_FLOW_KEY_LEN,
+    decode_tcp_flow_key, encode_flow_key, ipv4_mapped_v6, parity_sweep_deletes, parse_source_cidr,
+    port_memo_wanted, sweep_class, wire_ip, Config, FlowDirection, FlowKey, FlowValue,
+    ForwardFlowValue, GcParity, SourceCidr, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC,
+    IPPROTO_TCP, IPPROTO_UDP, TCP_FLOW_KEY_LEN,
 };
 use clap::ValueEnum;
 use pin_migrate::{
@@ -44,8 +45,9 @@ use pin_migrate::{
 // `#[map]` statics). Pinned by name below so a loader restart reuses them
 // instead of `Ebpf::load` creating an empty set -- an omission here silently
 // drops that map's state on every restart with no build-time signal.
-pub const MAP_NAMES: [&str; 9] = [
+pub const MAP_NAMES: [&str; 10] = [
     "CONFIG",
+    "SOURCE_RANGES",
     "UPLINK_CONFIG",
     "FRONT_META",
     "FRONT_ENDPOINTS",
@@ -115,6 +117,10 @@ pub struct Fixture {
     /// Optional trailing `affinity` field: the front hashes new flows on the
     /// client IP alone (`FRONT_FLAG_CLIENT_IP_AFFINITY`).
     pub client_ip_affinity: bool,
+    /// Optional trailing CIDR: the front admits new flows only from clients
+    /// inside it (`FRONT_FLAG_SOURCE_RANGES`). Repeat the front's `--fixture`
+    /// with another CIDR to allow more than one range.
+    pub source_range: Option<SourceCidr>,
 }
 
 /// Widens a *wire-token* address field (`Fixture::front_ip`/`pod_ip`) into
@@ -177,26 +183,39 @@ fn split_fixture_fields(s: &str) -> Vec<&str> {
 
 pub fn parse_fixture(s: &str) -> Result<Fixture, String> {
     let parts = split_fixture_fields(s);
-    let ([front_ip, front_port, proto, backend_node_ip, pod_ip, target_port], client_ip_affinity) =
-        match parts.as_slice() {
-            [a, b, c, d, e, f] => ([*a, *b, *c, *d, *e, *f], false),
-            [a, b, c, d, e, f, "affinity"] => ([*a, *b, *c, *d, *e, *f], true),
-            _ => {
-                return Err(format!(
-                "expected front_ip:front_port:proto:backend_node_ip:pod_ip:target_port[:affinity] \
-                     (bracket an IPv6 address, e.g. `[2001:db8::1]`), got `{s}`"
-            ))
-            }
-        };
+    let usage = || {
+        format!(
+            "expected front_ip:front_port:proto:backend_node_ip:pod_ip:target_port\
+             [:affinity][:allowed_cidr] (bracket an IPv6 address or CIDR, e.g. `[2001:db8::1]`), \
+             got `{s}`"
+        )
+    };
+    let [front_ip, front_port, proto, backend_node_ip, pod_ip, target_port, tail @ ..] =
+        parts.as_slice()
+    else {
+        return Err(usage());
+    };
+    let mut client_ip_affinity = false;
+    let mut source_range = None;
+    for field in tail {
+        if *field == "affinity" && !client_ip_affinity {
+            client_ip_affinity = true;
+        } else if let (None, Some(cidr)) = (source_range, parse_source_cidr(field)) {
+            source_range = Some(cidr);
+        } else {
+            return Err(usage());
+        }
+    }
     Ok(Fixture {
         client_ip_affinity,
+        source_range,
         front_ip: front_ip
             .parse()
             .map_err(|e| format!("front_ip `{front_ip}`: {e}"))?,
         front_port: front_port
             .parse()
             .map_err(|e| format!("front_port `{front_port}`: {e}"))?,
-        proto: match proto {
+        proto: match *proto {
             "tcp" => Proto::Tcp,
             "udp" => Proto::Udp,
             other => return Err(format!("proto: expected `tcp` or `udp`, got `{other}`")),
@@ -2489,6 +2508,25 @@ mod tests {
         let flagged = parse_fixture("10.0.0.5:80:tcp:10.0.0.6:10.244.1.7:8080:affinity").unwrap();
         assert!(!plain.client_ip_affinity);
         assert!(flagged.client_ip_affinity);
+    }
+
+    #[test]
+    fn trailing_cidr_restricts_the_fixture_and_combines_with_affinity() {
+        let base = "10.0.0.5:80:tcp:10.0.0.6:10.244.1.7:8080";
+        assert!(parse_fixture(base).unwrap().source_range.is_none());
+        let both = parse_fixture(&format!("{base}:affinity:192.0.2.0/24")).unwrap();
+        assert!(both.client_ip_affinity);
+        assert_eq!(both.source_range, parse_source_cidr("192.0.2.0/24"));
+        let v6 = parse_fixture(&format!("{base}:[2001:db8::/32]")).unwrap();
+        assert_eq!(v6.source_range, parse_source_cidr("2001:db8::/32"));
+        for bad in [
+            "192.0.2.0/24:10.0.0.0/8",
+            "affinity:affinity",
+            "192.0.2.0/33",
+        ] {
+            let s = format!("{base}:{bad}");
+            assert!(parse_fixture(&s).is_err(), "`{s}` must be rejected");
+        }
     }
 
     #[test]
