@@ -133,9 +133,13 @@ async fn watch_traffic_beyond_the_shared_window_does_not_delay_lease_renewal() {
     // stalls it and trips the deadline.
     let wanted = FLOOD / (64 * 1024);
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    while events.load(std::sync::atomic::Ordering::SeqCst) <= wanted
+    while (events.load(std::sync::atomic::Ordering::SeqCst) <= wanted
+        || server.st.puts.lock().unwrap().is_empty())
         && std::time::Instant::now() < deadline
     {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..100_000 {
         tokio::task::yield_now().await;
     }
     support::advance(Duration::from_secs(60)).await;
