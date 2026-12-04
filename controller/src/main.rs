@@ -666,6 +666,7 @@ fn own_node_ips_changed(before: &[IpAddr], after: &[IpAddr]) -> bool {
 /// not an async fn, so a network round trip here can't be awaited inline
 /// without blocking the single `current_thread` runtime this process's
 /// other two list-watches also depend on.
+#[allow(clippy::too_many_arguments)]
 fn publish_ingress(
     client: &Arc<HyperApiClient>,
     pending: &Arc<Mutex<PublishRetry>>,
