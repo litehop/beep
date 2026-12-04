@@ -19,8 +19,9 @@ use anyhow::Context;
 use aya::programs::TcAttachType;
 use beep::{
     attach_and_pin, disable_rp_filter, ensure_geneve_iface, front_map_max_entries, load_ebpf,
-    parse_iface_name, populate_config, populate_uplink_config, DEFAULT_ENDPOINTS_PER_FRONT,
-    DEFAULT_MAX_FRONTS, DEFAULT_NODE_ALLOW_MAX_ENTRIES, DEFAULT_POD_TARGETS_MAX_ENTRIES,
+    parse_iface_name, populate_config, populate_uplink_config, CLOSED_TCP_TIMEOUT,
+    DEFAULT_ENDPOINTS_PER_FRONT, DEFAULT_MAX_FRONTS, DEFAULT_NODE_ALLOW_MAX_ENTRIES,
+    DEFAULT_POD_TARGETS_MAX_ENTRIES,
 };
 use beep_controller::{
     apply::{PinCheck, PinnedMaps},
@@ -516,6 +517,35 @@ fn sweep_bucket(unix_secs: u64, interval_secs: u64) -> u64 {
     unix_secs / interval_secs
 }
 
+/// Logs the `FLOW_TABLE` refusal counter and occupancy (`scanned` rows of the
+/// pinned table's `max_entries`): always when `always`, and as a WARN whenever
+/// promotions were refused since the last call or the table is at least 90 %
+/// full. A full table silently looks like a client-side connect failure.
+fn log_flow_table_pressure(
+    maps: &Mutex<PinnedMaps>,
+    scanned: usize,
+    refused_before: &mut u64,
+    always: bool,
+) {
+    let pressure = maps.lock().unwrap().flow_table_pressure();
+    let (refused, max) = match pressure {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("controller: WARN reading the flow-table refusal counter failed: {e:#}");
+            return;
+        }
+    };
+    let warn = beep_common::table_pressure_warn(refused, *refused_before, scanned, max);
+    if warn || always {
+        eprintln!(
+            "controller: {}flow table: refused={refused} (+{}) occupancy={scanned}/{max}",
+            if warn { "WARN " } else { "" },
+            refused.saturating_sub(*refused_before),
+        );
+    }
+    *refused_before = refused;
+}
+
 /// Idle-GC of `FLOW_TABLE`: per protocol class, every interval delete the rows
 /// whose parity bit differs from the class's global parity (rows no packet
 /// matched since the previous flip), then flip that parity in `CONFIG`. A
@@ -540,10 +570,15 @@ async fn run_idle_sweep_loop(
             .with_context(|| format!("reading the pinned {name} idle-sweep parity"))?;
         classes.push((proto, name, secs, sweep_bucket(start, secs), parity));
     }
+    let closed_secs = CLOSED_TCP_TIMEOUT.as_secs().max(1);
+    let mut closed_bucket = sweep_bucket(start, closed_secs);
+    let mut closed_seen = HashSet::new();
+    let mut refused_before = 0;
     loop {
         let next = classes
             .iter()
             .map(|(_, _, secs, bucket, _)| (bucket + 1) * secs)
+            .chain([(closed_bucket + 1) * closed_secs])
             .min()
             .expect("two classes");
         tokio::time::sleep(Duration::from_secs(next.saturating_sub(unix_secs()).max(1))).await;
@@ -580,8 +615,27 @@ async fn run_idle_sweep_loop(
                          {deleted}, took {:?}",
                         started.elapsed()
                     );
+                    log_flow_table_pressure(&maps, scanned, &mut refused_before, true);
                 }
                 Err(e) => eprintln!("controller: WARN {name} idle sweep failed: {e:#}"),
+            }
+        }
+        if sweep_bucket(now, closed_secs) > closed_bucket {
+            closed_bucket = sweep_bucket(now, closed_secs);
+            let started = Instant::now();
+            let swept = maps.lock().unwrap().sweep_closed_flows(&mut closed_seen);
+            match swept {
+                Ok((scanned, deleted)) => {
+                    if deleted > 0 {
+                        eprintln!(
+                            "controller: closed-row sweep: scanned {scanned} flow rows, \
+                             deleted {deleted}, took {:?}",
+                            started.elapsed()
+                        );
+                    }
+                    log_flow_table_pressure(&maps, scanned, &mut refused_before, false);
+                }
+                Err(e) => eprintln!("controller: WARN closed-row sweep failed: {e:#}"),
             }
         }
     }
@@ -1864,6 +1918,14 @@ mod tests {
                 "a controller up for one interval from {restart_at} must have swept"
             );
         }
+    }
+
+    // At the 120 s UDP linger a 16K table fills at about 70 closed
+    // connections a second; the closed-row sweep must sit well below that.
+    #[test]
+    fn closed_tcp_rows_linger_far_shorter_than_the_udp_sweep() {
+        assert_eq!(CLOSED_TCP_TIMEOUT, Duration::from_secs(10));
+        assert!(CLOSED_TCP_TIMEOUT.as_secs() * 10 <= DEFAULT_UDP_IDLE_SWEEP_SECS);
     }
 
     // The sweep intervals are the operator's only handle on how long an idle

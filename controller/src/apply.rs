@@ -28,7 +28,7 @@ use std::{
 use anyhow::Context;
 use aya::maps::{
     lpm_trie::{Key as LpmKey, LpmTrie},
-    HashMap as AyaHashMap, Map, MapData, MapInfo,
+    HashMap as AyaHashMap, Map, MapData, MapInfo, PerCpuArray,
 };
 use beep::front_swap::{
     apply_fronts, DesiredFront, FailureKind, FrontCapacity, FrontFailure, RecentSwaps,
@@ -60,6 +60,11 @@ pub struct PinnedMaps {
     fwd_pending: AyaHashMap<MapData, TcpFlowKey, PendingForwardValue>,
     rev_pending: AyaHashMap<MapData, FlowKey, PendingReverseValue>,
     flow_table: AyaHashMap<MapData, FlowKey, FlowValue>,
+    /// The pinned `FLOW_TABLE`'s `max_entries`, the denominator of its
+    /// occupancy.
+    flow_table_max: u32,
+    /// Read-only: its `FLOW_TABLE_FULL_REFUSED_SLOT` counts refused promotions.
+    front_misses: PerCpuArray<MapData, u64>,
     /// "Has `fronts_known` ever been true in this process." Starts `false`
     /// on every controller start (including a restart), and once
     /// `apply` observes `fronts_known == true` it stays `true` for the rest
@@ -175,7 +180,20 @@ fn current_pin_ids(pin_dir: &Path) -> anyhow::Result<PinIds> {
         .collect()
 }
 
-const PIN_NAMES: [&str; 8] = [
+fn open_front_misses(
+    pin_dir: &Path,
+    ids: &mut PinIds,
+) -> anyhow::Result<PerCpuArray<MapData, u64>> {
+    let path = pin_dir.join("FRONT_MISSES");
+    let map_data = MapData::from_pin(&path)
+        .with_context(|| format!("opening pinned map `FRONT_MISSES` from {}", path.display()))?;
+    ids.push(("FRONT_MISSES", held_id(&map_data, "FRONT_MISSES")?));
+    PerCpuArray::try_from(Map::PerCpuArray(map_data))
+        .context("map `FRONT_MISSES` is not a BPF_MAP_TYPE_PERCPU_ARRAY")
+}
+
+const PIN_NAMES: [&str; 9] = [
+    "FRONT_MISSES",
     "FRONT_META",
     "FRONT_ENDPOINTS",
     "POD_TARGETS",
@@ -286,7 +304,7 @@ impl PinnedMaps {
             pod_targets: open_hash_map(pin_dir, "POD_TARGETS", &mut ids)?,
             node_allow: open_hash_map(pin_dir, "NODE_ALLOW", &mut ids)?,
             source_ranges: open_source_ranges(pin_dir, &mut ids)?,
-            // Both `FWD_PENDING`/`FLOW_TABLE` are `BPF_MAP_TYPE_LRU_HASH`
+            // `FWD_PENDING`/`REV_PENDING` are `BPF_MAP_TYPE_LRU_HASH`
             // (`ebpf/src/main.rs`), not `BPF_MAP_TYPE_HASH` -- `open_hash_map`
             // still opens them correctly regardless: aya's `HashMap<K, V>`
             // wrapper accepts either kernel map type on conversion (its
@@ -297,6 +315,8 @@ impl PinnedMaps {
             fwd_pending: open_hash_map(pin_dir, "FWD_PENDING", &mut ids)?,
             rev_pending: open_hash_map(pin_dir, "REV_PENDING", &mut ids)?,
             flow_table: open_hash_map(pin_dir, "FLOW_TABLE", &mut ids)?,
+            flow_table_max: pinned_max_entries(pin_dir, "FLOW_TABLE")?,
+            front_misses: open_front_misses(pin_dir, &mut ids)?,
             fronts_ever_known: false,
             known_backends: HashMap::new(),
             orphans_swept: false,
@@ -465,6 +485,25 @@ impl PinnedMaps {
         parity: beep_common::GcParity,
     ) -> anyhow::Result<(usize, usize)> {
         beep::sweep_idle_flows(&mut self.flow_table, proto, parity)
+    }
+
+    /// One closed-row delete pass (`beep::sweep_closed_flows`): returns
+    /// `(rows scanned, rows deleted)`.
+    pub fn sweep_closed_flows(
+        &mut self,
+        seen: &mut HashSet<FlowKey>,
+    ) -> anyhow::Result<(usize, usize)> {
+        beep::sweep_closed_flows(&mut self.flow_table, seen)
+    }
+
+    /// Promotions `FLOW_TABLE` refused since the dataplane loaded, summed over
+    /// CPUs, and the table's `max_entries`.
+    pub fn flow_table_pressure(&self) -> anyhow::Result<(u64, u32)> {
+        let per_cpu = self
+            .front_misses
+            .get(&beep_common::FLOW_TABLE_FULL_REFUSED_SLOT, 0)
+            .context("reading the FRONT_MISSES refused-promotion counter")?;
+        Ok((per_cpu.iter().sum(), self.flow_table_max))
     }
 
     /// Whether a swapped front's `g-1` grace has run out, so a reconcile pass

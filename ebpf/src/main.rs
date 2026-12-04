@@ -72,17 +72,17 @@ use beep_common::{
     encode_pod_id_option, encode_tcp_flow_key, flow_step, flow_step_flags, forward_admission,
     front_flow_hash, fwd_pending_affinity_pin, geneve_vni_class, ingress_steer, ipv4_fragment,
     ipv4_mapped_v6, is_redirected_return_mark, occupant_conflicts, peer_node_admission,
-    pending_client_step, pending_return_step, resolve_backend_src_port, return_authorization,
-    reverse_occupant, source_admitted, source_range_prefix_len, tunnel_remote_addr, unmap_ipv4,
-    AddressRewriteChecksums, BackendPortDecision, BackendPortResolution, Config,
-    DecapForwardPodAdmission, EgressReturnAdmission, EgressReturnOutcome, FlowDirection, FlowKey,
-    FlowSide, FlowStep, FlowValue, ForwardAdmission, ForwardFlowValue, FrontEndpoint,
-    FrontEndpointKey, FrontMeta, FwdPendingPin, GcParity, GeneveVniClass, IngressSteer,
-    Ipv4Fragment, LbFrontBackend, LbFrontKey, PeerNodeAdmission, PendingForwardValue,
-    PendingReverseValue, PendingStep, PortMemoValue, ReturnAuthorization, RevFlowValue,
-    SourceRangeData, SynAck, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC, GENEVE_OPT_CLASS,
-    IPPROTO_TCP, IPPROTO_UDP, POD_ID_OPT_LEN, REDIRECTED_RETURN_MARK, TCP_FLOW_KEY_LEN, VNI_FWD,
-    VNI_RET,
+    pending_client_step, pending_return_step, promote_reverse_pair, resolve_backend_src_port,
+    return_authorization, reverse_occupant, source_admitted, source_range_prefix_len,
+    tunnel_remote_addr, unmap_ipv4, AddressRewriteChecksums, BackendPortDecision,
+    BackendPortResolution, Config, DecapForwardPodAdmission, EgressReturnAdmission,
+    EgressReturnOutcome, FlowDirection, FlowKey, FlowSide, FlowStep, FlowValue, ForwardAdmission,
+    ForwardFlowValue, FrontEndpoint, FrontEndpointKey, FrontMeta, FwdPendingPin, GcParity,
+    GeneveVniClass, IngressSteer, Ipv4Fragment, LbFrontBackend, LbFrontKey, PeerNodeAdmission,
+    PendingForwardValue, PendingReverseValue, PendingStep, PortMemoValue, ReturnAuthorization,
+    RevFlowValue, SourceRangeData, SynAck, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC,
+    FLOW_TABLE_FULL_REFUSED_SLOT, FRONT_MISS_SLOT, FRONT_MISS_SLOTS, GENEVE_OPT_CLASS, IPPROTO_TCP,
+    IPPROTO_UDP, POD_ID_OPT_LEN, REDIRECTED_RETURN_MARK, TCP_FLOW_KEY_LEN, VNI_FWD, VNI_RET,
 };
 
 // `VNI_FWD`/`VNI_RET` (beep_common) distinguish the two directions;
@@ -189,16 +189,17 @@ static FRONT_ENDPOINTS: HashMap<FrontEndpointKey, FrontEndpoint> =
 #[map]
 static SOURCE_RANGES: LpmTrie<SourceRangeData, u8> = LpmTrie::with_max_entries(16384, 0);
 
-/// Single-slot per-CPU counter: lookups where `FRONT_META` named a front
-/// but its endpoint was missing (or the count was zero). Traffic for that
-/// front has no usable endpoint, so the packet is silently dropped
+/// Per-CPU counters. Slot `FRONT_MISS_SLOT`: lookups where `FRONT_META` named
+/// a front but its endpoint was missing (or the count was zero). Traffic for
+/// that front has no usable endpoint, so the packet is silently dropped
 /// (`TC_ACT_SHOT`). Counted on the ingress path only. A non-zero value means
 /// the front has no endpoint (no pod is ready anywhere; the controller falls
 /// back cluster-wide for `externalTrafficPolicy: Local` without a local pod),
 /// or the controller's generation-swap protocol was violated or an endpoint
-/// write failed.
+/// write failed. Slot `FLOW_TABLE_FULL_REFUSED_SLOT`: promotions `FLOW_TABLE`
+/// refused because it was full; each dropped its packet.
 #[map]
-static FRONT_MISSES: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
+static FRONT_MISSES: PerCpuArray<u64> = PerCpuArray::with_max_entries(FRONT_MISS_SLOTS, 0);
 
 /// Backend-local: which pod IPs are this node's own beep backend Pods,
 /// keyed on pod IP alone -- deliberately NOT on target port, unlike
@@ -354,7 +355,7 @@ static REV_PENDING: LruHashMap<FlowKey, PendingReverseValue> =
 /// `RevFlowValue`'s shape) -- see its own doc comment.
 ///
 /// A node serving BOTH roles at once (common at small/single-digit endpoint
-/// counts) shares one LRU capacity pool between them. Both roles are
+/// counts) shares one capacity pool between them. Both roles are
 /// admission-gated: forward rows enter only from `FWD_PENDING`, reverse and
 /// `PortMemo` rows only from `REV_PENDING`, each on a confirmed flow, so
 /// only flows that completed a handshake (TCP) or got a pod reply (UDP)
@@ -371,11 +372,14 @@ static REV_PENDING: LruHashMap<FlowKey, PendingReverseValue> =
 /// pair it replaces and gives back the full combined capacity as one
 /// flexible pool -- strictly dominates 8192 for both node shapes.
 ///
-/// Still evicting: confirmed flows beyond `max_entries` push out the least
-/// recently used ones, so size it above the expected concurrent established
-/// flows (about 144 B of locked kernel memory per entry).
+/// Non-evicting: a plain hash, so a flood can never push out an established
+/// flow. A promotion into a full table is refused (counted in
+/// `FLOW_TABLE_FULL_REFUSED_SLOT`, the promoting packet dropped, the pending
+/// row kept for the retransmit) and the controller's sweeps free slots, so
+/// size it above the expected concurrent established flows (about 144 B of
+/// locked kernel memory per entry).
 #[map]
-static FLOW_TABLE: LruHashMap<FlowKey, FlowValue> = LruHashMap::with_max_entries(16384, 0);
+static FLOW_TABLE: HashMap<FlowKey, FlowValue> = HashMap::with_max_entries(16384, 0);
 
 /// `FLOW_TABLE.get` plus the union-field read for the caller's own role,
 /// each wrapped so every call site names which role it expects instead of
@@ -390,11 +394,13 @@ static FLOW_TABLE: LruHashMap<FlowKey, FlowValue> = LruHashMap::with_max_entries
 #[inline(always)]
 fn flow_table_get_forward(key: FlowKey) -> Option<ForwardFlowValue> {
     // SAFETY: `get_ptr` yields a non-null pointer into the map element,
-    // copied before any other helper call. FLOW_TABLE is written only via
-    // map `insert` (replaces the whole element) and loader `remove`, so a
-    // reader sees a whole old or new value, never a torn one. Invariant:
-    // FLOW_TABLE must never get an in-place writer (`get_ptr_mut`,
-    // BPF_F_LOCK); that would make this copy racy.
+    // copied before any other helper call. A row's identity bytes change only
+    // through map `insert`/`remove` (a whole-element replace), so a reader
+    // never sees a torn identity. Invariant: the only in-place writer is the
+    // `flags` u16 store (`flow_table_set_flags`, `commit_reverse_row`), which
+    // an aligned 2-byte store makes atomic; a reader sees the old or the new
+    // flags, and the doc'd race on them is benign. Any other field must keep
+    // going through `insert`.
     FLOW_TABLE.get_ptr(&key).map(|p| unsafe { (*p).forward })
 }
 
@@ -500,32 +506,66 @@ fn port_memo_get(key: &FlowKey) -> Option<PortMemoValue> {
 
 /// Persists a remap decision next to the reverse row it belongs to: in
 /// `FLOW_TABLE` if that row is already confirmed, else in `REV_PENDING`, from
-/// where `promote_port_memo` moves it along with the row.
+/// where `promote_reverse_row` moves it along with the row. `false` means the
+/// memo was not stored (a full `FLOW_TABLE` is counted) and the caller drops
+/// the packet: a remapped flow without its memo would be mis-NATed.
 #[inline(always)]
-fn insert_port_memo(rev_key: &FlowKey, memo_key: &FlowKey, backend_src_port: u16) -> Option<()> {
+fn insert_port_memo(rev_key: &FlowKey, memo_key: &FlowKey, backend_src_port: u16) -> bool {
     let memo = FlowValue::from_port_memo(PortMemoValue { backend_src_port });
     if FLOW_TABLE.get_ptr(rev_key).is_some() {
-        FLOW_TABLE.insert(memo_key, &memo, 0).ok()
+        let stored = FLOW_TABLE.insert(memo_key, &memo, 0).is_ok();
+        if !stored {
+            count_flow_table_refused();
+        }
+        stored
     } else {
         let row = PendingReverseValue {
             row: memo,
             synack: SynAck::default(),
         };
-        REV_PENDING.insert(memo_key, &row, 0).ok()
+        REV_PENDING.insert(memo_key, &row, 0).is_ok()
     }
 }
 
-/// Moves the pending `PortMemo` row under `key`, if any, into `FLOW_TABLE`,
-/// so a confirmed remapped flow keeps its memo.
+/// Moves a confirmed pending `Reverse` row, and the pending `PortMemo` row of
+/// a remapped flow, into `FLOW_TABLE`, all or nothing
+/// (`beep_common::promote_reverse_pair`). `false`: `FLOW_TABLE` was full; the
+/// refusal is counted, the pending rows stay for the retransmit to retry, and
+/// the caller drops the packet. Inlined: a real call would stack its frame on
+/// `geneve_ingress`'s and exceed the 512-byte BPF stack.
 #[inline(always)]
-fn promote_port_memo(key: &FlowKey) {
-    if let Some(p) = REV_PENDING.get_ptr(key) {
-        // SAFETY: as `flow_table_get_forward`.
-        let memo = unsafe { (*p).row };
-        if FLOW_TABLE.insert(key, &memo, 0).is_ok() {
-            let _ = REV_PENDING.remove(key);
-        }
+fn promote_reverse_row(key: &FlowKey, row: &RevFlowValue) -> bool {
+    // The memo shares the reverse key's client, pod, target port and protocol,
+    // keyed on the flow's original client port.
+    let remapped = key[32..34] != row.original_client_port.to_ne_bytes();
+    let mut memo_key = *key;
+    memo_key[32..34].copy_from_slice(&row.original_client_port.to_ne_bytes());
+    memo_key[TCP_FLOW_KEY_LEN] = FlowDirection::PortMemo as u8;
+    let value = FlowValue::from_reverse(*row);
+    let promoted = promote_reverse_pair(
+        remapped,
+        || FLOW_TABLE.insert(key, &value, 0).is_ok(),
+        || match REV_PENDING.get_ptr(&memo_key) {
+            // SAFETY: a non-null pointer to a whole map element, passed
+            // straight to the update helper.
+            Some(p) => FLOW_TABLE
+                .insert(&memo_key, unsafe { &(*p).row }, 0)
+                .is_ok(),
+            None => true,
+        },
+        || {
+            let _ = FLOW_TABLE.remove(key);
+        },
+    );
+    if !promoted {
+        count_flow_table_refused();
+        return false;
     }
+    let _ = REV_PENDING.remove(key);
+    if remapped {
+        let _ = REV_PENDING.remove(&memo_key);
+    }
+    true
 }
 
 #[inline(always)]
@@ -543,6 +583,18 @@ fn flow_table_insert(key: FlowKey, value: FlowValue) -> Result<(), i32> {
     FLOW_TABLE.insert(&key, &value, 0)
 }
 
+/// Stores `flags` into an existing `Forward` or `Reverse` row in place (they
+/// share the offset). Never allocates, so a full table cannot refuse it.
+#[inline(always)]
+fn flow_table_set_flags(key: &FlowKey, flags: u16) {
+    if let Some(p) = FLOW_TABLE.get_ptr_mut(key) {
+        // SAFETY: `get_ptr_mut` yields a non-null pointer to a whole element;
+        // `flags` is an aligned `u16` the arms agree on
+        // (`FlowValue::flags`'s layout asserts).
+        unsafe { (*p).forward.flags = flags };
+    }
+}
+
 /// The controller's current idle-GC parities (`Config::udp_parity`/
 /// `tcp_parity`); both false if `CONFIG` cannot be read.
 #[inline(always)]
@@ -558,10 +610,10 @@ fn gc_parity() -> GcParity {
 
 /// Refreshes the parity/FIN/closed flags of a matched forward row; rows are
 /// never deleted here. The caller still forwards the current packet from its
-/// own copy of `value`. Written as a whole-value `insert` like every other
-/// `FLOW_TABLE` write; a lost race with another writer of the same row costs at
-/// most one early parity refresh or a missed FIN bit, never a wrong forwarding
-/// decision.
+/// own copy of `value`. A `flags`-only in-place store (`flow_table_set_flags`),
+/// not a whole-value `insert`: a refresh must never need a free slot. A lost
+/// race with another writer of the same row costs at most one early parity
+/// refresh or a missed FIN bit, never a wrong forwarding decision.
 #[inline(always)]
 fn touch_forward_row(
     key: FlowKey,
@@ -572,19 +624,14 @@ fn touch_forward_row(
 ) {
     match flow_step(Some(value.flags), proto, tcp_flags, side, gc_parity()) {
         FlowStep::Keep | FlowStep::Skip => {}
-        FlowStep::Write(flags) => {
-            let _ = flow_table_insert(
-                key,
-                FlowValue::from_forward(ForwardFlowValue { flags, ..value }),
-            );
-        }
+        FlowStep::Write(flags) => flow_table_set_flags(&key, flags),
     }
 }
 
 /// Moves a confirmed pending forward pin into `FLOW_TABLE` and drops the
-/// pending copy. The pending copy stays if the insert fails, so the flow is
-/// not left without a pin. Called only for a non-RST packet, so the row is
-/// never skipped.
+/// pending copy. `None`: `FLOW_TABLE` is full; the refusal is counted, the
+/// pending copy stays for the retransmit to retry, and the caller drops the
+/// packet. Called only for a non-RST packet, so the row is never skipped.
 #[inline(always)]
 fn promote_forward(
     fwd_key: FlowKey,
@@ -593,14 +640,16 @@ fn promote_forward(
     proto: u8,
     tcp_flags: u8,
     side: FlowSide,
-) -> ForwardFlowValue {
+) -> Option<ForwardFlowValue> {
     if let FlowStep::Write(flags) = flow_step(None, proto, tcp_flags, side, gc_parity()) {
         value.flags = flags;
     }
-    if flow_table_insert(fwd_key, FlowValue::from_forward(value)).is_ok() {
-        let _ = FWD_PENDING.remove(&flow_key);
+    if flow_table_insert(fwd_key, FlowValue::from_forward(value)).is_err() {
+        count_flow_table_refused();
+        return None;
     }
-    value
+    let _ = FWD_PENDING.remove(&flow_key);
+    Some(value)
 }
 
 /// The `TCP` flags byte of the packet at `l4_off`; `0` for any other
@@ -621,12 +670,22 @@ fn uplink_config_get(ifindex: u32) -> Option<UplinkConfig> {
 }
 
 #[inline(always)]
-fn count_front_miss() {
-    if let Some(misses) = FRONT_MISSES.get_ptr_mut(0) {
+fn count_slot(slot: u32) {
+    if let Some(counter) = FRONT_MISSES.get_ptr_mut(slot) {
         // SAFETY: `FRONT_MISSES` is a `PerCpuArray`, so the slot is private
         // to this CPU and the non-atomic increment cannot race.
-        unsafe { *misses += 1 };
+        unsafe { *counter += 1 };
     }
+}
+
+#[inline(always)]
+fn count_front_miss() {
+    count_slot(FRONT_MISS_SLOT);
+}
+
+#[inline(never)]
+fn count_flow_table_refused() {
+    count_slot(FLOW_TABLE_FULL_REFUSED_SLOT);
 }
 
 /// Ingress backend for one packet of a front: the flow's existing pin
@@ -674,14 +733,18 @@ fn ingress_backend(
         if let PendingStep::Promote =
             pending_client_step(front.proto, tcp_flags, tcp_ack, row.synack)
         {
-            promote_forward(
+            if promote_forward(
                 fwd_key,
                 flow_key,
                 row.flow,
                 front.proto,
                 tcp_flags,
                 FlowSide::Client,
-            );
+            )
+            .is_none()
+            {
+                return Err(TC_ACT_SHOT);
+            }
         }
     }
     let steer = ingress_steer(
@@ -1323,7 +1386,8 @@ pub fn geneve_ingress(ctx: TcContext) -> i32 {
 /// A row not yet in `FLOW_TABLE` lives in `REV_PENDING` and moves to
 /// `FLOW_TABLE` on the client ACK of the pod's recorded SYN-ACK
 /// (`pending_client_step`); a new row is only ever created pending. Returns
-/// whether this packet promoted the row.
+/// `false` when `FLOW_TABLE` refused the packet's write (counted); the caller
+/// drops the packet and the pending row stays for the retransmit.
 #[inline(always)]
 fn commit_reverse_row(
     ctx: &TcContext,
@@ -1337,7 +1401,7 @@ fn commit_reverse_row(
     // 40-byte row (and the 48-byte pending value) on top of this function's
     // other locals exceed the 512-byte BPF stack. No map write happens before
     // the last read through them.
-    let in_table = FLOW_TABLE.get_ptr(rev_key);
+    let in_table = FLOW_TABLE.get_ptr_mut(rev_key);
     let in_pending = if in_table.is_none() {
         REV_PENDING.get_ptr(rev_key)
     } else {
@@ -1379,7 +1443,7 @@ fn commit_reverse_row(
         gc_parity(),
     );
     if let FlowStep::Skip = step {
-        return Some(false);
+        return Some(true);
     }
     rev_value.flags = match step {
         FlowStep::Write(flags) => flags,
@@ -1390,13 +1454,27 @@ fn commit_reverse_row(
         Some(p) => unsafe { *p == rev_value },
         None => false,
     };
-    if in_table.is_some() {
+    if let Some(p) = in_table {
         if !unchanged {
-            FLOW_TABLE
+            // SAFETY: as above.
+            let flags_only = unsafe {
+                RevFlowValue {
+                    flags: (*p).reverse.flags,
+                    ..rev_value
+                } == (*p).reverse
+            };
+            if flags_only {
+                // SAFETY: as above; the aligned `flags` store needs no slot.
+                unsafe { (*p).reverse.flags = rev_value.flags };
+            } else if FLOW_TABLE
                 .insert(rev_key, &FlowValue::from_reverse(rev_value), 0)
-                .ok()?;
+                .is_err()
+            {
+                count_flow_table_refused();
+                return Some(false);
+            }
         }
-        return Some(false);
+        return Some(true);
     }
     let synack = match in_pending {
         // SAFETY: as above.
@@ -1410,11 +1488,7 @@ fn commit_reverse_row(
             0
         };
         if let PendingStep::Promote = pending_client_step(proto, tcp_flags, ack, synack) {
-            FLOW_TABLE
-                .insert(rev_key, &FlowValue::from_reverse(rev_value), 0)
-                .ok()?;
-            let _ = REV_PENDING.remove(rev_key);
-            return Some(true);
+            return Some(promote_reverse_row(rev_key, &rev_value));
         }
     }
     if !unchanged {
@@ -1424,7 +1498,7 @@ fn commit_reverse_row(
         };
         REV_PENDING.insert(rev_key, &row, 0).ok()?;
     }
-    Some(false)
+    Some(true)
 }
 
 /// Backend role (step 4): gate the Geneve option's stamped pod_ip on
@@ -1619,7 +1693,9 @@ fn try_geneve_decap_forward_v4(
                     // NoRemap: that outcome is already stable across any
                     // table churn (it never depends on other occupants), so
                     // it needs no memo.
-                    insert_port_memo(&candidate_key, &port_memo_key, synthetic_port)?;
+                    if !insert_port_memo(&candidate_key, &port_memo_key, synthetic_port) {
+                        return Some(TC_ACT_SHOT);
+                    }
                     // The probe's last iteration already patched
                     // `candidate_key` to exactly this winning port -- reuse
                     // it instead of re-encoding.
@@ -1641,23 +1717,15 @@ fn try_geneve_decap_forward_v4(
         _pad: 0,
         flags: 0,
     };
-    let promoted = commit_reverse_row(
+    if !commit_reverse_row(
         ctx,
         L4_OFF,
         &rev_key,
         rev_value,
         proto,
         tcp_flags_direct(ctx, proto, L4_OFF)?,
-    )?;
-    if promoted && backend_src_port != client_port {
-        promote_port_memo(&encode_flow_key(
-            client_ip_v6,
-            client_port,
-            pod_ip_v6,
-            target_port,
-            proto,
-            FlowDirection::PortMemo,
-        ));
+    )? {
+        return Some(TC_ACT_SHOT);
     }
 
     // Remap only touches the backend<->Pod segment: the client's real src
@@ -1773,7 +1841,9 @@ fn try_geneve_decap_forward_v6(
                     (candidate_key, client_port)
                 }
                 BackendPortDecision::Remap(synthetic_port) => {
-                    insert_port_memo(&candidate_key, &port_memo_key, synthetic_port)?;
+                    if !insert_port_memo(&candidate_key, &port_memo_key, synthetic_port) {
+                        return Some(TC_ACT_SHOT);
+                    }
                     (candidate_key, synthetic_port)
                 }
                 BackendPortDecision::Exhausted => return Some(TC_ACT_SHOT),
@@ -1789,23 +1859,15 @@ fn try_geneve_decap_forward_v6(
         _pad: 0,
         flags: 0,
     };
-    let promoted = commit_reverse_row(
+    if !commit_reverse_row(
         ctx,
         L4_OFF_V6,
         &rev_key,
         rev_value,
         proto,
         tcp_flags_direct(ctx, proto, L4_OFF_V6)?,
-    )?;
-    if promoted && backend_src_port != client_port {
-        promote_port_memo(&encode_flow_key(
-            client_ip_v6,
-            client_port,
-            pod_ip_v6,
-            target_port,
-            proto,
-            FlowDirection::PortMemo,
-        ));
+    )? {
+        return Some(TC_ACT_SHOT);
     }
 
     rewrite_l4_port(
@@ -1919,7 +1981,7 @@ fn redirect_client_bound(ingress_ifindex: u32) -> Option<i32> {
 
 /// The forward pin a pod->client packet resolves to on the ingress node.
 /// `None` drops: no row in either tier means the packet answers no flow this
-/// node forwarded. A `FLOW_TABLE` hit skips the pending lookup (steady state
+/// node forwarded, or a promotion the full `FLOW_TABLE` refused. A `FLOW_TABLE` hit skips the pending lookup (steady state
 /// is one lookup). A pending hit authorizes the packet; whether it also moves
 /// the pin into `FLOW_TABLE` is `pending_return_step`'s call, and a pod
 /// SYN-ACK is recorded in the pending row instead.
@@ -1949,14 +2011,7 @@ fn forward_row_for_return(
                 PendingStep::Keep => {}
                 PendingStep::RecordSynAck(seq) => record_fwd_synack(key, seq),
                 PendingStep::Promote => {
-                    return Some(promote_forward(
-                        fwd_key,
-                        key,
-                        flow,
-                        proto,
-                        tcp_flags,
-                        FlowSide::Pod,
-                    ));
+                    return promote_forward(fwd_key, key, flow, proto, tcp_flags, FlowSide::Pod);
                 }
             }
             Some(flow)
@@ -2127,9 +2182,7 @@ fn touch_return_row(key: FlowKey, rev: RevFlowValue, proto: u8, tcp_flags: u8) {
         gc_parity(),
     ) {
         FlowStep::Keep | FlowStep::Skip => {}
-        FlowStep::Write(flags) => {
-            let _ = flow_table_insert(key, FlowValue::from_reverse(RevFlowValue { flags, ..rev }));
-        }
+        FlowStep::Write(flags) => flow_table_set_flags(&key, flags),
     }
 }
 
@@ -2138,26 +2191,37 @@ fn touch_return_row(key: FlowKey, rev: RevFlowValue, proto: u8, tcp_flags: u8) {
 /// `FLOW_TABLE` row is refreshed. A `REV_PENDING` row still translates the
 /// reply; `pending_return_step` then records the pod's SYN-ACK or promotes the
 /// row (and, for a remapped flow, its `PortMemo` row) into `FLOW_TABLE`.
+/// `Err`: the full `FLOW_TABLE` refused that promotion, so the caller drops the
+/// reply; passing it through would leak the pod's address as the source.
 #[inline(always)]
 fn egress_reverse_row(
     ctx: &TcContext,
     l4_off: usize,
     key: &FlowKey,
     proto: u8,
-) -> Option<RevFlowValue> {
+) -> Result<Option<RevFlowValue>, ()> {
     if let Some(rev) = flow_table_get_reverse(key) {
-        touch_return_row(*key, rev, proto, tcp_flags_direct(ctx, proto, l4_off)?);
-        return Some(rev);
+        let Some(tcp_flags) = tcp_flags_direct(ctx, proto, l4_off) else {
+            return Ok(None);
+        };
+        touch_return_row(*key, rev, proto, tcp_flags);
+        return Ok(Some(rev));
     }
-    let rev = rev_pending_reverse(key)?;
-    advance_pending_reverse(ctx, l4_off, key, &rev, proto)?;
-    Some(rev)
+    let Some(rev) = rev_pending_reverse(key) else {
+        return Ok(None);
+    };
+    match advance_pending_reverse(ctx, l4_off, key, &rev, proto) {
+        Some(true) => Ok(Some(rev)),
+        Some(false) => Err(()),
+        None => Ok(None),
+    }
 }
 
 /// Applies `pending_return_step` to a `REV_PENDING` row. A real call, not
 /// inlined: the egress hook is instantiated once per family and L2 layout, and
 /// this cold tail would otherwise be duplicated into each. The caller keeps
-/// `rev` (the translation needs it after promotion removes the row).
+/// `rev` (the translation needs it after promotion removes the row). `false`:
+/// a promotion was refused.
 #[inline(never)]
 fn advance_pending_reverse(
     ctx: &TcContext,
@@ -2165,7 +2229,7 @@ fn advance_pending_reverse(
     key: &FlowKey,
     rev: &RevFlowValue,
     proto: u8,
-) -> Option<()> {
+) -> Option<bool> {
     // SAFETY: as `flow_table_get_forward`.
     let synack = REV_PENDING.get_ptr(key).map(|p| unsafe { (*p).synack })?;
     let tcp_flags = tcp_flags_direct(ctx, proto, l4_off)?;
@@ -2177,17 +2241,15 @@ fn advance_pending_reverse(
     match pending_return_step(proto, tcp_flags, seq, synack) {
         PendingStep::Keep => {}
         PendingStep::RecordSynAck(seq) => record_rev_synack(key, seq),
-        PendingStep::Promote => promote_pending_reverse(key, rev, proto, tcp_flags),
+        PendingStep::Promote => return Some(promote_pending_reverse(key, rev, proto, tcp_flags)),
     }
-    Some(())
+    Some(true)
 }
 
-/// Moves a confirmed pending `Reverse` row, and the `PortMemo` row of a
-/// remapped flow, into `FLOW_TABLE`. Inlined into `advance_pending_reverse`,
-/// which is the one real call: a second call level would stack its frame on
-/// the hook's and exceed the 512-byte BPF stack.
+/// `promote_reverse_row` for a pod reply, with the row's flags stepped for
+/// that packet. Inlined into `advance_pending_reverse`.
 #[inline(always)]
-fn promote_pending_reverse(key: &FlowKey, rev: &RevFlowValue, proto: u8, tcp_flags: u8) {
+fn promote_pending_reverse(key: &FlowKey, rev: &RevFlowValue, proto: u8, tcp_flags: u8) -> bool {
     let mut row = *rev;
     if let FlowStep::Write(flags) = flow_step(
         Some(row.flags),
@@ -2198,20 +2260,7 @@ fn promote_pending_reverse(key: &FlowKey, rev: &RevFlowValue, proto: u8, tcp_fla
     ) {
         row.flags = flags;
     }
-    if FLOW_TABLE
-        .insert(key, &FlowValue::from_reverse(row), 0)
-        .is_ok()
-    {
-        let _ = REV_PENDING.remove(key);
-        // The memo shares the reverse key's client, pod, target port and
-        // protocol, keyed on the flow's original client port.
-        if key[32..34] != row.original_client_port.to_ne_bytes() {
-            let mut memo_key = *key;
-            memo_key[32..34].copy_from_slice(&row.original_client_port.to_ne_bytes());
-            memo_key[TCP_FLOW_KEY_LEN] = FlowDirection::PortMemo as u8;
-            promote_port_memo(&memo_key);
-        }
-    }
+    promote_reverse_row(key, &row)
 }
 
 /// Hook 3: egress classifier on the physical uplink, backend node (return
@@ -2334,7 +2383,9 @@ fn try_uplink_egress_return_headers_v4<const L2_HLEN: usize>(ctx: &TcContext) ->
         proto,
         FlowDirection::Reverse,
     );
-    let rev_lookup = egress_reverse_row(ctx, l4_off, &key, proto);
+    let Ok(rev_lookup) = egress_reverse_row(ctx, l4_off, &key, proto) else {
+        return Some(TC_ACT_SHOT);
+    };
     if let EgressReturnOutcome::PassThrough = egress_return_outcome(rev_lookup.is_some()) {
         // Not provably a beep reply (a hostNetwork backend's own address is
         // in POD_TARGETS, so the node's own egress lands here too).
@@ -2420,7 +2471,9 @@ fn try_uplink_egress_return_headers_v6<const L2_HLEN: usize>(ctx: &TcContext) ->
         proto,
         FlowDirection::Reverse,
     );
-    let rev_lookup = egress_reverse_row(ctx, l4_off, &key, proto);
+    let Ok(rev_lookup) = egress_reverse_row(ctx, l4_off, &key, proto) else {
+        return Some(TC_ACT_SHOT);
+    };
     if let EgressReturnOutcome::PassThrough = egress_return_outcome(rev_lookup.is_some()) {
         return Some(TC_ACT_OK);
     }
