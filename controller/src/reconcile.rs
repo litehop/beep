@@ -657,21 +657,39 @@ pub fn rejected_endpoints_for_node(
     rejected
 }
 
-/// Reconciles one Service against its EndpointSlices into the map entries
-/// this node's dataplane needs. Pure: same inputs always produce the same
-/// `DesiredEntries`, so a caller (Phase B's watch handler) can call this on
-/// every observed change and hand the result to `diff` against the maps'
-/// current contents.
+/// `reconcile_fronts` for the one `svc.front_ip`, plus this node's
+/// POD_TARGETS and rejected endpoints, as one Service's whole desired state.
+#[cfg(test)]
 pub fn reconcile_service(
     svc: &ServiceView,
     slices: &[EndpointSliceView],
     node: &NodeContext,
 ) -> DesiredEntries {
-    let mut desired = DesiredEntries::default();
-    let endpoints: Vec<&Endpoint> = slices.iter().flat_map(|s| s.endpoints.iter()).collect();
+    DesiredEntries {
+        fronts: reconcile_fronts(svc, &[svc.front_ip], slices, node),
+        pod_targets: pod_targets_for_node(slices, node),
+        rejected: rejected_endpoints_for_node(slices, node),
+        ..DesiredEntries::default()
+    }
+}
 
-    desired.pod_targets = pod_targets_for_node(slices, node);
-    desired.rejected = rejected_endpoints_for_node(slices, node);
+/// The front entries of one Service against its EndpointSlices, one set per
+/// address in `front_ips`. Pure: same inputs always produce the same entries,
+/// so a caller can call this on every observed change and hand the result to
+/// `diff` against the maps' current contents.
+///
+/// Endpoint selection depends on the address family and not the address, so
+/// it runs once per port and is shared by every front. Every address of
+/// `front_ips` must be of `svc.front_ip`'s family; `svc.front_ip` itself is
+/// not keyed unless it is listed.
+pub fn reconcile_fronts(
+    svc: &ServiceView,
+    front_ips: &[IpAddr],
+    slices: &[EndpointSliceView],
+    node: &NodeContext,
+) -> HashMap<LbFrontKey, DesiredFront> {
+    let mut fronts = HashMap::new();
+    let endpoints: Vec<&Endpoint> = slices.iter().flat_map(|s| s.endpoints.iter()).collect();
 
     // Fronts are NOT node-scoped (any node can be ingress for any front,
     // mirroring the loader's fixture population), so backend candidates are
@@ -719,21 +737,21 @@ pub fn reconcile_service(
             })
             .collect();
 
-        desired.fronts.insert(
-            front_key(svc.front_ip, port),
-            DesiredFront {
-                flags: if svc.client_ip_affinity {
-                    FRONT_FLAG_CLIENT_IP_AFFINITY
-                } else {
-                    0
-                },
-                prefer_local: svc.policy != EndpointPolicy::Uniform,
-                endpoints,
+        let front = DesiredFront {
+            flags: if svc.client_ip_affinity {
+                FRONT_FLAG_CLIENT_IP_AFFINITY
+            } else {
+                0
             },
-        );
+            prefer_local: svc.policy != EndpointPolicy::Uniform,
+            endpoints,
+        };
+        for front_ip in front_ips {
+            fronts.insert(front_key(*front_ip, port), front.clone());
+        }
     }
 
-    desired
+    fronts
 }
 
 /// The service ports `reconcile_service` left without a front because no

@@ -1345,35 +1345,46 @@ impl WatchState {
             // Scoped to THIS Service's own spec.ipFamilies: a SingleStack
             // [IPv4] Service must not become reachable on a node's v6
             // address just because that node happens to have one.
-            for front_ip in front_ips
-                .iter()
-                .filter(|ip| svc.fronts_family(Family::of(**ip)))
-            {
+            // Endpoint selection depends on the family, not the address, so
+            // it runs once per family and every front of that family shares it.
+            for family in [Family::V4, Family::V6] {
+                if !svc.fronts_family(family) {
+                    continue;
+                }
+                let family_fronts: Vec<IpAddr> = front_ips
+                    .iter()
+                    .copied()
+                    .filter(|ip| Family::of(*ip) == family)
+                    .collect();
+                let Some(first) = family_fronts.first() else {
+                    continue;
+                };
                 let view = ServiceView {
-                    front_ip: *front_ip,
+                    front_ip: *first,
                     policy: svc.policy,
                     client_ip_affinity: svc.client_ip_affinity,
                     ports: ports
                         .iter()
-                        .filter(|p| {
-                            owners.get(&(p.port, p.protocol, Family::of(*front_ip))) == Some(key)
-                        })
+                        .filter(|p| owners.get(&(p.port, p.protocol, family)) == Some(key))
                         .copied()
                         .collect(),
                 };
-                let desired = reconcile::reconcile_service(&view, &endpoint_slices, node);
+                let fronts =
+                    reconcile::reconcile_fronts(&view, &family_fronts, &endpoint_slices, node);
                 for port in reconcile::ports_without_same_family_endpoint(&view, &endpoint_slices) {
-                    warnings.insert(format!(
-                        "controller: WARN service {}/{} front {front_ip}:{} has no ready {} \
-                         endpoint, only endpoints of the other family; the front silently drops \
-                         new connections",
-                        key.namespace,
-                        key.name,
-                        port.port,
-                        family_label(*front_ip),
-                    ));
+                    for front_ip in &family_fronts {
+                        warnings.insert(format!(
+                            "controller: WARN service {}/{} front {front_ip}:{} has no ready {} \
+                             endpoint, only endpoints of the other family; the front silently \
+                             drops new connections",
+                            key.namespace,
+                            key.name,
+                            port.port,
+                            family_label(*front_ip),
+                        ));
+                    }
                 }
-                aggregate.add_source_ranges(&svc.source_ranges, desired.fronts);
+                aggregate.add_source_ranges(&svc.source_ranges, fronts);
             }
         }
         for msg in newly_warned(&mut self.other_family_warned.lock().unwrap(), warnings) {
@@ -2441,6 +2452,76 @@ mod tests {
             "FRONT_META/FRONT_ENDPOINTS must cover every known node's address as a front, not just \
              this node's own -- otherwise the backend node can never decap a forward packet \
              whose client dialed a DIFFERENT node's front IP"
+        );
+    }
+
+    // Endpoint selection is computed once per Service and family and shared
+    // by every node address of that family. If sharing leaked across families
+    // a v6 front would be handed a v4 pod (or the reverse) and silently drop
+    // every connection; if it were skipped for some addresses a node would
+    // serve a different backend set than its peers.
+    #[test]
+    fn every_front_address_of_a_family_gets_that_familys_endpoints() {
+        let mut state = WatchState::default();
+        state.apply_service_event(&serde_json::json!({
+            "type": "ADDED",
+            "object": {
+                "metadata": {"namespace": "default", "name": "svc-a"},
+                "spec": {
+                    "type": "LoadBalancer",
+                    "ports": [{"port": 80, "protocol": "TCP"}],
+                    "ipFamilies": ["IPv4", "IPv6"],
+                },
+            },
+        }));
+        for (name, v4, v6) in [
+            ("node-a", "10.0.0.5", "fd00::5"),
+            ("node-b", "10.0.0.6", "fd00::6"),
+        ] {
+            state.apply_node_event(&serde_json::json!({
+                "type": "ADDED",
+                "object": {
+                    "metadata": {"name": name},
+                    "status": {"addresses": [
+                        {"type": "InternalIP", "address": v4},
+                        {"type": "InternalIP", "address": v6},
+                    ]},
+                },
+            }));
+        }
+        state.apply_endpoint_slice_event(&serde_json::json!({
+            "type": "ADDED",
+            "object": {
+                "metadata": {
+                    "namespace": "default",
+                    "name": "svc-a-aaaaa",
+                    "labels": {"kubernetes.io/service-name": "svc-a"},
+                },
+                "ports": [{"port": 8080, "protocol": "TCP"}],
+                "endpoints": [
+                    {"addresses": ["10.244.0.9"], "nodeName": "node-b", "conditions": {"ready": true}},
+                    {"addresses": ["fd00:244::9"], "nodeName": "node-b", "conditions": {"ready": true}},
+                ],
+            },
+        }));
+        state.mark_fully_listed();
+
+        let desired = state.desired(&node(Ipv4Addr::new(10, 0, 0, 6)));
+        let (v4, v6): (Vec<_>, Vec<_>) = desired
+            .fronts
+            .iter()
+            .partition(|(k, _)| unmap_ipv4(&k.front_ip).is_some());
+        assert_eq!((v4.len(), v6.len()), (2, 2), "one front per node address");
+        for family in [&v4, &v6] {
+            assert_eq!(family[0].1.endpoints.len(), 1);
+            assert!(
+                family.iter().all(|(_, f)| *f == family[0].1),
+                "every front address of a family must carry the same endpoint set"
+            );
+        }
+        assert_ne!(
+            v4[0].1.endpoints, v6[0].1.endpoints,
+            "a v6 front must not be handed the v4 pod"
         );
     }
 
