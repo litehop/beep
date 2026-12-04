@@ -6,18 +6,25 @@ mod support;
 
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
-use beep_controller::lease::{renew_lease, LEASE_DURATION, LEASE_RENEW};
+use beep_controller::{
+    event::NodeEvents,
+    lease::{renew_lease, run_lease_loop, LEASE_DURATION, LEASE_RENEW},
+};
 use hyper::Method;
 use politeia::HyperApiClient;
 use tokio::time::Instant;
 
-/// The renew loop of the controller binary: renew, then sleep `LEASE_RENEW`.
+/// The controller binary's own renew loop, run against the test server.
 async fn renew_forever(client: Arc<HyperApiClient>) {
-    let ips = [Ipv4Addr::new(10, 0, 0, 1).into()];
-    loop {
-        let _ = renew_lease(&client, "kube-system", "node-a", &ips).await;
-        tokio::time::sleep(LEASE_RENEW).await;
-    }
+    let (events, _rx) = NodeEvents::new("node-a");
+    let _ = run_lease_loop(
+        &client,
+        || Some(vec![Ipv4Addr::new(10, 0, 0, 1).into()]),
+        "kube-system",
+        "node-a",
+        &events,
+    )
+    .await;
 }
 
 fn max_gap(puts: &[Instant]) -> Duration {
