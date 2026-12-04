@@ -12,9 +12,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use beep::front_swap::DesiredFront;
 use beep::{tunnel_remote_v6, wire_ip_v6};
 use beep_common::{
-    wire_port, FrontEndpoint, LbFrontBackend, LbFrontKey, ENDPOINT_FLAG_IS_LOCAL,
-    FRONT_FLAG_CLIENT_IP_AFFINITY,
+    wire_port, FrontEndpoint, LbFrontBackend, LbFrontKey, SourceRangeData, ENDPOINT_FLAG_IS_LOCAL,
+    FRONT_FLAG_CLIENT_IP_AFFINITY, FRONT_FLAG_SOURCE_RANGES,
 };
+
+use crate::source_ranges::SourceRanges;
 
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
@@ -319,6 +321,9 @@ pub struct DesiredEntries {
     /// (`beep::front_swap`).
     pub fronts: HashMap<LbFrontKey, DesiredFront>,
     pub pod_targets: HashSet<[u8; 16]>,
+    /// Desired `SOURCE_RANGES` rows: `(key data, trie prefix_len)` of every
+    /// restricted front's allowed client prefixes.
+    pub source_ranges: HashSet<(SourceRangeData, u32)>,
     /// Every backend pod IP still in a slice, with its owning pod uid, if
     /// known (`cluster_backends`). Drives the departed/reused sweep in
     /// `PinnedMaps::apply`; `pod_targets` stays this node's local subset.
@@ -373,6 +378,24 @@ pub struct DesiredEntries {
     /// `PinnedMaps::apply` skips the destructive POD_TARGETS full-sync
     /// while this is `false`.
     pub pod_targets_known: bool,
+}
+
+impl DesiredEntries {
+    /// Adds one Service's `fronts`, flagging them restricted and recording
+    /// their allowed prefixes when the Service lists source ranges.
+    pub fn add_source_ranges(
+        &mut self,
+        ranges: &SourceRanges,
+        fronts: HashMap<LbFrontKey, DesiredFront>,
+    ) {
+        for (key, mut front) in fronts {
+            if ranges.restricted() {
+                front.flags |= FRONT_FLAG_SOURCE_RANGES;
+                self.source_ranges.extend(ranges.rows(key));
+            }
+            self.fronts.insert(key, front);
+        }
+    }
 }
 
 #[cfg(test)]

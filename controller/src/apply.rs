@@ -26,13 +26,16 @@ use std::{
 };
 
 use anyhow::Context;
-use aya::maps::{HashMap as AyaHashMap, Map, MapData, MapInfo};
+use aya::maps::{
+    lpm_trie::{Key as LpmKey, LpmTrie},
+    HashMap as AyaHashMap, Map, MapData, MapInfo,
+};
 use beep::front_swap::{
     apply_fronts, DesiredFront, FailureKind, FrontCapacity, FrontFailure, RecentSwaps,
 };
 use beep_common::{
     unmap_ipv4, FlowKey, FlowValue, ForwardFlowValue, FrontEndpoint, FrontEndpointKey, FrontMeta,
-    LbFrontKey, TcpFlowKey,
+    LbFrontKey, SourceRangeData, TcpFlowKey,
 };
 
 use crate::reconcile::DesiredEntries;
@@ -51,6 +54,7 @@ pub struct PinnedMaps {
     recent_swaps: RecentSwaps,
     pod_targets: AyaHashMap<MapData, [u8; 16], u8>,
     node_allow: AyaHashMap<MapData, [u8; 16], u8>,
+    source_ranges: SourceRangesTrie,
     /// Opened for the eviction sweep only (`apply_pod_targets`) -- never
     /// diffed/full-synced like the four maps above.
     fwd_pending: AyaHashMap<MapData, TcpFlowKey, ForwardFlowValue>,
@@ -84,6 +88,84 @@ fn open_hash_map<K: aya::Pod, V: aya::Pod>(
         .with_context(|| format!("map `{name}` is not a BPF_MAP_TYPE_HASH"))
 }
 
+type SourceRangesTrie = LpmTrie<MapData, SourceRangeData, u8>;
+
+fn open_source_ranges(pin_dir: &Path) -> anyhow::Result<SourceRangesTrie> {
+    let path = pin_dir.join("SOURCE_RANGES");
+    let map_data = MapData::from_pin(&path)
+        .with_context(|| format!("opening pinned map `SOURCE_RANGES` from {}", path.display()))?;
+    LpmTrie::try_from(Map::LpmTrie(map_data))
+        .context("map `SOURCE_RANGES` is not a BPF_MAP_TYPE_LPM_TRIE")
+}
+
+/// What a tick must write to bring `SOURCE_RANGES` to the desired rows.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SourceRangeDiff {
+    put: Vec<(SourceRangeData, u32)>,
+    stale: Vec<(SourceRangeData, u32)>,
+}
+
+fn source_range_diff(
+    existing: &HashSet<(SourceRangeData, u32)>,
+    desired: &HashSet<(SourceRangeData, u32)>,
+) -> SourceRangeDiff {
+    SourceRangeDiff {
+        put: desired.difference(existing).copied().collect(),
+        stale: existing.difference(desired).copied().collect(),
+    }
+}
+
+fn diff_source_ranges(
+    map: &SourceRangesTrie,
+    desired: &HashSet<(SourceRangeData, u32)>,
+) -> anyhow::Result<SourceRangeDiff> {
+    let existing = map
+        .keys()
+        .map(|k| k.map(|k| (k.data(), k.prefix_len())))
+        .collect::<Result<HashSet<_>, _>>()?;
+    Ok(source_range_diff(&existing, desired))
+}
+
+fn put_source_ranges(
+    map: &mut SourceRangesTrie,
+    rows: &[(SourceRangeData, u32)],
+) -> anyhow::Result<()> {
+    let mut failed = 0;
+    for (data, prefix_len) in rows {
+        if let Err(e) = map.insert(&LpmKey::new(*prefix_len, *data), &1u8, 0) {
+            failed += 1;
+            eprintln!(
+                "controller: SOURCE_RANGES insert failed (the front admits no client in this \
+                 range): {e:#}"
+            );
+        }
+    }
+    if failed > 0 {
+        anyhow::bail!(
+            "{failed} write(s) to `SOURCE_RANGES` failed -- see per-entry errors above; the map \
+             holds at most 16384 rows (fronts x allowed ranges)"
+        );
+    }
+    Ok(())
+}
+
+fn remove_source_ranges(
+    map: &mut SourceRangesTrie,
+    rows: &[(SourceRangeData, u32)],
+) -> anyhow::Result<()> {
+    let mut failed = 0;
+    for (data, prefix_len) in rows {
+        if let Err(e) = map.remove(&LpmKey::new(*prefix_len, *data)) {
+            failed += 1;
+            eprintln!("controller: SOURCE_RANGES delete failed (stale range stays): {e:#}");
+        }
+    }
+    if failed > 0 {
+        anyhow::bail!("{failed} delete(s) from `SOURCE_RANGES` failed -- see errors above");
+    }
+    Ok(())
+}
+
 fn pinned_max_entries(pin_dir: &Path, name: &str) -> anyhow::Result<u32> {
     let path = pin_dir.join(name);
     Ok(MapInfo::from_pin(&path)
@@ -103,6 +185,7 @@ impl PinnedMaps {
             recent_swaps: RecentSwaps::default(),
             pod_targets: open_hash_map(pin_dir, "POD_TARGETS")?,
             node_allow: open_hash_map(pin_dir, "NODE_ALLOW")?,
+            source_ranges: open_source_ranges(pin_dir)?,
             // Both `FWD_PENDING`/`FLOW_TABLE` are `BPF_MAP_TYPE_LRU_HASH`
             // (`ebpf/src/main.rs`), not `BPF_MAP_TYPE_HASH` -- `open_hash_map`
             // still opens them correctly regardless: aya's `HashMap<K, V>`
@@ -182,10 +265,30 @@ impl PinnedMaps {
             Some(e) => Err(e.context("sweeping flows of departed or reused backend pods")),
             None => orphan_walk_error.map_or(Ok(()), Err),
         };
+        // Rows go in before the front flag that makes them required and come
+        // out after the flag or endpoints that stop requiring them, so a
+        // restricted front never sees a missing row it should have had.
+        let range_diff = if desired.fronts_known {
+            Some(
+                diff_source_ranges(&self.source_ranges, &desired.source_ranges)
+                    .context("reading SOURCE_RANGES"),
+            )
+        } else {
+            None
+        };
+        let range_put_result = match &range_diff {
+            Some(Ok(diff)) => put_source_ranges(&mut self.source_ranges, &diff.put),
+            Some(Err(_)) | None => Ok(()),
+        };
         let fronts_result = if desired.fronts_known {
             self.apply_front_maps(&plan.fronts, plan.prune_fronts)
         } else {
             Ok(())
+        };
+        let range_delete_result = match range_diff {
+            Some(Ok(diff)) => remove_source_ranges(&mut self.source_ranges, &diff.stale),
+            Some(Err(e)) => Err(e),
+            None => Ok(()),
         };
         self.fronts_ever_known =
             node_allow_may_delete(desired.fronts_known, self.fronts_ever_known);
@@ -205,6 +308,8 @@ impl PinnedMaps {
         };
 
         fronts_result?;
+        range_put_result?;
+        range_delete_result?;
         node_allow_result?;
         pod_targets_result?;
         sweep_result?;
@@ -703,6 +808,37 @@ mod tests {
             .iter()
             .map(|(n, uid)| (ip(*n), uid.map(str::to_owned)))
             .collect()
+    }
+
+    fn range_row(client_octet: u8, len: u32) -> (SourceRangeData, u32) {
+        let mut client = [0u8; 16];
+        client[0] = client_octet;
+        (
+            SourceRangeData {
+                front: front_key(80),
+                client,
+            },
+            len,
+        )
+    }
+
+    #[test]
+    fn tightened_ranges_put_the_new_rows_and_retire_the_old_so_a_dropped_range_stops_admitting() {
+        let existing: HashSet<_> = [range_row(10, 168), range_row(20, 168)].into();
+        let desired: HashSet<_> = [range_row(10, 168), range_row(30, 168)].into();
+        let diff = source_range_diff(&existing, &desired);
+        assert_eq!(diff.put, [range_row(30, 168)]);
+        assert_eq!(
+            diff.stale,
+            [range_row(20, 168)],
+            "a range removed from the Service must leave the trie"
+        );
+    }
+
+    #[test]
+    fn unchanged_ranges_cost_no_writes() {
+        let rows: HashSet<_> = [range_row(10, 168)].into();
+        assert_eq!(source_range_diff(&rows, &rows), SourceRangeDiff::default());
     }
 
     fn front_key(port: u16) -> LbFrontKey {

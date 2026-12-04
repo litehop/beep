@@ -13,5 +13,6 @@ pub mod event;
 pub mod lease;
 pub mod reconcile;
 pub mod seed;
+pub mod source_ranges;
 pub mod status;
 pub mod watch;

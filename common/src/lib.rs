@@ -281,6 +281,101 @@ pub struct FrontMeta {
 /// connection from one client lands on the same endpoint slot.
 pub const FRONT_FLAG_CLIENT_IP_AFFINITY: u16 = 1;
 
+/// `FrontMeta::flags`: the Service sets `spec.loadBalancerSourceRanges`. A NEW
+/// flow of the front is admitted only if its client address matches a
+/// `SOURCE_RANGES` row of this front; with no row the front admits no
+/// new flow (a restricted front never fails open).
+pub const FRONT_FLAG_SOURCE_RANGES: u16 = 2;
+
+/// `SOURCE_RANGES` (LPM trie) key data: the front tuple, then the client
+/// address, both in the dual-stack 16-byte shape. The kernel key is
+/// `{prefix_len: u32, data}` with `prefix_len = SOURCE_RANGE_FRONT_BITS +
+/// client prefix bits`, so the front part must match exactly and the client
+/// part by longest prefix. `front._pad` must be zero.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SourceRangeData {
+    pub front: LbFrontKey,
+    pub client: [u8; 16],
+}
+
+/// Bits of `SourceRangeData::front`: the exact-match head of every trie key.
+pub const SOURCE_RANGE_FRONT_BITS: u32 = 160;
+
+/// The trie `prefix_len` of a range of `client_bits` bits (0..=128) over the
+/// dual-stack client address.
+pub fn source_range_prefix_len(client_bits: u8) -> u32 {
+    SOURCE_RANGE_FRONT_BITS + client_bits as u32
+}
+
+/// `addr` with every bit past the first `bits` cleared. Ranges are stored
+/// canonical so `10.0.0.1/8` and `10.0.0.0/8` are one row.
+pub fn mask_prefix(addr: [u8; 16], bits: u8) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (i, byte) in addr.iter().enumerate() {
+        let covered = (bits as usize).saturating_sub(i * 8).min(8);
+        out[i] = if covered == 0 {
+            0
+        } else {
+            byte & (0xffu8 << (8 - covered))
+        };
+    }
+    out
+}
+
+/// One parsed `loadBalancerSourceRanges` entry in the dual-stack key space:
+/// `addr` already masked to `bits` bits, a v4 `a.b.c.d/n` held as the
+/// v4-mapped `/96+n`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceCidr {
+    pub addr: [u8; 16],
+    pub bits: u8,
+    pub v4: bool,
+}
+
+impl SourceCidr {
+    /// The trie row admitting this range to `front`, or `None` when the
+    /// range's family differs from the front's: a v6 `::/0` must not match a
+    /// v4 front's clients through the v4-mapped space.
+    pub fn row(&self, front: LbFrontKey) -> Option<(SourceRangeData, u32)> {
+        (self.v4 == unmap_ipv4(&front.front_ip).is_some()).then(|| {
+            (
+                SourceRangeData {
+                    front,
+                    client: self.addr,
+                },
+                source_range_prefix_len(self.bits),
+            )
+        })
+    }
+}
+
+/// Parses `addr/len` (a CIDR, so a bare address is refused) into a
+/// `SourceCidr`.
+pub fn parse_source_cidr(s: &str) -> Option<SourceCidr> {
+    use core::net::IpAddr;
+    let (addr, bits) = s.trim().split_once('/')?;
+    let addr: IpAddr = addr.parse().ok()?;
+    let bits: u8 = bits.parse().ok()?;
+    let (octets, bits, v4) = match addr {
+        IpAddr::V4(a) if bits <= 32 => (a.to_ipv6_mapped().octets(), bits + 96, true),
+        IpAddr::V6(a) if bits <= 128 => (a.octets(), bits, false),
+        _ => return None,
+    };
+    Some(SourceCidr {
+        addr: mask_prefix(octets, bits),
+        bits,
+        v4,
+    })
+}
+
+/// Whether a new flow of a front with `flags` may be admitted. `in_ranges` is
+/// only evaluated for a restricted front, so an unrestricted front pays one
+/// flag test and no trie lookup.
+pub fn source_admitted(flags: u16, in_ranges: impl FnOnce() -> bool) -> bool {
+    flags & FRONT_FLAG_SOURCE_RANGES == 0 || in_ranges()
+}
+
 /// `FRONT_ENDPOINTS` key: one endpoint slot of one generation of a front.
 /// `_pad` keeps the struct free of compiler-inserted bytes: the kernel
 /// hashes the raw key bytes, so every byte must be deterministic.
@@ -610,6 +705,10 @@ impl_pod!(LbFrontKey {
     front_port: u16,
     proto: u8,
     _pad: u8
+});
+impl_pod!(SourceRangeData {
+    front: LbFrontKey,
+    client: [u8; 16]
 });
 impl_pod!(LbFrontBackend {
     backend_node_ip: [u8; 16],
@@ -4085,6 +4184,108 @@ mod tests {
             !parity_sweep_deletes(0, 1, odd),
             "protocols the dataplane never stores are never swept"
         );
+    }
+
+    #[test]
+    fn source_range_key_head_is_the_whole_front_tuple_so_ranges_never_leak_across_fronts() {
+        assert_eq!(
+            SOURCE_RANGE_FRONT_BITS as usize,
+            core::mem::size_of::<LbFrontKey>() * 8,
+            "a shorter exact-match head would let one front's ranges admit clients of another"
+        );
+        assert_eq!(
+            core::mem::size_of::<SourceRangeData>() * 8,
+            source_range_prefix_len(128) as usize
+        );
+        assert_eq!(source_range_prefix_len(0), SOURCE_RANGE_FRONT_BITS);
+    }
+
+    #[test]
+    fn mask_prefix_canonicalises_so_equivalent_cidrs_are_one_trie_row() {
+        let v4 = ipv4_mapped_v6(u32::from_ne_bytes([10, 1, 2, 3]));
+        // 10.1.2.3/8 -> 10.0.0.0/8, expressed as v4-mapped /104.
+        let masked = mask_prefix(v4, 96 + 8);
+        assert_eq!(masked[12..16], [10, 0, 0, 0]);
+        assert_eq!(masked[10..12], [0xff, 0xff], "the mapped prefix is kept");
+        assert_eq!(mask_prefix(v4, 128), v4);
+        assert_eq!(mask_prefix(v4, 0), [0u8; 16], "/0 matches everything");
+        let mut v6 = [0u8; 16];
+        v6[0] = 0xfd;
+        v6[1] = 0xff;
+        let masked = mask_prefix(v6, 9);
+        assert_eq!(masked[0], 0xfd);
+        assert_eq!(masked[1], 0x80, "partial byte keeps only its top bit");
+        assert_eq!(masked[2..], [0u8; 14]);
+    }
+
+    fn range_front(v4: bool) -> LbFrontKey {
+        LbFrontKey {
+            front_ip: if v4 {
+                ipv4_mapped_v6(u32::from_ne_bytes([192, 0, 2, 10]))
+            } else {
+                [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10]
+            },
+            front_port: 80u16.to_be(),
+            proto: IPPROTO_TCP,
+            _pad: 0,
+        }
+    }
+
+    #[test]
+    fn source_cidr_parses_v4_into_the_mapped_space_and_masks_host_bits() {
+        let c = parse_source_cidr("10.1.2.3/8").unwrap();
+        assert!(c.v4);
+        assert_eq!(c.bits, 104);
+        assert_eq!(c.addr[10..], [0xff, 0xff, 10, 0, 0, 0]);
+        let (data, len) = c.row(range_front(true)).unwrap();
+        assert_eq!(len, 160 + 104);
+        assert_eq!(data.client, c.addr);
+    }
+
+    #[test]
+    fn source_cidr_rejects_what_is_not_a_cidr_so_a_typo_never_widens_a_range() {
+        for bad in [
+            "10.0.0.0",
+            "10.0.0.0/33",
+            "2001:db8::/129",
+            "x/8",
+            "10.0.0.0/x",
+            "",
+        ] {
+            assert!(parse_source_cidr(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn source_cidr_row_requires_the_fronts_own_family() {
+        let any_v6 = parse_source_cidr("::/0").unwrap();
+        assert!(
+            any_v6.row(range_front(true)).is_none(),
+            "::/0 would otherwise admit every v4 client through the v4-mapped space"
+        );
+        assert!(any_v6.row(range_front(false)).is_some());
+        let any_v4 = parse_source_cidr("0.0.0.0/0").unwrap();
+        assert!(any_v4.row(range_front(false)).is_none());
+        assert_eq!(any_v4.row(range_front(true)).unwrap().1, 160 + 96);
+    }
+
+    #[test]
+    fn unrestricted_front_never_touches_the_trie_and_restricted_front_obeys_it() {
+        assert!(source_admitted(0, || panic!(
+            "lookup on an unrestricted front"
+        )));
+        assert!(source_admitted(FRONT_FLAG_CLIENT_IP_AFFINITY, || panic!(
+            "unrelated flags must not trigger a lookup"
+        )));
+        assert!(source_admitted(FRONT_FLAG_SOURCE_RANGES, || true));
+        assert!(
+            !source_admitted(FRONT_FLAG_SOURCE_RANGES, || false),
+            "a client outside loadBalancerSourceRanges must not get a flow"
+        );
+        assert!(!source_admitted(
+            FRONT_FLAG_SOURCE_RANGES | FRONT_FLAG_CLIENT_IP_AFFINITY,
+            || false
+        ));
     }
 
     #[test]
