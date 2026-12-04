@@ -314,7 +314,7 @@ pub struct RejectedEndpoint {
 
 /// Desired `FRONT_META`/`FRONT_ENDPOINTS`/`POD_TARGETS`/`NODE_ALLOW` contents
 /// for one Service, keyed exactly like the maps themselves.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct DesiredEntries {
     /// Per front: the endpoint set (`FRONT_ENDPOINTS` slots) and `FRONT_META`
     /// flags. `PinnedMaps::apply` turns this into generation-swap writes
