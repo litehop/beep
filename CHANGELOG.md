@@ -5,45 +5,108 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.0] - 2026-12-04
+
+### Security
+
+- `geneve0` drops every Geneve VNI other than beep's two (100 forward, 200
+  return), whatever the outer source (#382).
+- IPv4 fragments are never parsed as L4: they create and match no flow row. A
+  first fragment that hits a front is dropped; fragmented client traffic to a
+  front is unsupported (#382).
+- `loadBalancerSourceRanges` is enforced in the dataplane: a client outside the
+  ranges is dropped at the front and creates no flow row. An invalid CIDR admits
+  nobody and sets the `beep.litehop.io/SourceRangesInvalid` condition. Flows
+  already established are not re-checked (#388).
+- Conntrack flood protection: new flows stay in the pending tiers until
+  confirmed, so unconfirmed flows cannot evict established ones. TCP is
+  confirmed by a completed handshake, UDP by the pod's first reply (#393).
+- `FLOW_TABLE` never evicts: a full table refuses new flows (packet dropped,
+  pending row kept so a retransmit retries) and counts them in
+  `flow_table_full_refused`. The controller logs refusals and occupancy, and
+  sweeps closed TCP rows after about 10-20 s (#395).
+
+### Changed (BREAKING)
+
+- BPF map layouts changed: `FLOW_TABLE` is now a HASH, there are new
+  `REV_PENDING` and `SOURCE_RANGES` maps, the `FWD_PENDING` value type changed,
+  and `FRONT_MISSES` grew from 1 to 2 slots. The loader recreates the
+  mismatched pins on start, so the upgrade does not fail, but those maps,
+  including every conntrack row, restart empty: established connections through
+  beep are reset once. The stock DaemonSet runs the loader and controller as
+  one process, so rolling the DaemonSet upgrades both together (#388, #393,
+  #395).
+- `loadBalancerSourceRanges` is now enforced (it was ignored before): a Service
+  that sets it starts dropping clients outside the listed ranges (#388).
+- IPv4 fragments to a front and Geneve VNIs other than beep's are now dropped
+  (#382).
+- When `FLOW_TABLE` is full, new flows are refused instead of evicting
+  established ones. A dead controller means the table fills and new flows are
+  refused (#395).
+- New flag `--rev-pending-max-entries` (default 2048) sizes `REV_PENDING`;
+  conntrack map memory grows to about 3.1 MiB per node (#393).
+- New flag `--reserved-ports` (default `22,6443,10250`, `0` disables): ports
+  never fronted on a node address. Set it identically on every node (#383).
+- Two `LoadBalancer` Services on the same port, protocol and family no longer
+  overwrite each other: the oldest (`creationTimestamp`, ties by
+  namespace/name) owns it on every node, and the others get no front for that
+  port and the `PortNotFronted` condition (#383).
+- The controller ClusterRole gains `events` `create` (Service Events). Custom
+  RBAC manifests must add it (#383).
 
 ### Added
 
-- Kubernetes Events on the Node (namespace `default`, no RBAC change) for
-  `FrontMapCapacity`, `FrontMapOutOfMemory`, `LeaseUnavailable` and
-  `WatchForbidden`. Each posts one Warning when the fault starts, repeats it
-  every 30 minutes while it persists, and posts a Normal `<Reason>Resolved`
-  when it clears. See them with `kubectl describe node` or
-  `kubectl get events -n default`.
-- A `type=LoadBalancer` Service with `sessionAffinity: ClientIP` and a
-  non-default `sessionAffinityConfig.clientIP.timeoutSeconds` (not 10800) now
-  carries a `beep.litehop.io/SessionAffinityTimeoutIgnored` entry in
-  `status.conditions`: beep pins a client IP to one endpoint with no idle
-  timeout and ignores `timeoutSeconds`.
-- Service conditions plus Warning Events (the controller ClusterRole gains
-  `events` `create`) for dropped Service content:
+- Kubernetes Events on the Node (namespace `default`) for `FrontMapCapacity`,
+  `FrontMapOutOfMemory`, `LeaseUnavailable` and `WatchForbidden`. Each posts one
+  Warning when the fault starts, repeats it every 30 minutes while it persists,
+  and posts a Normal `<Reason>Resolved` when it clears (#373).
+- A `sessionAffinity: ClientIP` Service with a non-default
+  `sessionAffinityConfig.clientIP.timeoutSeconds` (not 10800) carries a
+  `beep.litehop.io/SessionAffinityTimeoutIgnored` condition: beep pins a client
+  IP with no idle timeout (#373).
+- Service conditions plus Warning Events for dropped content:
   `beep.litehop.io/UnsupportedSpecIgnored` for SCTP ports and endpoints without
-  a `nodeName`, and `beep.litehop.io/PortNotFronted` for ports another Service
-  owns or that are reserved.
-- `--reserved-ports` (default `22,6443,10250`, `0` disables): ports never
-  fronted on a node address.
+  a `nodeName`, `beep.litehop.io/PortNotFronted` for ports another Service owns
+  or that are reserved (#383).
 
-### Changed
+### Fixed
 
-- Two `LoadBalancer` Services on the same port and protocol no longer overwrite
-  each other's front arbitrarily: the oldest Service (`creationTimestamp`, ties
-  by namespace/name) owns it on every node, and the others get no front and no
-  ingress for that port.
+- Lease requests are bounded at 5 s (politeia 0.6.0), so a dead shared HTTP/2
+  connection can no longer expire a node's Lease (#389).
+- A failed Lease renew retries after 2 s instead of the full renew interval
+  (#392).
 - A named `targetPort` resolves per EndpointSlice, so a rollout that renumbers
-  it keeps serving both pod versions.
-- With no ready endpoint, every policy (not only `externalTrafficPolicy:
-  Local`) uses serving-but-terminating endpoints, as kube-proxy does.
+  it keeps serving both pod versions (#383).
+- With no ready endpoint, every policy (not only `externalTrafficPolicy: Local`)
+  falls back to serving-but-terminating endpoints, as kube-proxy does (#383).
+- The controller re-opens BPF maps the loader re-pinned and forces a full
+  resync every 5 minutes (#394).
 
+### Performance
+
+- Controller: a watch event that changes nothing skips the map apply, event
+  bursts coalesce, Service ingress publishing reuses the event's object instead
+  of a GET, the prune pass GETs only Services naming a dead node's address, and
+  endpoints are selected once per Service and family (#392).
+
+### Documentation
+
+- QUIC/HTTP/3 behaviour, and the deferral of QUIC connection migration (#396).
 - `deploy/README.md` "MTU requirement": pod MTU must be at most the underlay
   MTU minus 74 B (v4 underlay) or 94 B (v6 underlay). An oversized pod MTU
-  relies on the underlay passing outer IP fragments (beep sets no DF and does
-  not ensure a Packet Too Big reaches the pod), so large transfers can stall
-  silently where fragments are dropped.
+  relies on the underlay passing outer IP fragments, so large transfers can
+  stall silently where fragments are dropped (#359).
+
+### Dependencies
+
+- politeia 0.5.0 to 0.6.0 (#369, #370, #389).
+- Renovate: bytes 1.12.2, rustls 0.23.48, hyper 1.13.0, clap 4.6.10, anyhow
+  1.0.105, Rust nightly-2026-11-30 and CI action pins.
+
+### Internal
+
+- Findings docs, CI and kernel-smoke changes, toolchain pinning, real-cloud
+  evidence scripts and mayor tooling (no user-visible change).
 
 ## [0.7.1] - 2026-11-02
 
