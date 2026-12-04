@@ -21,7 +21,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::Ipv4Addr,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -75,25 +75,122 @@ pub struct PinnedMaps {
     /// backends absent from every slice (pods that left while the controller
     /// was down). Stays `false` until it succeeds.
     orphans_swept: bool,
+    pin_dir: PathBuf,
+    /// Ids of the maps the handles above were opened on.
+    held_ids: PinIds,
+    last_full_apply: Instant,
+}
+
+/// Kernel map id of each pinned map, by pin name.
+pub type PinIds = Vec<(&'static str, u32)>;
+
+/// How long a quiet controller goes without a full apply. Backstop for drift
+/// the id check cannot see (a map emptied or rewritten out of band).
+pub const FULL_RESYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// Result of comparing the held handles with what the pins now point at.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PinCheck {
+    Steady,
+    /// These pins now name different maps; the handles were re-opened.
+    Repinned(Vec<&'static str>),
+    ResyncDue,
+}
+
+fn repinned_names(held: &PinIds, current: &PinIds) -> Vec<&'static str> {
+    held.iter()
+        .filter(|held_pin| !current.contains(held_pin))
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+/// Compares the held map ids with `current` (the pins' ids now). On a
+/// mismatch, calls `reopen` and reports `Repinned` only if it succeeded; a
+/// failed lookup or re-open leaves the old handles and is retried next tick.
+fn poll_pins(
+    held: &PinIds,
+    current: anyhow::Result<PinIds>,
+    since_full_apply: Duration,
+    reopen: impl FnOnce() -> anyhow::Result<()>,
+) -> PinCheck {
+    let current = match current {
+        Ok(current) => current,
+        Err(e) => {
+            eprintln!("controller: reading pinned map ids failed (keeping open handles): {e:#}");
+            return PinCheck::Steady;
+        }
+    };
+    let moved = repinned_names(held, &current);
+    if moved.is_empty() {
+        return if since_full_apply >= FULL_RESYNC_INTERVAL {
+            PinCheck::ResyncDue
+        } else {
+            PinCheck::Steady
+        };
+    }
+    eprintln!(
+        "controller: WARN pinned maps {moved:?} were re-pinned (the loader restarted); \
+         re-opening every map handle and re-applying the full state"
+    );
+    match reopen() {
+        Ok(()) => PinCheck::Repinned(moved),
+        Err(e) => {
+            eprintln!("controller: re-opening pinned maps failed (will retry): {e:#}");
+            PinCheck::Steady
+        }
+    }
 }
 
 fn open_hash_map<K: aya::Pod, V: aya::Pod>(
     pin_dir: &Path,
-    name: &str,
+    name: &'static str,
+    ids: &mut PinIds,
 ) -> anyhow::Result<AyaHashMap<MapData, K, V>> {
     let path = pin_dir.join(name);
     let map_data = MapData::from_pin(&path)
         .with_context(|| format!("opening pinned map `{name}` from {}", path.display()))?;
+    ids.push((name, held_id(&map_data, name)?));
     AyaHashMap::try_from(Map::HashMap(map_data))
         .with_context(|| format!("map `{name}` is not a BPF_MAP_TYPE_HASH"))
 }
 
+fn held_id(map_data: &MapData, name: &str) -> anyhow::Result<u32> {
+    Ok(map_data
+        .info()
+        .with_context(|| format!("reading info of opened map `{name}`"))?
+        .id())
+}
+
+fn current_pin_ids(pin_dir: &Path) -> anyhow::Result<PinIds> {
+    PIN_NAMES
+        .iter()
+        .map(|name| {
+            let path = pin_dir.join(name);
+            let info = MapInfo::from_pin(&path).with_context(|| {
+                format!("reading pinned map `{name}` info from {}", path.display())
+            })?;
+            Ok((*name, info.id()))
+        })
+        .collect()
+}
+
+const PIN_NAMES: [&str; 7] = [
+    "FRONT_META",
+    "FRONT_ENDPOINTS",
+    "POD_TARGETS",
+    "NODE_ALLOW",
+    "SOURCE_RANGES",
+    "FWD_PENDING",
+    "FLOW_TABLE",
+];
+
 type SourceRangesTrie = LpmTrie<MapData, SourceRangeData, u8>;
 
-fn open_source_ranges(pin_dir: &Path) -> anyhow::Result<SourceRangesTrie> {
+fn open_source_ranges(pin_dir: &Path, ids: &mut PinIds) -> anyhow::Result<SourceRangesTrie> {
     let path = pin_dir.join("SOURCE_RANGES");
     let map_data = MapData::from_pin(&path)
         .with_context(|| format!("opening pinned map `SOURCE_RANGES` from {}", path.display()))?;
+    ids.push(("SOURCE_RANGES", held_id(&map_data, "SOURCE_RANGES")?));
     LpmTrie::try_from(Map::LpmTrie(map_data))
         .context("map `SOURCE_RANGES` is not a BPF_MAP_TYPE_LPM_TRIE")
 }
@@ -175,17 +272,18 @@ fn pinned_max_entries(pin_dir: &Path, name: &str) -> anyhow::Result<u32> {
 
 impl PinnedMaps {
     pub fn open(pin_dir: &Path) -> anyhow::Result<Self> {
+        let mut ids = PinIds::new();
         Ok(Self {
-            front_meta: open_hash_map(pin_dir, "FRONT_META")?,
-            front_endpoints: open_hash_map(pin_dir, "FRONT_ENDPOINTS")?,
+            front_meta: open_hash_map(pin_dir, "FRONT_META", &mut ids)?,
+            front_endpoints: open_hash_map(pin_dir, "FRONT_ENDPOINTS", &mut ids)?,
             front_capacity: FrontCapacity {
                 meta: pinned_max_entries(pin_dir, "FRONT_META")?,
                 endpoints: pinned_max_entries(pin_dir, "FRONT_ENDPOINTS")?,
             },
             recent_swaps: RecentSwaps::default(),
-            pod_targets: open_hash_map(pin_dir, "POD_TARGETS")?,
-            node_allow: open_hash_map(pin_dir, "NODE_ALLOW")?,
-            source_ranges: open_source_ranges(pin_dir)?,
+            pod_targets: open_hash_map(pin_dir, "POD_TARGETS", &mut ids)?,
+            node_allow: open_hash_map(pin_dir, "NODE_ALLOW", &mut ids)?,
+            source_ranges: open_source_ranges(pin_dir, &mut ids)?,
             // Both `FWD_PENDING`/`FLOW_TABLE` are `BPF_MAP_TYPE_LRU_HASH`
             // (`ebpf/src/main.rs`), not `BPF_MAP_TYPE_HASH` -- `open_hash_map`
             // still opens them correctly regardless: aya's `HashMap<K, V>`
@@ -194,12 +292,42 @@ impl PinnedMaps {
             // arm), and this helper's `Map::HashMap(map_data)` construction
             // is just a compile-time `TryFrom` selector, not a runtime check
             // against the fd's actual kernel map type.
-            fwd_pending: open_hash_map(pin_dir, "FWD_PENDING")?,
-            flow_table: open_hash_map(pin_dir, "FLOW_TABLE")?,
+            fwd_pending: open_hash_map(pin_dir, "FWD_PENDING", &mut ids)?,
+            flow_table: open_hash_map(pin_dir, "FLOW_TABLE", &mut ids)?,
             fronts_ever_known: false,
             known_backends: HashMap::new(),
             orphans_swept: false,
+            pin_dir: pin_dir.to_path_buf(),
+            held_ids: ids,
+            last_full_apply: Instant::now(),
         })
+    }
+
+    /// One cheap tick check (an open plus an info read per pin, no map
+    /// reads): has the loader re-pinned any map since the handles were
+    /// opened, or has the full-resync interval run out? On a re-pin every
+    /// handle is re-opened, keeping only the state that describes the cluster
+    /// rather than the old maps.
+    pub fn check_pins(&mut self, now: Instant) -> PinCheck {
+        let current = current_pin_ids(&self.pin_dir);
+        let since_full = now.saturating_duration_since(self.last_full_apply);
+        let held = self.held_ids.clone();
+        let mut fresh = None;
+        let check = poll_pins(&held, current, since_full, || {
+            fresh = Some(Self::open(&self.pin_dir)?);
+            Ok(())
+        });
+        if let Some(fresh) = fresh.filter(|_| matches!(check, PinCheck::Repinned(_))) {
+            let known_backends = std::mem::take(&mut self.known_backends);
+            let (fronts_ever_known, orphans_swept) = (self.fronts_ever_known, self.orphans_swept);
+            *self = Self {
+                known_backends,
+                fronts_ever_known,
+                orphans_swept,
+                ..fresh
+            };
+        }
+        check
     }
 
     /// Brings each map's live contents to `desired` with the minimal writes --
@@ -226,6 +354,9 @@ impl PinnedMaps {
     /// entry instead of the whole list (`DesiredEntries::pod_targets_known`'s
     /// doc comment).
     pub fn apply(&mut self, desired: &DesiredEntries) -> anyhow::Result<()> {
+        // Stamped on attempt, not success: a persistent failure is paced by
+        // the retry backoff, not re-forced every tick by an overdue resync.
+        self.last_full_apply = Instant::now();
         // Departed and reused pod IPs (cluster-wide, local or remote) are
         // swept in one walk BEFORE any new state naming them is written; on a
         // failed sweep only the installs naming those IPs are withheld and the
@@ -765,6 +896,72 @@ mod tests {
     use beep_common::{ipv4_mapped_v6, LbFrontBackend};
 
     type Known = HashMap<[u8; 16], Option<String>>;
+
+    fn ids(flow_table: u32) -> PinIds {
+        vec![("FRONT_META", 1), ("FLOW_TABLE", flow_table)]
+    }
+
+    #[test]
+    fn a_loader_restart_does_not_leave_the_controller_writing_to_orphaned_maps() {
+        let mut reopened = 0;
+        let check = poll_pins(&ids(2), Ok(ids(9)), Duration::ZERO, || {
+            reopened += 1;
+            Ok(())
+        });
+        assert_eq!(
+            check,
+            PinCheck::Repinned(vec!["FLOW_TABLE"]),
+            "a pin naming a new map id means the held handle is detached; the caller must \
+             force a full apply onto the new map"
+        );
+        assert_eq!(reopened, 1, "handles must be re-opened exactly once");
+    }
+
+    #[test]
+    fn unchanged_pins_cost_no_reopen_and_no_forced_apply() {
+        let check = poll_pins(&ids(2), Ok(ids(2)), Duration::from_secs(1), || {
+            panic!("re-opened handles of maps that were not re-pinned")
+        });
+        assert_eq!(check, PinCheck::Steady);
+    }
+
+    #[test]
+    fn a_failed_reopen_keeps_the_old_handles_and_is_retried() {
+        let check = poll_pins(&ids(2), Ok(ids(9)), Duration::ZERO, || {
+            anyhow::bail!("pin missing while the loader restarts")
+        });
+        assert_eq!(
+            check,
+            PinCheck::Steady,
+            "claiming a re-open that failed would force an apply onto the orphaned maps"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_pin_does_not_force_an_apply() {
+        let check = poll_pins(
+            &ids(2),
+            Err(anyhow::anyhow!("ENOENT")),
+            Duration::ZERO,
+            || panic!("re-opened without knowing the pins moved"),
+        );
+        assert_eq!(check, PinCheck::Steady);
+    }
+
+    #[test]
+    fn a_quiet_controller_still_resyncs_fully_once_per_interval() {
+        let just_before = FULL_RESYNC_INTERVAL - Duration::from_secs(1);
+        assert_eq!(
+            poll_pins(&ids(2), Ok(ids(2)), just_before, || Ok(())),
+            PinCheck::Steady
+        );
+        assert_eq!(
+            poll_pins(&ids(2), Ok(ids(2)), FULL_RESYNC_INTERVAL, || Ok(())),
+            PinCheck::ResyncDue,
+            "out-of-band drift in a map that kept its id is only repaired by a periodic \
+             full apply"
+        );
+    }
 
     fn failure(kind: FailureKind) -> FrontFailure {
         FrontFailure {
