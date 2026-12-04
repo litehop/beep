@@ -208,6 +208,7 @@ BIN="$BEEP_DIR/target/aarch64-unknown-linux-gnu/release/beep"
 
 for vm in "$VM_A" "$VM_B"; do
   limactl copy "$BIN" "$vm":"/tmp/${BIN_NAME}"
+  echo "RC-DEPLOYED: $(limactl shell "$vm" -- sha256sum "/tmp/${BIN_NAME}" | cut -d' ' -f1)"
   limactl copy "$REMOTE_SCRIPT" "$vm":"/tmp/${BIN_NAME}-remote.sh"
   limactl shell "$vm" -- bash -c "chmod +x /tmp/${BIN_NAME} /tmp/${BIN_NAME}-remote.sh"
   remote "$vm" cleanup >/dev/null 2>&1 || true

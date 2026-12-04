@@ -83,6 +83,7 @@ BIN="$BEEP_DIR/target/aarch64-unknown-linux-gnu/release/beep"
 [ -x "$BIN" ] || { echo "FAIL: build did not produce $BIN" >&2; exit 1; }
 
 limactl copy "$BIN" "$VM":/tmp/beep-smoke
+echo "RC-DEPLOYED: $(limactl shell "$VM" -- sha256sum /tmp/beep-smoke | cut -d' ' -f1)"
 limactl copy "$REMOTE_SCRIPT" "$VM":/tmp/smoke-remote.sh
 limactl copy "$MEMORY_SCRIPT" "$VM":/tmp/sample-ebpf-memory.sh
 limactl copy "$VERIFIER_CHECK_SCRIPT" "$VM":/tmp/verifier-accept-check.sh

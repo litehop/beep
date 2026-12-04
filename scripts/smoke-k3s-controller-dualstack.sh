@@ -192,6 +192,7 @@ mkdir -p "$REPO_ROOT/dist/linux/$goarch"
 cp "$REPO_ROOT/target/${rust_target%%.*}/release/beep-controller" "$REPO_ROOT/dist/linux/$goarch/beep-controller"
 
 docker buildx build --platform "linux/$goarch" -t "$IMAGE" --load "$REPO_ROOT" >/dev/null
+k3s_print_image_binary_hash "$IMAGE" "$goarch"
 
 IMAGE_TMPDIR="$(mktemp -d)"
 docker save "$IMAGE" -o "$IMAGE_TMPDIR/beep-lb.tar"
