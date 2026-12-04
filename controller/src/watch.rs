@@ -84,6 +84,9 @@ struct RawService {
 /// same one would program the same front key on every node.
 type PortClaim = (u16, Protocol, Family);
 
+/// A Service port as `(port, protocol)` with the target port it resolves to.
+type ResolvedPort = ((u16, Protocol), u16);
+
 /// The Service that owns each claim; reserved ports have no owner.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PortOwners(HashMap<PortClaim, ServiceKey>);
@@ -1198,7 +1201,7 @@ impl WatchState {
             // differs between a rollout's old and new pods lives in separate
             // slices, and each endpoint must be reached on its own slice's
             // number.
-            let resolved: HashMap<&String, Vec<((u16, Protocol), u16)>> = slices
+            let resolved: HashMap<&String, Vec<ResolvedPort>> = slices
                 .iter()
                 .map(|(name, slice)| {
                     let resolved = svc
@@ -4526,7 +4529,12 @@ mod tests {
             "local",
             serde_json::json!({"externalTrafficPolicy": "Local"}),
         ));
-        state.apply_service_event(&policy_service("cluster", serde_json::json!({})));
+        // A distinct port: two Services on one front port make the younger lose
+        // ownership, which would suppress its ingress for an unrelated reason.
+        state.apply_service_event(&policy_service(
+            "cluster",
+            serde_json::json!({"ports": [{"port": 81, "protocol": "TCP"}]}),
+        ));
         for (name, ip) in [("node-a", "10.0.0.5"), ("node-b", "10.0.0.6")] {
             state.apply_node_event(&serde_json::json!({
                 "type": "ADDED",

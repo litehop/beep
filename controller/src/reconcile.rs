@@ -1372,8 +1372,10 @@ mod tests {
         );
         let mut gone = ep(1);
         gone.ready = false;
+        gone.serving = false;
         let mut gone2 = ep(2);
         gone2.terminating = true;
+        gone2.serving = false;
         let drained = reconcile_service(
             &svc,
             &[EndpointSliceView {
