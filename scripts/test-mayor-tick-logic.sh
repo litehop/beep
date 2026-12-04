@@ -1420,6 +1420,48 @@ assert "a mayor checkout on a non-main branch also exits 40 with the branch name
   "$([ "$TICK_RC" -eq 40 ] && [ "$(jq -r '.mayor_checkout_anomaly' "$TICK_STATE")" = "on-branch:some-pr-branch" ] && ! printf '%s' "$TICK_OUT" | grep -q 'merge --ff-only' && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
+# 21. Post-merge cleanup must not destroy unpushed or uncommitted work. A
+#     worker's follow-up commit made while its PR sat in the merge queue was
+#     never pushed; the tick removed the worktree and branch and the commit
+#     survived only as a dangling object. The scratch repo has no remote, so
+#     origin/main is simulated by pointing refs/remotes/origin/main at the
+#     worker tip (= "merged").
+# ---------------------------------------------------------------------------
+
+build_merged_worker_repo() {
+  build_scratch_repo "mgagent"
+  MG_WORKTREE="$(dirname "$SCRATCH_REPO")/worker-worktree"
+  git -C "$SCRATCH_REPO" update-ref refs/remotes/origin/main "$(git -C "$MG_WORKTREE" rev-parse HEAD)"
+}
+
+build_merged_worker_repo
+git -C "$MG_WORKTREE" commit -q --allow-empty -m "follow-up never pushed"
+invoke_tick "$STUB_MERGED_BIN" "$SCRATCH_REPO" 1 "" "mgagent"
+assert "a_merged_prs_worktree_with_an_unpushed_commit_is_kept -- removing it strands the commit as a dangling object" \
+  "$(! printf '%s' "$TICK_OUT" | grep -q 'would run: git worktree remove' && ! printf '%s' "$TICK_OUT" | grep -q 'would run: git branch -D' && echo 1 || echo 0)"
+assert "...and the unpushed-commits anomaly is logged so the mayor can rescue the work" \
+  "$(printf '%s' "$TICK_OUT" | grep -q 'unpushed-commits:' && echo 1 || echo 0)"
+assert "...and it surfaces in the state file as a worktree_anomalies entry and escalates to exit 30" \
+  "$([ "$(jq -r '[.worktree_anomalies[] | select(.reason=="unpushed-commits")] | length' "$TICK_STATE")" = "1" ] && [ "$TICK_RC" -eq 30 ] && echo 1 || echo 0)"
+assert "...and the PR is not reported as cleaned up in merged_prs" \
+  "$([ "$(jq -r '.merged_prs | length' "$TICK_STATE")" = "0" ] && echo 1 || echo 0)"
+
+build_merged_worker_repo
+printf 'wip\n' > "$MG_WORKTREE/scratch.txt"
+invoke_tick "$STUB_MERGED_BIN" "$SCRATCH_REPO" 1 "" "mgagent"
+assert "a_merged_prs_dirty_worktree_is_kept -- uncommitted work would be lost with the worktree" \
+  "$(! printf '%s' "$TICK_OUT" | grep -q 'would run: git worktree remove' && printf '%s' "$TICK_OUT" | grep -q 'dirty-worktree:' && echo 1 || echo 0)"
+assert "...and it surfaces in the state file with reason dirty-worktree" \
+  "$([ "$(jq -r '[.worktree_anomalies[] | select(.reason=="dirty-worktree")] | length' "$TICK_STATE")" = "1" ] && echo 1 || echo 0)"
+
+build_merged_worker_repo
+invoke_tick "$STUB_MERGED_BIN" "$SCRATCH_REPO" 1 "" "mgagent"
+assert "a_clean_fully_merged_worktree_is_reaped -- the guard must not stop normal cleanup" \
+  "$(printf '%s' "$TICK_OUT" | grep -q 'would run: git worktree remove' && printf '%s' "$TICK_OUT" | grep -q 'would run: git branch -D worker/agent-mgagent' && echo 1 || echo 0)"
+assert "...and it is recorded in merged_prs with no worktree anomaly" \
+  "$([ "$(jq -r '.merged_prs | length' "$TICK_STATE")" = "1" ] && [ "$(jq -r '.worktree_anomalies | length' "$TICK_STATE")" = "0" ] && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 echo ""

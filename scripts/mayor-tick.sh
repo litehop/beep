@@ -721,7 +721,7 @@ gate_and_merge_prs() {
 # window -- self-healing across a missed tick and needs no continuity with
 # the previous state file.
 cleanup_merged_worktrees() {
-  local path branch pr_state st num did_pull=0
+  local path branch pr_state st num ahead did_pull=0
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     [ "$path" = "$REPO_ROOT" ] && continue
@@ -745,6 +745,23 @@ cleanup_merged_worktrees() {
         run_cmd git -C "$REPO_ROOT" merge --ff-only origin/main
         run_cmd git -C "$REPO_ROOT" remote prune origin
         did_pull=1
+      fi
+      # A merged PR's worktree can still hold a local commit pushed nowhere
+      # (e.g. a follow-up made while the PR sat in the merge queue); removing
+      # it would leave that commit dangling. An unresolvable origin/main
+      # counts as unpushed -- fail toward keeping.
+      ahead=$(git -C "$path" rev-list --count origin/main..HEAD 2>/dev/null || echo unknown)
+      if [ "$ahead" != "0" ]; then
+        echo "mayor-tick: unpushed-commits: $path ($branch) has $ahead commit(s) not on origin/main -- keeping worktree and branch" >&2
+        WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$path" --arg branch "$branch" '{path:$path, branch:$branch, reason:"unpushed-commits"}')")
+        WORKTREE_STALE_COUNT=$(( WORKTREE_STALE_COUNT + 1 ))
+        continue
+      fi
+      if [ -n "$(git -C "$path" status --porcelain 2>/dev/null || echo dirty)" ]; then
+        echo "mayor-tick: dirty-worktree: $path ($branch) has uncommitted changes -- keeping worktree and branch" >&2
+        WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$path" --arg branch "$branch" '{path:$path, branch:$branch, reason:"dirty-worktree"}')")
+        WORKTREE_STALE_COUNT=$(( WORKTREE_STALE_COUNT + 1 ))
+        continue
       fi
       run_cmd git worktree remove "$path"
       run_cmd git branch -D "$branch"
