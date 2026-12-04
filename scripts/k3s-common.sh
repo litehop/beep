@@ -34,6 +34,10 @@ k3s_seed_lan_v6() { # k3s_seed_lan_v6 <vm> <addr> [<vm> <addr> ...] -- idempoten
     shift 2
   done
   for i in "${!vms[@]}"; do
+    # A freshly booted VM runs a catch-up unattended-upgrade that restarts
+    # systemd-networkd, which drops the static ULA, its on-link route and the
+    # permanent neighbors seeded below -- mid-rig and unrecoverably.
+    limactl shell "${vms[$i]}" -- sudo systemctl mask --now apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service
     limactl shell "${vms[$i]}" -- sudo ip -6 addr replace "${addrs[$i]}/64" dev eth0
     macs[$i]="$(limactl shell "${vms[$i]}" -- cat /sys/class/net/eth0/address)"
   done
