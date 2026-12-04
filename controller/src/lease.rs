@@ -29,6 +29,8 @@ use hyper::{Method, StatusCode};
 use politeia::HyperApiClient;
 use serde_json::{json, Value};
 
+use crate::event::{NodeCondition, NodeEvents, LEASE_FAILURES_BEFORE_EVENT};
+
 pub const LEASE_DURATION: Duration = Duration::from_secs(40);
 pub const LEASE_RENEW: Duration = Duration::from_secs(10);
 /// Upper bound of the random delay added to each prune interval so
@@ -155,6 +157,51 @@ pub async fn renew_lease(
         bail!("PUT {item} returned HTTP {status}");
     }
     Ok(())
+}
+
+/// How often `run_lease_loop` re-checks `lease_ips` while it yields `None`.
+const LEASE_IPS_POLL: Duration = Duration::from_secs(1);
+
+/// Renews this node's Lease every `LEASE_RENEW`. The first renew runs as soon
+/// as `lease_ips` yields an address set (after the initial Node LIST), so the
+/// Lease exists before peers' warm-up ends and never carries a partial set.
+pub async fn run_lease_loop(
+    client: &HyperApiClient,
+    mut lease_ips: impl FnMut() -> Option<Vec<IpAddr>>,
+    namespace: &str,
+    node_name: &str,
+    events: &NodeEvents,
+) -> anyhow::Result<()> {
+    let mut consecutive_failures = 0u32;
+    loop {
+        let Some(ips) = lease_ips() else {
+            tokio::time::sleep(LEASE_IPS_POLL).await;
+            continue;
+        };
+        match renew_lease(client, namespace, node_name, &ips).await {
+            Ok(()) => {
+                consecutive_failures = 0;
+                events.observe(NodeCondition::LeaseUnavailable, "", None);
+            }
+            Err(e) => {
+                eprintln!("controller: WARN renewing node Lease failed (will retry): {e:#}");
+                consecutive_failures += 1;
+                if consecutive_failures >= LEASE_FAILURES_BEFORE_EVENT {
+                    events.observe(
+                        NodeCondition::LeaseUnavailable,
+                        "",
+                        Some(&format!(
+                            "renewing node Lease {} in {namespace} failed {consecutive_failures} \
+                             times in a row: {e:#}. Peers will drop this node's addresses when the \
+                             Lease expires.",
+                            lease_name(node_name)
+                        )),
+                    );
+                }
+            }
+        }
+        tokio::time::sleep(LEASE_RENEW).await;
+    }
 }
 
 /// Publishes an empty address set in this node's Lease so peers drop the
