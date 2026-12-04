@@ -629,6 +629,7 @@ impl WatchState {
                     terminating: e.terminating,
                     serving: e.serving,
                     ports: Vec::new(),
+                    target_overrides: Vec::new(),
                     pod_uid: None,
                 }
             })
@@ -904,8 +905,8 @@ impl WatchState {
         self.slices_listed = true;
     }
 
-    /// Resolves a Service port's numeric target port against its
-    /// EndpointSlices' `ports[]` by name -- or positionally when both sides
+    /// Resolves a Service port's numeric target port against one
+    /// EndpointSlice's `ports[]` by name -- or positionally when both sides
     /// have exactly one, unnamed port, the common single-port-Service case
     /// (naming is only mandatory once a Service exposes more than one port).
     /// Returns `None` when it can't be resolved unambiguously (e.g. no
@@ -1036,37 +1037,44 @@ impl WatchState {
         for (key, svc) in &self.services {
             let slices = self.slices.get(key).unwrap_or(&no_slices);
 
-            // Service ports name-resolve against the union of every known
-            // slice's ports for this Service, not just one slice's -- a
-            // Service sharded across multiple EndpointSlices still exposes
-            // the same port set on all of them.
-            let mut slice_ports: Vec<RawSlicePort> = Vec::new();
-            for slice in slices.values() {
-                for p in &slice.ports {
-                    if !slice_ports
+            // Each slice resolves the Service's ports against its own
+            // `ports[]`, as kube-proxy does: a named targetPort whose number
+            // differs between a rollout's old and new pods lives in separate
+            // slices, and each endpoint must be reached on its own slice's
+            // number.
+            let resolved: HashMap<&String, Vec<((u16, Protocol), u16)>> = slices
+                .iter()
+                .map(|(name, slice)| {
+                    let resolved = svc
+                        .ports
                         .iter()
-                        .any(|existing| existing.name == p.name && existing.port == p.port)
-                    {
-                        slice_ports.push(p.clone());
-                    }
-                }
-            }
+                        .filter_map(|p| {
+                            Self::resolve_target_port(p, &slice.ports)
+                                .map(|target| ((p.port, p.protocol), target))
+                        })
+                        .collect();
+                    (name, resolved)
+                })
+                .collect();
 
             let ports: Vec<ServicePort> = svc
                 .ports
                 .iter()
-                .filter_map(|p| {
-                    Self::resolve_target_port(p, &slice_ports).map(|target_port| ServicePort {
-                        port: p.port,
-                        protocol: p.protocol,
-                        target_port,
-                    })
+                .filter(|p| {
+                    resolved
+                        .values()
+                        .any(|r| r.iter().any(|(key, _)| *key == (p.port, p.protocol)))
+                })
+                .map(|p| ServicePort {
+                    port: p.port,
+                    protocol: p.protocol,
+                    target_port: None,
                 })
                 .collect();
 
             let endpoint_slices: Vec<EndpointSliceView> = slices
-                .values()
-                .map(|slice| EndpointSliceView {
+                .iter()
+                .map(|(slice_name, slice)| EndpointSliceView {
                     endpoints: slice
                         .endpoints
                         .iter()
@@ -1108,7 +1116,8 @@ impl WatchState {
                                 ready: e.ready,
                                 terminating: e.terminating,
                                 serving: e.serving,
-                                ports: slice.ports.iter().map(|p| p.port).collect(),
+                                ports: resolved[slice_name].iter().map(|(_, t)| *t).collect(),
+                                target_overrides: resolved[slice_name].clone(),
                                 pod_uid: e.pod_uid.clone(),
                             })
                         })
@@ -2091,6 +2100,51 @@ mod tests {
             HashSet::from([9100, 8080]),
             "each named Service port must resolve its OWN EndpointSlice port by name -- \
              cross-wiring http<->metrics would route health checks at the wrong container port"
+        );
+    }
+
+    // A rollout that renumbers a named targetPort leaves old and new pods in
+    // different slices; resolving the name once per Service picks one number
+    // arbitrarily and black-holes the other version's pods.
+    #[test]
+    fn named_target_port_resolves_per_slice_so_a_rollout_keeps_both_pod_versions() {
+        let named_slice = |name: &str, port: u16, pod: &str| {
+            let mut slice = slice_obj(name, &[(pod, "node-a")]);
+            slice["ports"] = serde_json::json!([{"name": "http", "port": port, "protocol": "TCP"}]);
+            slice
+        };
+        let old = named_slice("old", 8080, "10.244.1.1");
+        let new = named_slice("new", 9090, "10.244.1.2");
+        let mut results = Vec::new();
+        for order in [[&old, &new], [&new, &old]] {
+            let mut state = WatchState::default();
+            let mut svc = svc_obj("svc-a");
+            svc["spec"]["ports"] =
+                serde_json::json!([{"name": "http", "port": 80, "protocol": "TCP"}]);
+            state.replace_services(&[svc]).unwrap();
+            state
+                .replace_nodes(&[node_obj("node-a", "10.0.0.5")], IpAddr::V4(SELF_IP))
+                .unwrap();
+            for slice in order {
+                state.apply_endpoint_slice_event(&added(slice));
+            }
+            state.mark_fully_listed();
+            let desired = state.desired(&node(SELF_IP));
+            let mut pairs: Vec<([u8; 16], u16)> = desired
+                .fronts
+                .values()
+                .flat_map(|f| f.endpoints.iter())
+                .map(|e| (e.backend.pod_ip, e.target_port.to_be()))
+                .collect();
+            pairs.sort();
+            results.push(pairs);
+        }
+        let mut expected = vec![(pod_wire(1), 8080), (pod_wire(2), 9090)];
+        expected.sort();
+        assert_eq!(results[0], expected, "each pod keeps its own slice's port");
+        assert_eq!(
+            results[0], results[1],
+            "slice order must not change the result"
         );
     }
 

@@ -207,14 +207,16 @@ pub struct NodeContext {
 }
 
 /// One `Service.spec.ports[]` entry: `port` is the front-facing front port,
-/// `target_port` the numeric container port, stored on the front's endpoint
-/// (`FrontEndpoint::target_port`). A container-port-by-name Service must be
-/// resolved to a number before reaching this type.
+/// `target_port` the numeric container port every endpoint serves it on,
+/// stored on the front's endpoint (`FrontEndpoint::target_port`). It is `None`
+/// when the number differs per EndpointSlice (a named `targetPort` whose
+/// number changes across a rollout): each endpoint then carries its own
+/// slice's number in `Endpoint::target_overrides`.
 #[derive(Clone, Copy, Debug)]
 pub struct ServicePort {
     pub port: u16,
     pub protocol: Protocol,
-    pub target_port: u16,
+    pub target_port: Option<u16>,
 }
 
 /// A `type=LoadBalancer` Service's parsed view: front address plus its ports.
@@ -260,10 +262,28 @@ pub struct Endpoint {
     /// `externalTrafficPolicy: Local` uses when no local pod is ready.
     pub serving: bool,
     pub ports: Vec<u16>,
+    /// `((Service port, protocol), target port)` pairs resolved against this
+    /// endpoint's own EndpointSlice, taking precedence over
+    /// `ServicePort::target_port`.
+    pub target_overrides: Vec<((u16, Protocol), u16)>,
     /// `endpoints[].targetRef.uid`: the owning pod's identity, absent when the
     /// slice carries no `targetRef`. Lets the controller notice a pod IP
     /// handed to a different pod (`cluster_backends`).
     pub pod_uid: Option<String>,
+}
+
+impl Endpoint {
+    /// The container port this endpoint serves `port` on, or `None` when it
+    /// does not serve it.
+    fn target_for(&self, port: &ServicePort) -> Option<u16> {
+        let target = self
+            .target_overrides
+            .iter()
+            .find(|(service_port, _)| *service_port == (port.port, port.protocol))
+            .map(|(_, target)| *target)
+            .or(port.target_port)?;
+        self.ports.contains(&target).then_some(target)
+    }
 }
 
 /// One `EndpointSlice` object. A Service can be backed by more than one of
@@ -629,7 +649,7 @@ pub fn reconcile_service(
             .iter()
             .copied()
             .filter(|e| {
-                e.ports.contains(&port.target_port) && e.pod_ip.is_ipv4() == svc.front_ip.is_ipv4()
+                e.target_for(port).is_some() && e.pod_ip.is_ipv4() == svc.front_ip.is_ipv4()
             })
             .collect();
         // Slots depend only on the endpoint set, so two reconciles over the
@@ -650,7 +670,11 @@ pub fn reconcile_service(
                     backend_node_ip: tunnel_remote_v6(backend.node_ip),
                     pod_ip: wire_ip_v6(backend.pod_ip),
                 },
-                target_port: wire_port(port.target_port),
+                target_port: wire_port(
+                    backend
+                        .target_for(port)
+                        .expect("candidates were filtered on serving this port"),
+                ),
                 flags: if is_local(backend, node.node_ip) {
                     ENDPOINT_FLAG_IS_LOCAL
                 } else {
@@ -690,7 +714,7 @@ pub fn ports_without_same_family_endpoint(
         slices.iter().flat_map(|s| s.endpoints.iter()).any(|e| {
             e.ready
                 && !e.terminating
-                && e.ports.contains(&port.target_port)
+                && e.target_for(port).is_some()
                 && (e.pod_ip.is_ipv4() == svc.front_ip.is_ipv4()) == same_family
         })
     };
@@ -732,7 +756,7 @@ mod tests {
             ports: vec![ServicePort {
                 port,
                 protocol: Protocol::Tcp,
-                target_port,
+                target_port: Some(target_port),
             }],
         }
     }
@@ -745,7 +769,7 @@ mod tests {
             ports: vec![ServicePort {
                 port,
                 protocol: Protocol::Tcp,
-                target_port,
+                target_port: Some(target_port),
             }],
         }
     }
@@ -759,6 +783,7 @@ mod tests {
             terminating: false,
             serving: true,
             ports,
+            target_overrides: Vec::new(),
             pod_uid: None,
         }
     }
@@ -772,6 +797,7 @@ mod tests {
             terminating: false,
             serving: true,
             ports,
+            target_overrides: Vec::new(),
             pod_uid: None,
         }
     }
@@ -1019,12 +1045,12 @@ mod tests {
                 ServicePort {
                     port: 80,
                     protocol: Protocol::Tcp,
-                    target_port: 8080,
+                    target_port: Some(8080),
                 },
                 ServicePort {
                     port: 443,
                     protocol: Protocol::Tcp,
-                    target_port: 8443,
+                    target_port: Some(8443),
                 },
             ],
         };
@@ -1602,6 +1628,7 @@ mod tests {
             terminating: false,
             serving: true,
             ports: vec![8080],
+            target_overrides: Vec::new(),
             pod_uid: None,
         }
     }
