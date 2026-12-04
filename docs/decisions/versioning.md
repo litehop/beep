@@ -33,9 +33,9 @@ pullable over IPv6.
 (`beep-5lw`); real-fleet/production-network fidelity (`beep-903`); the
 eventual repo split for an independent release cadence (`mayor-aie31.4`).
 
-**Cut procedure**: push git tag `v0.1.0` → `delivery.yaml` publishes
-`docker.io/valerauko/beep-lb:v0.1.0` (plus `:latest`, if it's the highest
-`v*` tag) and auto-creates the GitHub release.
+**Cut procedure** ([checklist](../release.md)): push git tag `v0.1.0` →
+`delivery.yaml` publishes `docker.io/valerauko/beep-lb:v0.1.0` (plus
+`:latest` if highest `v*`) and creates the GitHub release.
 
 **`deploy/base/daemonset.yaml` stays on `:latest`**: a release-tag pin is
 temporally impossible — the pin commit lands after the immutable tag, so

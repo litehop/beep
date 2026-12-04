@@ -256,6 +256,15 @@ k3s_arch_targets() { # k3s_arch_targets <uname -m> -- prints "<zigbuild-target> 
   esac
 }
 
+k3s_print_image_binary_hash() { # k3s_print_image_binary_hash <image> <goarch> -- prints `RC-DEPLOYED: <sha256>` of beep-controller as baked into the built image, the exact bytes that are then saved and imported into the nodes
+  local cid hash
+  cid="$(docker create --platform "linux/$2" "$1")" || return 1
+  hash="$(docker cp "$cid":/usr/local/bin/beep-controller - | tar -xO | "$SCRIPT_DIR/rc-sha256.sh")"
+  docker rm "$cid" >/dev/null
+  [ -n "$hash" ] || return 1
+  echo "RC-DEPLOYED: $hash"
+}
+
 k3s_build_load_image() { # k3s_build_load_image <repo-root> <vm-a> <vm-b> -- cross-builds beep-controller, builds docker.io/valerauko/beep-lb:<HEAD sha> and imports it into both nodes' containerd (never pulled: the registry's :latest may predate the commit under test); sets IMAGE as a side effect, so pass it to k3s_deploy_controller_daemonset, and pair it with k3s_cleanup_image on exit
   local repo_root="$1" vm_a="$2" vm_b="$3" sha node_arch targets rust_target goarch tmpdir vm
   sha="$(git -C "$repo_root" rev-parse HEAD)"
@@ -269,6 +278,7 @@ k3s_build_load_image() { # k3s_build_load_image <repo-root> <vm-a> <vm-b> -- cro
   mkdir -p "$repo_root/dist/linux/$goarch"
   cp "$repo_root/target/${rust_target%%.*}/release/beep-controller" "$repo_root/dist/linux/$goarch/beep-controller" || return 1
   docker buildx build --platform "linux/$goarch" -t "$IMAGE" --load "$repo_root" >/dev/null || return 1
+  k3s_print_image_binary_hash "$IMAGE" "$goarch" || return 1
   tmpdir="$(mktemp -d)"
   docker save "$IMAGE" -o "$tmpdir/beep-lb.tar" || { rm -rf "$tmpdir"; return 1; }
   for vm in "$vm_a" "$vm_b"; do
@@ -311,6 +321,8 @@ k3s_deploy_controller_daemonset() { # k3s_deploy_controller_daemonset <repo-root
     if [ "$deployed_image" != "$image" ]; then
       echo "FAIL: image override did not apply -- deployed image is '$deployed_image', expected '$image' (deploy/base/daemonset.yaml's hardcoded image line may have drifted from k3s_deploy_controller_daemonset's sed pattern)" >&2
       controller_deploy_failed=1
+    else
+      echo "RC-IMAGE: $deployed_image"
     fi
   else
     kube apply -f - < "$repo_root/deploy/base/daemonset.yaml"
