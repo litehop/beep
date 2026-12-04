@@ -521,6 +521,7 @@ async fn run_prune_loop(
                 &client,
                 &key.namespace,
                 &key.name,
+                None,
                 |existing| {
                     confirmed_pruned_ingress(
                         existing,
@@ -600,6 +601,7 @@ fn publish_ingress(
     desired_ips: Vec<IpAddr>,
     conditions: (Vec<Notice>, String),
     clear: bool,
+    seed: Option<Value>,
 ) {
     let client = Arc::clone(client);
     let pending = Arc::clone(pending);
@@ -611,6 +613,7 @@ fn publish_ingress(
             &key.name,
             &own_ips,
             &desired_ips,
+            seed,
             ConditionSync {
                 fronted: !clear,
                 notices: &notices,
@@ -640,13 +643,15 @@ fn attempt_done(clear: bool, result: &anyhow::Result<()>) -> bool {
     }
 }
 
-/// Publishes `key`'s ingress from the current state.
+/// Publishes `key`'s ingress from the current state. `seed` is the Service
+/// object the triggering watch event carried, if any.
 fn publish_ingress_for(
     client: &Arc<HyperApiClient>,
     pending: &Arc<Mutex<PublishRetry>>,
     state: &Mutex<WatchState>,
     node: &NodeContext,
     key: ServiceKey,
+    seed: Option<Value>,
 ) {
     let (own_ips, desired_ips, conditions) = {
         let state = state.lock().unwrap();
@@ -667,6 +672,7 @@ fn publish_ingress_for(
         desired_ips,
         conditions,
         false,
+        seed,
     );
 }
 
@@ -692,6 +698,7 @@ fn clear_ingress_for(
         Vec::new(),
         (Vec::new(), String::new()),
         true,
+        None,
     );
 }
 
@@ -777,9 +784,10 @@ fn run_ingress_work(
     node: &NodeContext,
     work: IngressWork,
     key: ServiceKey,
+    seed: Option<Value>,
 ) {
     match work {
-        IngressWork::Publish => publish_ingress_for(client, pending, state, node, key),
+        IngressWork::Publish => publish_ingress_for(client, pending, state, node, key, seed),
         IngressWork::Clear => clear_ingress_for(client, pending, state, node, key),
         IngressWork::Forget => pending
             .lock()
@@ -881,7 +889,7 @@ async fn run_publish_retry_loop(
             state.lock().unwrap().service_keys().into_iter().collect();
         for (key, clear) in due {
             let work = retry_work(tracked.contains(&key), clear);
-            run_ingress_work(&client, &pending, &state, &node, work, key);
+            run_ingress_work(&client, &pending, &state, &node, work, key, None);
         }
     }
 }
@@ -911,7 +919,7 @@ fn republish_if_own_ips_changed(
         state.lock().unwrap().local_policy_service_keys()
     };
     for key in keys {
-        publish_ingress_for(client, pending, state, node, key);
+        publish_ingress_for(client, pending, state, node, key, None);
     }
 }
 
@@ -945,7 +953,7 @@ fn after_list(
     if !was_ready && state.lock().unwrap().ingress_decidable() {
         let keys = state.lock().unwrap().service_keys();
         for key in &keys {
-            publish_ingress_for(client, pending, state, node, key.clone());
+            publish_ingress_for(client, pending, state, node, key.clone(), None);
         }
         let clears = pending.lock().unwrap().pending_clears();
         for key in clears.into_iter().filter(|k| !keys.contains(k)) {
@@ -981,11 +989,14 @@ async fn run_controller_loop(
             let changed = state.lock().unwrap().apply_service_event(&event);
             let promoted = ports_affected(&state, &owners_before, changed.as_ref());
             apply_reconcile(&state, &maps, &retry, &node, &events);
+            let changed_key = changed.clone();
             let work = service_event_work(changed, &event)
                 .into_iter()
                 .chain(promoted.into_iter().map(|key| (IngressWork::Publish, key)));
             for (work, key) in work {
-                run_ingress_work(&client, &pending, &state, &node, work, key);
+                let seed = (work == IngressWork::Publish && Some(&key) == changed_key.as_ref())
+                    .then(|| event["object"].clone());
+                run_ingress_work(&client, &pending, &state, &node, work, key, seed);
             }
         }
     };
@@ -1002,7 +1013,7 @@ async fn run_controller_loop(
             let keys = state.lock().unwrap().replace_services(&items)?;
             apply_reconcile(&state, &maps, &retry, &node, &events);
             for (work, key) in services_relist_work(keys, &items) {
-                run_ingress_work(&client, &pending, &state, &node, work, key);
+                run_ingress_work(&client, &pending, &state, &node, work, key, None);
             }
             after_list(&client, &pending, &state, &node, &ready_file, was_ready);
             Ok(())
@@ -1019,7 +1030,7 @@ async fn run_controller_loop(
             let local_policy_key = state.lock().unwrap().apply_endpoint_slice_event(&event);
             apply_reconcile(&state, &maps, &retry, &node, &events);
             if let Some(key) = local_policy_key {
-                publish_ingress_for(&client, &pending, &state, &node, key);
+                publish_ingress_for(&client, &pending, &state, &node, key, None);
             }
         }
     };
@@ -1037,7 +1048,7 @@ async fn run_controller_loop(
             apply_reconcile(&state, &maps, &retry, &node, &events);
             let keys = state.lock().unwrap().local_policy_service_keys();
             for key in keys {
-                publish_ingress_for(&client, &pending, &state, &node, key);
+                publish_ingress_for(&client, &pending, &state, &node, key, None);
             }
             after_list(&client, &pending, &state, &node, &ready_file, was_ready);
             Ok(())
