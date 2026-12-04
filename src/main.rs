@@ -42,8 +42,9 @@ use beep::{
     front_swap::{plan_front_writes, run_front_plan, DesiredFront, FrontPlan, FrontWrite},
     load_ebpf, local_pod_ips, parse_fixture, parse_iface_name, populate_config,
     populate_uplink_config, random_seed, require_supported_kernel, stale_pod_targets,
-    tunnel_remote_v6, wire_ip_v6, Fixture, DEFAULT_ENDPOINTS_PER_FRONT, DEFAULT_MAX_FRONTS,
-    DEFAULT_NODE_ALLOW_MAX_ENTRIES, DEFAULT_POD_TARGETS_MAX_ENTRIES, MAP_NAMES,
+    sweep_closed_flows, tunnel_remote_v6, wire_ip_v6, Fixture, CLOSED_TCP_TIMEOUT,
+    DEFAULT_ENDPOINTS_PER_FRONT, DEFAULT_MAX_FRONTS, DEFAULT_NODE_ALLOW_MAX_ENTRIES,
+    DEFAULT_POD_TARGETS_MAX_ENTRIES, MAP_NAMES,
 };
 use beep_common::{
     wire_port, FlowKey, FlowValue, FrontEndpoint, FrontEndpointKey, FrontMeta, LbFrontBackend,
@@ -121,6 +122,43 @@ fn run_evict_pod(args: EvictPodArgs) -> anyhow::Result<()> {
         pod_ips,
         pin_dir.display()
     );
+    Ok(())
+}
+
+/// `beep sweep-closed [--passes N] [--interval-secs S] [--pin-dir <dir>]`: a
+/// HIDDEN, test-only one-shot that runs the controller's closed-row sweep
+/// (`beep::sweep_closed_flows`) against the pinned `FLOW_TABLE`, `N` passes
+/// `S` seconds apart (default: two passes, `CLOSED_TCP_TIMEOUT` apart, the
+/// span after which a closed row must be gone). Dispatched like `evict-pod`.
+#[derive(Parser, Debug)]
+struct SweepClosedArgs {
+    #[arg(long, default_value_t = 2)]
+    passes: u32,
+
+    #[arg(long, default_value_t = CLOSED_TCP_TIMEOUT.as_secs())]
+    interval_secs: u64,
+
+    #[arg(long, default_value = "/sys/fs/bpf/beep")]
+    pin_dir: PathBuf,
+}
+
+fn run_sweep_closed(args: SweepClosedArgs) -> anyhow::Result<()> {
+    let SweepClosedArgs {
+        passes,
+        interval_secs,
+        pin_dir,
+    } = args;
+    let mut flow_table: AyaHashMap<MapData, FlowKey, FlowValue> =
+        open_pinned_hash_map(&pin_dir, "FLOW_TABLE")?;
+    let mut seen = std::collections::HashSet::new();
+    for pass in 1..=passes {
+        if pass > 1 {
+            std::thread::sleep(std::time::Duration::from_secs(interval_secs));
+        }
+        let (scanned, deleted) =
+            sweep_closed_flows(&mut flow_table, &mut seen).context("closed-row sweep")?;
+        eprintln!("sweep-closed: pass {pass}: scanned {scanned} flow rows, deleted {deleted}");
+    }
     Ok(())
 }
 
@@ -456,6 +494,9 @@ fn main() -> anyhow::Result<()> {
     // (`EvictPodArgs`'s doc comment).
     if std::env::args().nth(1).as_deref() == Some("evict-pod") {
         return run_evict_pod(EvictPodArgs::parse_from(std::env::args().skip(1)));
+    }
+    if std::env::args().nth(1).as_deref() == Some("sweep-closed") {
+        return run_sweep_closed(SweepClosedArgs::parse_from(std::env::args().skip(1)));
     }
 
     let Args {

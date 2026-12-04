@@ -243,7 +243,9 @@ cleanup() {
   pkill -f "nc -l ${POD_IP} ${CAP_TARGET_PORT}" 2>/dev/null || true
 pkill -f "nc -u -p ${CAP_UDP_HELD_CLIENT_PORT} " 2>/dev/null || true
 pkill -f "nc -u -l ${POD_IP} ${CAP_UDP_HELD_TARGET_PORT}" 2>/dev/null || true
-  rm -f /tmp/beep-smoke-cap-*
+  pkill -f "FULLLEG" 2>/dev/null || true
+  pkill -f "sleep 101" 2>/dev/null || true
+  rm -f /tmp/beep-smoke-cap-* /tmp/beep-smoke-full-*
   pkill -f "nc -l -N ${AFF_POD_A} ${AFF_TARGET_PORT}" 2>/dev/null || true
   pkill -f "nc -l -N ${AFF_POD_B} ${AFF_TARGET_PORT}" 2>/dev/null || true
   pkill -f "nc -l -N ${POD_IP} ${SRC_ALLOW_TARGET_PORT}" 2>/dev/null || true
@@ -990,10 +992,13 @@ echo "==> table capacity: new connections that never complete must not push esta
 # with the front as source (a lost reverse row sends the reply out with the pod
 # IP instead, and the client resets it).
 # The held UDP flow is flooded only by unconfirmed UDP (an unbound pod port
-# never replies). UDP rows still live in the evicting FLOW_TABLE, so a sweep
-# against a REPLYING UDP pod can still flush established flows; that case is
-# not asserted here.
+# never replies); a REPLYING UDP pod against a full table is the TABLE-FULL leg
+# below.
 stop_loader
+# The earlier legs leave dead rows nothing sweeps here (no controller runs in
+# this fixture); migrated into the small table they would fill it, and a
+# non-evicting table then refuses the legs' own flows.
+rm -f "$PIN_DIR/FLOW_TABLE"
 LOADER_EXTRA_ARGS=(--flow-table-max-entries "$CAP_TABLE_ENTRIES")
 start_loader "$LOADER_LOG.capacity"
 wait_for_attach "$LOADER_LOG.capacity"
@@ -1136,6 +1141,143 @@ for idx in 1 2 3 4; do
   }
 done
 echo "TABLE-CAPACITY: PASS (3 held TCP connections and 1 held UDP flow kept their Forward+Reverse rows and still received pod replies after $CAP_TCP_CONNECTIONS never-completed TCP connections and $CAP_UDP_DATAGRAMS UDP datagrams hit a ${CAP_TABLE_ENTRIES}-entry FLOW_TABLE; FWD_PENDING $cap_pending_before -> $cap_pending_after)"
+
+echo "==> table full: ordinary completed connections fill the ${CAP_TABLE_ENTRIES}-entry FLOW_TABLE; a further new flow is refused, established ones keep working, closed ones free their slots"
+# `flow_table_full_refused`: slot 1 of the per-CPU FRONT_MISSES array, summed
+# over CPUs. Values dump as 8 little-endian "0xXX" byte tokens.
+flow_table_refused() {
+  bpftool map dump pinned "$PIN_DIR/FRONT_MISSES" --json 2>/dev/null | jq '
+    def hexb: ascii_downcase | ltrimstr("0x") | explode | map(if . >= 97 then . - 87 else . - 48 end) | .[0] * 16 + .[1];
+    [ .[] | select((.key | if type == "array" then (map(hexb) | .[0]) else . end) == 1)
+      | .values[].value
+      | if type == "array" then (map(hexb) | to_entries | map(.value * pow(256; .key)) | add) else . end
+    ] | add // 0' 2>/dev/null || echo ""
+}
+FULL_HOLD_MAX=40
+FULL_UDP_DATAGRAMS=30
+pkill -f "nc -l ${POD_IP} ${CAP_TARGET_PORT}" 2>/dev/null || true
+wait_for_port_free "$CAP_TARGET_PORT" 5 "$POD_IP"
+# A pod that greets every accepted connection, so a connection whose final
+# handshake ACK beep dropped (the pod never sees it) gets no greeting.
+nohup socat "TCP-LISTEN:${CAP_TARGET_PORT},bind=${POD_IP},fork,reuseaddr" "SYSTEM:echo FULLLEG-banner; exec cat" >/dev/null 2>&1 &
+disown
+wait_for_listener "$CAP_TARGET_PORT" 5 "$POD_IP"
+nohup socat "UDP-RECVFROM:${CAP_UDP_TARGET_PORT},bind=${POD_IP},fork" "SYSTEM:exec cat # FULLLEG" >/dev/null 2>&1 &
+disown
+sleep 1
+
+full_rows_before=$(map_entry_count "$PIN_DIR/FLOW_TABLE")
+full_refused_before=$(flow_table_refused)
+[ -n "$full_refused_before" ] || {
+  echo "FAIL: could not read the flow_table_full_refused counter (FRONT_MISSES slot 1) -- the table-full leg cannot observe a refusal" >&2
+  exit 1
+}
+full_ok=0
+full_refused_conn=0
+for i in $(seq 1 "$FULL_HOLD_MAX"); do
+  full_out="/tmp/beep-smoke-full-out-$i"
+  rm -f "$full_out"
+  nohup ip netns exec smoke-client bash -c "exec 3<>/dev/tcp/${FRONT_IP}/${CAP_FRONT_PORT}; read -t 3 -u 3 line; echo \"\$line\" > ${full_out}; exec sleep 101" >/dev/null 2>&1 &
+  disown
+  for _ in $(seq 1 60); do
+    [ -e "$full_out" ] && break
+    sleep 0.1
+  done
+  if grep -q FULLLEG-banner "$full_out" 2>/dev/null; then
+    full_ok=$((full_ok + 1))
+  else
+    full_refused_conn=$i
+    break
+  fi
+  sleep 0.1
+done
+echo "table full: $full_ok completed connections held (table ${full_rows_before} -> $(map_entry_count "$PIN_DIR/FLOW_TABLE")/${CAP_TABLE_ENTRIES} rows); first connection without a greeting: ${full_refused_conn:-none}"
+[ "$full_ok" -ge 10 ] || {
+  echo "FAIL: only $full_ok connections completed before one failed -- harness problem, not a datapath result" >&2
+  exit 1
+}
+[ "$full_refused_conn" != 0 ] || {
+  echo "FAIL: all $FULL_HOLD_MAX connections completed against a ${CAP_TABLE_ENTRIES}-entry FLOW_TABLE -- a full table must refuse a new flow, not make room by evicting established ones" >&2
+  exit 1
+}
+full_rows=$(map_entry_count "$PIN_DIR/FLOW_TABLE")
+[ -n "$full_rows" ] && [ "$full_rows" -ge "$((CAP_TABLE_ENTRIES - 2))" ] || {
+  echo "FAIL: the connection was refused with FLOW_TABLE at ${full_rows}/${CAP_TABLE_ENTRIES} rows -- it was not refused for being full" >&2
+  exit 1
+}
+full_refused_tcp=$(flow_table_refused)
+[ "$full_refused_tcp" -gt "$full_refused_before" ] || {
+  echo "FAIL: the refused connection did not advance flow_table_full_refused ($full_refused_before -> $full_refused_tcp)" >&2
+  exit 1
+}
+for idx in 1 2 3 4; do
+  cap_port="${cap_ports[$((idx - 1))]}"
+  cap_rows_present "$cap_port" || {
+    echo "FAIL: held connection $idx (client port $cap_port) lost its FLOW_TABLE row once the table filled -- a full table must refuse new flows, not evict established ones" >&2
+    exit 1
+  }
+  cap_pod_says "$idx" "full-$idx" || {
+    echo "FAIL: the pod's reply on held connection $idx (client port $cap_port) never reached the client once the table filled" >&2
+    exit 1
+  }
+done
+
+# A replying UDP pod confirms every flow it answers: against an evicting table
+# this flushed the held flows; against a full non-evicting one the replies are
+# refused and the held flows are untouched.
+ip netns exec smoke-client bash -c "
+  for i in \$(seq 1 $FULL_UDP_DATAGRAMS); do
+    exec 3>/dev/udp/${FRONT_IP}/${CAP_UDP_FRONT_PORT}
+    printf x >&3
+    sleep 0.05
+  done
+"
+sleep 1
+full_refused_udp=$(flow_table_refused)
+[ "$full_refused_udp" -gt "$full_refused_tcp" ] || {
+  echo "FAIL: $FULL_UDP_DATAGRAMS datagrams from distinct client ports to a replying UDP pod did not advance flow_table_full_refused ($full_refused_tcp -> $full_refused_udp) -- the replies were not refused by the full table" >&2
+  exit 1
+}
+for idx in 1 2 3 4; do
+  cap_port="${cap_ports[$((idx - 1))]}"
+  cap_rows_present "$cap_port" || {
+    echo "FAIL: held connection $idx (client port $cap_port) lost its FLOW_TABLE row to a replying UDP pod's flows -- established flows must survive a full table" >&2
+    exit 1
+  }
+  cap_pod_says "$idx" "udp-$idx" || {
+    echo "FAIL: the pod's reply on held connection $idx (client port $cap_port) never reached the client after the replying-UDP burst" >&2
+    exit 1
+  }
+done
+
+# Close every filler connection: both FINs mark their rows closed, and the
+# closed-row sweep (two passes CLOSED_TCP_TIMEOUT apart, as the controller runs
+# it) must free the slots.
+pkill -f "sleep 101" 2>/dev/null || true
+sleep 2
+full_closed_rows=$(map_entry_count "$PIN_DIR/FLOW_TABLE")
+"$BIN" sweep-closed --pin-dir "$PIN_DIR" 2>&1 | tee "$LOADER_LOG.sweep-closed"
+full_rows_after=$(map_entry_count "$PIN_DIR/FLOW_TABLE")
+[ -n "$full_rows_after" ] && [ "$full_rows_after" -le "$((full_rows_before + 2))" ] || {
+  echo "FAIL: FLOW_TABLE held $full_closed_rows rows after the filler connections closed and ${full_rows_after} after two closed-row sweep passes, expected at most $((full_rows_before + 2)) -- closed connections must free their slots within the closed-row timeout" >&2
+  exit 1
+}
+for idx in 1 2 3 4; do
+  cap_port="${cap_ports[$((idx - 1))]}"
+  cap_rows_present "$cap_port" || {
+    echo "FAIL: the closed-row sweep deleted the row of held connection $idx (client port $cap_port), which never closed" >&2
+    exit 1
+  }
+done
+full_after_out="/tmp/beep-smoke-full-out-after"
+rm -f "$full_after_out"
+ip netns exec smoke-client bash -c "exec 3<>/dev/tcp/${FRONT_IP}/${CAP_FRONT_PORT}; read -t 3 -u 3 line; echo \"\$line\" > ${full_after_out}"
+grep -q FULLLEG-banner "$full_after_out" 2>/dev/null || {
+  echo "FAIL: a new connection was still refused after the closed rows were swept (${full_rows_after}/${CAP_TABLE_ENTRIES} rows)" >&2
+  exit 1
+}
+echo "TABLE-FULL: PASS ($full_ok completed connections filled the ${CAP_TABLE_ENTRIES}-entry table to ${full_rows}; connection $full_refused_conn was refused (flow_table_full_refused $full_refused_before -> $full_refused_tcp), a replying UDP pod's flows were refused too (-> $full_refused_udp), the 3 held TCP connections and the held UDP flow kept their rows and replies; closed connections freed the table to $full_rows_after rows and a new connection then completed)"
+pkill -f "FULLLEG" 2>/dev/null || true
 
 pkill -f "nc ${FRONT_IP} ${FRONT_PORT}" 2>/dev/null || true
 pkill -f "nc ${FRONT_IP} ${FRONT_PORT2}" 2>/dev/null || true

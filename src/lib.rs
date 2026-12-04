@@ -33,7 +33,7 @@ use beep_common::{
     decode_tcp_flow_key, encode_flow_key, ipv4_mapped_v6, parity_sweep_deletes, parse_source_cidr,
     port_memo_wanted, sweep_class, wire_ip, Config, FlowDirection, FlowKey, FlowValue,
     ForwardFlowValue, GcParity, PendingForwardValue, PendingReverseValue, SourceCidr, TcpFlowKey,
-    UplinkConfig, BPF_F_NO_PREALLOC, IPPROTO_TCP, IPPROTO_UDP, TCP_FLOW_KEY_LEN,
+    UplinkConfig, BPF_F_NO_PREALLOC, FLOW_FLAG_CLOSED, IPPROTO_TCP, IPPROTO_UDP, TCP_FLOW_KEY_LEN,
 };
 use clap::ValueEnum;
 use pin_migrate::{
@@ -445,13 +445,22 @@ fn row_swept(key: &FlowKey, value: &FlowValue, class: u8, parity: GcParity) -> b
 /// reverse row is not among the survivors (`beep_common::port_memo_wanted`).
 /// Pure so the keep/delete decision is testable without a kernel map.
 pub fn idle_flow_keys(rows: &[(FlowKey, FlowValue)], class: u8, parity: GcParity) -> Vec<FlowKey> {
+    doomed_flow_keys(rows, &|key, value| row_swept(key, value, class, parity))
+}
+
+/// `idle_flow_keys` for an arbitrary per-row rule: the Forward/Reverse rows
+/// `swept` selects, plus every PortMemo row whose reverse row survives it not.
+fn doomed_flow_keys(
+    rows: &[(FlowKey, FlowValue)],
+    swept: &dyn Fn(&FlowKey, &FlowValue) -> bool,
+) -> Vec<FlowKey> {
     let mut doomed = Vec::new();
     let mut surviving_reverse: std::collections::HashMap<FlowKey, u16> =
         std::collections::HashMap::new();
     for (key, value) in rows {
         match flow_key_direction(key) {
             Some(FlowDirection::Forward) | Some(FlowDirection::Reverse) => {
-                if row_swept(key, value, class, parity) {
+                if swept(key, value) {
                     doomed.push(*key);
                 } else if flow_key_direction(key) == Some(FlowDirection::Reverse) {
                     surviving_reverse.insert(*key, value.as_reverse().original_client_port);
@@ -498,18 +507,25 @@ pub fn still_idle(
     parity: GcParity,
     fresh: &dyn Fn(&FlowKey) -> Option<FlowValue>,
 ) -> bool {
+    still_doomed(key, &|k, v| row_swept(k, v, class, parity), fresh)
+}
+
+/// `still_idle` for an arbitrary per-row rule (`doomed_flow_keys`).
+fn still_doomed(
+    key: &FlowKey,
+    swept: &dyn Fn(&FlowKey, &FlowValue) -> bool,
+    fresh: &dyn Fn(&FlowKey) -> Option<FlowValue>,
+) -> bool {
     let Some(value) = fresh(key) else {
         return false;
     };
     match flow_key_direction(key) {
-        Some(FlowDirection::Forward) | Some(FlowDirection::Reverse) => {
-            row_swept(key, &value, class, parity)
-        }
+        Some(FlowDirection::Forward) | Some(FlowDirection::Reverse) => swept(key, &value),
         Some(FlowDirection::PortMemo) => {
             let (client_port, reverse_key) =
                 memo_reverse_key(key, &value, key[TCP_FLOW_KEY_LEN - 1]);
             let surviving = fresh(&reverse_key)
-                .filter(|row| !row_swept(&reverse_key, row, class, parity))
+                .filter(|row| !swept(&reverse_key, row))
                 .map(|row| row.as_reverse().original_client_port);
             !port_memo_wanted(client_port, surviving)
         }
@@ -547,6 +563,76 @@ pub fn sweep_idle_flows(
     }
     if failed > 0 {
         anyhow::bail!("{failed} idle-flow delete(s) failed -- see per-entry errors above");
+    }
+    Ok((rows.len(), deleted))
+}
+
+/// How long a closed TCP row (RST, or FIN both ways) may linger. The closed-row
+/// sweep runs this often and deletes a row it saw closed on the previous pass,
+/// so a closed row goes between one and two timeouts after it closed. Short,
+/// because a non-evicting `FLOW_TABLE` refuses new flows while dead rows fill it.
+pub const CLOSED_TCP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether the row is a TCP `Forward`/`Reverse` row the datapath marked closed
+/// (RST, or FIN both ways).
+fn closed_tcp_row(key: &FlowKey, value: &FlowValue) -> bool {
+    matches!(
+        flow_key_direction(key),
+        Some(FlowDirection::Forward) | Some(FlowDirection::Reverse)
+    ) && key[TCP_FLOW_KEY_LEN - 1] == IPPROTO_TCP
+        && value.flags() & FLOW_FLAG_CLOSED != 0
+}
+
+/// Rows the closed-row sweep deletes: closed TCP rows already closed at the
+/// previous pass (`seen`), plus their `PortMemo` rows. The row carries no
+/// timestamp, so a closed row is reclaimed on the second pass that sees it:
+/// between one and two passes after it closed. Also returns the next pass's
+/// `seen`: the closed rows that stay. A reopened row (a SYN clears the closed
+/// bit) is in neither.
+pub fn closed_flow_keys(
+    rows: &[(FlowKey, FlowValue)],
+    seen: &HashSet<FlowKey>,
+) -> (Vec<FlowKey>, HashSet<FlowKey>) {
+    let doomed = doomed_flow_keys(rows, &|key, value| {
+        closed_tcp_row(key, value) && seen.contains(key)
+    });
+    let doomed_set: HashSet<&FlowKey> = doomed.iter().collect();
+    let next_seen = rows
+        .iter()
+        .filter(|(key, value)| closed_tcp_row(key, value) && !doomed_set.contains(key))
+        .map(|(key, _)| *key)
+        .collect();
+    (doomed, next_seen)
+}
+
+/// One closed-row sweep pass (`closed_flow_keys`): returns `(rows scanned, rows
+/// deleted)` and updates `seen` for the next pass. Short-lived closed
+/// connections would otherwise hold a slot until the UDP sweep, 120-240 s: with
+/// a non-evicting table that is what bounds the new-flow rate it can absorb.
+pub fn sweep_closed_flows(
+    flow_table: &mut AyaHashMap<MapData, FlowKey, FlowValue>,
+    seen: &mut HashSet<FlowKey>,
+) -> anyhow::Result<(usize, usize)> {
+    let rows: Vec<(FlowKey, FlowValue)> = flow_table.iter().collect::<Result<_, _>>()?;
+    let (doomed, next_seen) = closed_flow_keys(&rows, seen);
+    let still_closed = |key: &FlowKey, value: &FlowValue| closed_tcp_row(key, value);
+    let mut failed = 0;
+    let mut deleted = 0;
+    for key in &doomed {
+        if !still_doomed(key, &still_closed, &|k| flow_table.get(k, 0).ok()) {
+            continue;
+        }
+        match flow_table.remove(key) {
+            Ok(()) => deleted += 1,
+            Err(e) => {
+                failed += 1;
+                eprintln!("controller: FLOW_TABLE closed-row sweep delete failed: {e:#}");
+            }
+        }
+    }
+    *seen = next_seen;
+    if failed > 0 {
+        anyhow::bail!("{failed} closed-flow delete(s) failed -- see per-entry errors above");
     }
     Ok((rows.len(), deleted))
 }
@@ -2627,6 +2713,57 @@ mod tests {
         assert!(
             idle_flow_keys(&rows, IPPROTO_TCP, odd).is_empty(),
             "the backstop sweep must leave a closed row to the short sweep"
+        );
+    }
+
+    // A non-evicting table is full of dead rows unless closed connections go
+    // within seconds; an established connection that is merely quiet must
+    // never be taken by this pass (the 12 h backstop owns it).
+    #[test]
+    fn closed_sweep_takes_a_closed_row_on_its_second_pass_and_never_an_established_one() {
+        let closed = rev_row(50000, 1234, IPPROTO_TCP, beep_common::FLOW_FLAG_CLOSED);
+        let established = rev_row(50001, 1235, IPPROTO_TCP, 0);
+        let udp_closed_bit = rev_row(50002, 1236, IPPROTO_UDP, beep_common::FLOW_FLAG_CLOSED);
+        let rows = [
+            closed,
+            established,
+            udp_closed_bit,
+            memo_row(1234, 50000, IPPROTO_TCP),
+        ];
+        let (doomed, seen) = closed_flow_keys(&rows, &HashSet::new());
+        assert!(
+            doomed.is_empty(),
+            "a row seen closed for the first time has not lingered a full pass yet"
+        );
+        assert_eq!(seen, HashSet::from([closed.0]));
+        let (mut doomed, seen) = closed_flow_keys(&rows, &seen);
+        doomed.sort();
+        let mut expected = vec![closed.0, rows[3].0];
+        expected.sort();
+        assert_eq!(
+            doomed, expected,
+            "the closed row and its memo go; the established and the UDP row stay"
+        );
+        assert!(seen.is_empty());
+    }
+
+    // A SYN reusing the 4-tuple clears the closed bit; deleting the new live
+    // connection would reset it.
+    #[test]
+    fn closed_sweep_keeps_a_row_reopened_since_the_previous_pass() {
+        let closed = rev_row(50000, 1234, IPPROTO_TCP, beep_common::FLOW_FLAG_CLOSED);
+        let reopened = rev_row(50000, 1234, IPPROTO_TCP, 0);
+        let seen = HashSet::from([closed.0]);
+        let (doomed, next_seen) = closed_flow_keys(&[reopened], &seen);
+        assert!(doomed.is_empty());
+        assert!(next_seen.is_empty());
+        assert!(
+            !still_doomed(
+                &reopened.0,
+                &|k, v| closed_tcp_row(k, v) && seen.contains(k),
+                &|_| Some(reopened.1)
+            ),
+            "a row reopened between the snapshot and the delete must survive"
         );
     }
 

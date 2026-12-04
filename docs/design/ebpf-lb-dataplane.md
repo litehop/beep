@@ -175,9 +175,10 @@ map per protocol** covers both roles: front-IP space and pod-CIDR are
 disjoint **only by configuration, not by construction** — a `hostNetwork`
 Pod's IP equals its node's IP; they can collide.
 
-`BPF_MAP_TYPE_LRU_HASH`, custom (`nf_conntrack` is heavier), shared not
-per-CPU — `LRU_PERCPU_HASH` broke conntrack (cross-CPU misses between
-forward-write and return-read).
+`BPF_MAP_TYPE_HASH` (non-evicting: a full table refuses new flows rather
+than evicting established ones; the controller's sweeps free slots), custom
+(`nf_conntrack` is heavier), shared not per-CPU — `LRU_PERCPU_HASH` broke
+conntrack (cross-CPU misses between forward-write and return-read).
 
 - **TCP/UDP/QUIC share one key shape**: `(CLIENT_IP, SRC_PORT, OTHER_IP,
   OTHER_PORT, proto)` (`OTHER`=front IP or PodIP). IPv6-primary: **37
@@ -214,7 +215,7 @@ forward-write and return-read).
 | eBPF programs, all tc-bpf (4 points) | ~0 MiB (kernel-resident) | JIT'd, 5–50 KiB each. |
 | `FRONT_META` (front tuple -> live generation, count, flags) | ~17 KiB bucket floor + ~96 B/front used | `BPF_F_NO_PREALLOC`, so only used entries cost memory. `max_entries` = `--max-fronts` (1024 by default): nodes × Service ports. |
 | `FRONT_ENDPOINTS` ((front, generation, slot) -> backend node, pod, target port) | ~129 KiB bucket floor + ~128 B/row used | `BPF_F_NO_PREALLOC`. `max_entries` = `--max-fronts` × `--endpoints-per-front` (4) × 2 = 8192 by default; the 2 is swap headroom (a front's next generation is written next to the live one; the previous one is deleted ~2 s after the commit). Full map on every node. |
-| `FRONT_MISSES` | <1 KiB | Per-CPU counter of ingress lookups where `FRONT_META` hit but no endpoint could be chosen (count 0 with no pin, or an unreadable row): silently dropped. |
+| `FRONT_MISSES` | <1 KiB | Per-CPU counters. Slot 0: ingress lookups where `FRONT_META` hit but no endpoint could be chosen (count 0 with no pin, or an unreadable row): silently dropped. Slot 1 (`flow_table_full_refused`): promotions a full `FLOW_TABLE` refused; each dropped its packet. The controller sums it and logs it with the table occupancy (WARN on an increase or at 90 % full). |
 | Other maps, shared (`FLOW_TABLE` ~2.25 MiB, `FWD_PENDING` and `REV_PENDING` ~0.30 MiB each, `POD_TARGETS`, `NODE_ALLOW`, `UPLINK_CONFIG`, `CONFIG`; `SOURCE_RANGES` is an empty-by-default no-prealloc trie, ~0) | ~2.86 MiB | Preallocated at full `max_entries`; ceilings/sizing: `servicelb-flow-admission-affinity.md`. Figure is `EXPECTED_PREALLOCATED_BYTES` in `scripts/assert-ebpf-map-memory.sh` (highest across `memory-smoke` runs). |
 | **Total** | **~9.9 MiB** | ~6.9 MiB control-plane RSS (above) + ~3.0 MiB kernel map memory (`bytes_memlock` ~3.16 MB) at defaults. The 6 MiB gross ceiling in `scripts/assert-ebpf-map-memory.sh` bounds the kernel-map part only, not this total; that script also asserts per map and in total (1.15× tripwire on expected usage). Independent of vCPU count except `FRONT_MISSES` (per-CPU, <1 KiB per CPU). |
 
