@@ -354,9 +354,9 @@ Each node's controller derives a front's endpoints from the Service spec
   upstream Local semantics:** a node without a usable local pod forwards to
   every ready, non-terminating endpoint cluster-wide over Geneve (client IP
   preserved) instead of dropping, so a client still holding a node's address
-  after the pod moved is served. The front is count 0 (silent drop) only when
-  no pod is ready anywhere; a remote serving-but-terminating pod keeps the
-  Service published but is not a fallback target. It ignores
+  after the pod moved is served. With no ready pod anywhere it uses
+  serving-but-terminating pods cluster-wide; the front is count 0 (silent
+  drop) only when none is serving either. It ignores
   `spec.trafficDistribution`. Once any node has a usable pod, a node without
   one removes its own address from `status.loadBalancer.ingress`. While no
   node has a usable pod (per address family), every node stays listed
@@ -367,6 +367,10 @@ Each node's controller derives a front's endpoints from the Service spec
   beep has no zone model, so the latter two behave as `PreferSameNode`.
 - No `trafficDistribution`, or an unknown value (logged as a WARN), spreads
   uniformly over all ready endpoints, and every node is listed in `ingress`.
+- Like kube-proxy, every policy falls back to serving-but-terminating
+  endpoints when no endpoint is ready, so a single-replica rollout keeps
+  accepting new connections. While any endpoint is ready, terminating ones
+  get no new flows.
 
 Switching policy does not evict pinned flows; they drain naturally. Pins are
 swept only when their backend pod leaves every EndpointSlice or its IP is

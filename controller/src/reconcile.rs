@@ -438,12 +438,14 @@ impl EndpointPolicy {
 /// The endpoints `policy` lets a front use, in slot order. `candidates` must
 /// already match the front's port and address family.
 ///
-/// `OnlyLocal` follows kube-proxy's `CategorizeEndpoints` order: ready local
-/// endpoints, else serving-but-terminating local ones (so a rolling update of
-/// a single local pod does not black-hole). Unlike kube-proxy, with neither it
-/// falls back to every ready, non-terminating endpoint cluster-wide, since
-/// beep has no health-checking front to steer clients away from a node that
-/// lacks a local pod. Other policies use ready, non-terminating endpoints only.
+/// Every policy follows kube-proxy's `CategorizeEndpoints` order: ready
+/// endpoints, else serving-but-terminating ones (so a rolling update of a
+/// single pod does not black-hole new connections). While any ready endpoint
+/// exists, terminating ones get no new flows. `OnlyLocal` applies that order
+/// to this node's own endpoints first; unlike kube-proxy, with none usable it
+/// falls back to the same order cluster-wide, since beep has no
+/// health-checking front to steer clients away from a node that lacks a local
+/// pod.
 /// Slot order is local-first only when the policy prefers local; otherwise by
 /// pod IP alone, so every node derives the same slots and one flow hashes to
 /// the same pod on any ingress node.
@@ -452,17 +454,16 @@ fn eligible_endpoints<'a>(
     candidates: &[&'a Endpoint],
     node_ip: IpAddr,
 ) -> Vec<&'a Endpoint> {
-    let ready = |e: &&Endpoint| e.ready && !e.terminating;
     let mut chosen: Vec<&Endpoint> = match policy {
         EndpointPolicy::OnlyLocal => {
             let local = local_usable_endpoints(candidates, node_ip);
             if local.is_empty() {
-                candidates.iter().copied().filter(ready).collect()
+                ready_else_draining(candidates)
             } else {
                 local
             }
         }
-        _ => candidates.iter().copied().filter(ready).collect(),
+        _ => ready_else_draining(candidates),
     };
     if policy == EndpointPolicy::PreferLocal {
         chosen.sort_by_key(|e| (!is_local(e, node_ip), e.pod_ip));
@@ -472,22 +473,33 @@ fn eligible_endpoints<'a>(
     chosen
 }
 
-/// This node's own usable endpoints for `OnlyLocal`: ready ones, else
-/// serving-but-terminating ones.
-fn local_usable_endpoints<'a>(candidates: &[&'a Endpoint], node_ip: IpAddr) -> Vec<&'a Endpoint> {
-    let local_ready: Vec<_> = candidates
+/// `candidates` that are ready and not terminating, else the serving ones that
+/// are terminating.
+fn ready_else_draining<'a>(candidates: &[&'a Endpoint]) -> Vec<&'a Endpoint> {
+    let ready: Vec<_> = candidates
         .iter()
         .copied()
-        .filter(|e| is_local(e, node_ip) && e.ready && !e.terminating)
+        .filter(|e| e.ready && !e.terminating)
         .collect();
-    if !local_ready.is_empty() {
-        return local_ready;
+    if !ready.is_empty() {
+        return ready;
     }
     candidates
         .iter()
         .copied()
-        .filter(|e| is_local(e, node_ip) && e.serving && e.terminating)
+        .filter(|e| e.serving && e.terminating)
         .collect()
+}
+
+/// This node's own usable endpoints for `OnlyLocal`: ready ones, else
+/// serving-but-terminating ones.
+fn local_usable_endpoints<'a>(candidates: &[&'a Endpoint], node_ip: IpAddr) -> Vec<&'a Endpoint> {
+    let local: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter(|e| is_local(e, node_ip))
+        .collect();
+    ready_else_draining(&local)
 }
 
 /// Whether this node should list its own address in a Service's
@@ -2344,6 +2356,57 @@ mod tests {
             "a draining local pod keeps serving on-node before any cross-node fallback"
         );
         assert_eq!(front.local_count(), 1);
+    }
+
+    // kube-proxy keeps serving from serving+terminating pods when no pod is
+    // ready; without that, a single-replica rollout drops every new connection
+    // for the Service under the default policy.
+    #[test]
+    fn single_draining_pod_keeps_a_cluster_front_serving() {
+        for policy in [EndpointPolicy::Uniform, EndpointPolicy::PreferLocal] {
+            let desired = reconcile_on(
+                policy,
+                vec![
+                    terminating_ep_on(OTHER, 1, true),
+                    terminating_ep_on(THIS, 2, false),
+                ],
+            );
+            assert_eq!(
+                slot_pods(only_front(&desired)),
+                vec![pod_wire(1)],
+                "{policy:?}: the serving draining pod takes new flows, the non-serving one never"
+            );
+        }
+    }
+
+    // The fallback must end the moment any pod is ready, or draining pods keep
+    // receiving new flows they are about to reset.
+    #[test]
+    fn draining_pods_get_no_new_flows_while_any_pod_is_ready() {
+        for policy in [EndpointPolicy::Uniform, EndpointPolicy::PreferLocal] {
+            let desired = reconcile_on(
+                policy,
+                vec![ep_on(OTHER, 1), terminating_ep_on(THIS, 2, true)],
+            );
+            assert_eq!(
+                slot_pods(only_front(&desired)),
+                vec![pod_wire(1)],
+                "{policy:?}: terminating pods are a last resort only"
+            );
+        }
+    }
+
+    // OnlyLocal's cluster-wide tier follows the same ready-else-draining order.
+    #[test]
+    fn only_local_cluster_wide_tier_falls_back_to_remote_draining_pods() {
+        let desired = reconcile_on(
+            EndpointPolicy::OnlyLocal,
+            vec![
+                terminating_ep_on(OTHER, 1, true),
+                terminating_ep_on(OTHER, 2, false),
+            ],
+        );
+        assert_eq!(slot_pods(only_front(&desired)), vec![pod_wire(1)]);
     }
 
     // Eviction and pinned-flow admission read POD_TARGETS, never the policy, so
