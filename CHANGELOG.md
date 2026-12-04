@@ -34,9 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mismatched pins on start, so the upgrade does not fail, but those maps,
   including every conntrack row, restart empty: established connections through
   beep are reset once. The stock DaemonSet runs the loader and controller as
-  one process, so rolling the DaemonSet upgrades both together. A custom
-  deployment that runs them separately must stop the controller, upgrade the
-  loader, then upgrade the controller (#388, #393, #395).
+  one process, so rolling the DaemonSet upgrades both together (#388, #393,
+  #395).
 - `loadBalancerSourceRanges` is now enforced (it was ignored before): a Service
   that sets it starts dropping clients outside the listed ranges (#388).
 - IPv4 fragments to a front and Geneve VNIs other than beep's are now dropped
