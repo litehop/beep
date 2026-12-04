@@ -1275,7 +1275,7 @@ async fn main() -> anyhow::Result<()> {
             ),
             run_prune_loop(
                 Arc::clone(&client),
-                state,
+                Arc::clone(&state),
                 args.lease_namespace.clone(),
                 node_name.clone(),
             ),
