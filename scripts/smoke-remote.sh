@@ -1604,6 +1604,31 @@ fi
 pkill -f "nc -4 -u -l ${FRONT_IP} ${VNI_PROBE_PORT}" 2>/dev/null || true
 echo "VNI-DROP: PASS (unlisted-VNI Geneve frame from non-peer ${CLIENT_IP} never reached the host listener)"
 
+echo "==> IPv4 fragments: a fragmented datagram to a front must mint no FWD_PENDING/FLOW_TABLE row, and a non-first fragment's payload bytes must never be read as ports"
+# The client sends one 1488-byte UDP datagram (UDP header + 1480 data bytes)
+# over a 1500-MTU link: fragment 1 carries the UDP header (a real client port,
+# the front port) and fragment 2 carries data bytes 1472..1480, which are
+# chosen to read as a UDP header too (source port 43210, destination = the
+# UDP flood front). Parsed as L4, either fragment mints a FWD_PENDING row.
+FRAG_SPORT_HEX=$(printf '%04x' 43210)
+FRAG_DPORT_HEX=$(printf '%04x' "$FRONT_PORT3")
+FRAG_PKT="/tmp/beep-smoke-frag-payload.bin"
+{
+  head -c 1472 /dev/zero
+  hex_bytes "${FRAG_SPORT_HEX}${FRAG_DPORT_HEX}""00080000"
+} >"$FRAG_PKT"
+frag_pending_before=$(map_entry_count "$PIN_DIR/FWD_PENDING")
+frag_flow_before=$(map_entry_count "$PIN_DIR/FLOW_TABLE")
+ip netns exec smoke-client bash -c "cat '$FRAG_PKT' >/dev/udp/${FRONT_IP}/${FRONT_PORT3}"
+sleep 1
+frag_pending_after=$(map_entry_count "$PIN_DIR/FWD_PENDING")
+frag_flow_after=$(map_entry_count "$PIN_DIR/FLOW_TABLE")
+[ "$frag_pending_after" = "$frag_pending_before" ] && [ "$frag_flow_after" = "$frag_flow_before" ] || {
+  echo "FAIL: a fragmented UDP datagram to front ${FRONT_IP}:${FRONT_PORT3} changed conntrack (FWD_PENDING ${frag_pending_before} -> ${frag_pending_after}, FLOW_TABLE ${frag_flow_before} -> ${frag_flow_after}); fragments must never be parsed as L4 headers" >&2
+  exit 1
+}
+echo "FRAGMENT: PASS (fragmented UDP datagram to a front left FWD_PENDING at ${frag_pending_after} and FLOW_TABLE at ${frag_flow_after})"
+
 echo "==> anti-spoof negative test: removing this fixture's own NODE_ALLOW entry and confirming geneve_ingress now DROPS its (unchanged) outer tunnel source"
 # This fixture is a self-loop (FRONT_IP is also this node's own address, and
 # `--node-ip $FRONT_IP` seeded NODE_ALLOW with it), so every Geneve packet

@@ -237,6 +237,15 @@ flows pass to the host unbalanced (an absent front is not a front).
 
 ## Settled wire-format decisions (2026-09-03)
 
+- **IPv4 fragments are never L4**: a fragmented datagram to a front is
+  unsupported. No hook reads ports from a fragment or creates or looks up a
+  flow row for one. Ingress passes a non-first fragment (its ports are
+  payload bytes, so no front can be identified) and drops a first fragment
+  that hits a front; egress passes any fragment untouched; Geneve decap
+  drops any fragment. Clients to a front must avoid fragmentation (PMTU
+  discovery, MSS clamping, or a smaller UDP payload). IPv6 fragments carry
+  an extension header and are already not parsed as L4.
+
 - **Geneve option encoding**: raw pod IP plus the wire-order target port
   for the pod identifier (24 bytes, the same length as the return option, so
   the forward leg needs no more underlay headroom: inner L3 ≤ underlay MTU −
