@@ -17,11 +17,11 @@ backend holding no state for it (`bd show mayor-aie31.21`).
 
 **Admission**: split `FWD_FLOW` into two LRU tiers. `FWD_PENDING`
 (default 2048 entries) is the only flood-exposed tier — every new flow
-lands here first. `FWD_MAIN` (default 8192 TCP/UDP, 4096 QUIC) holds
-established flows, populated only by **promotion on observed
-bidirectionality**: the first return packet for a pending flow promotes
-it into `FWD_MAIN`. Protocol-agnostic — no QUIC DCID-MAC gate for the
-MVP, matching `mayor-g3lag`'s pass-through keying. **Map sizes are
+lands here first. `FLOW_TABLE` (default 16384 entries, shared by all
+protocols, QUIC included) holds established flows, populated only by
+**promotion on observed bidirectionality**: the first return packet for
+a pending flow promotes it into `FLOW_TABLE`. Protocol-agnostic — no
+QUIC DCID-MAC gate, matching `mayor-g3lag`'s pass-through keying. **Map sizes are
 configurable by the userspace DaemonSet at load time, never hard-coded
 consts.**
 
@@ -35,7 +35,7 @@ for both protocols.
 
 ## Rationale
 
-A spoofed flood only ever touches `FWD_PENDING`; `FWD_MAIN` is
+A spoofed flood only ever touches `FWD_PENDING`; `FLOW_TABLE` is
 unreachable without a real round trip through a live backend — the same
 assured/unreplied split `nf_conntrack`'s `early_drop` uses. Fixed
 map-size consts would force a rebuild to retune; the DaemonSet already
