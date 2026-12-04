@@ -24,7 +24,12 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt", "macros", "time", "signal", "sync"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+bytes = "1"
+h2 = "0.4"
+rcgen = "0.14"
+rustls = "0.23"
+tokio = { version = "1", features = ["test-util", "net", "io-util"] }
+tokio-rustls = "0.26"
 
 # Heap-profiling build for attributing idle RSS to allocation sites -- off
 # by default, so the shipped binary never links dhat's allocator wrapper.

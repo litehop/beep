@@ -24,13 +24,10 @@ use beep::{
 };
 use beep_controller::{
     apply::PinnedMaps,
-    event::{
-        report_restore_failure, run_event_poster, NodeCondition, NodeEvents, PodRef,
-        LEASE_FAILURES_BEFORE_EVENT,
-    },
+    event::{report_restore_failure, run_event_poster, NodeEvents, PodRef},
     lease::{
-        confirmed_pruned_ingress, lease_name, list_leases, may_prune, renew_lease, withdraw_lease,
-        LeaseTracker, PruneSuspects, LEASE_RENEW, PRUNE_JITTER_MAX,
+        confirmed_pruned_ingress, lease_name, list_leases, may_prune, run_lease_loop,
+        withdraw_lease, LeaseTracker, PruneSuspects, LEASE_RENEW, PRUNE_JITTER_MAX,
     },
     reconcile::{DesiredEntries, IpCidr, Ipv4Cidr, Ipv6Cidr, NodeContext, PodCidrs},
     seed::{converge_seed, load_or_create_seed, read_config_parity, write_config_parity},
@@ -487,50 +484,6 @@ async fn run_idle_sweep_loop(
                 Err(e) => eprintln!("controller: WARN {name} idle sweep failed: {e:#}"),
             }
         }
-    }
-}
-
-/// Renews this node's Lease every `LEASE_RENEW`. The first renew runs as soon
-/// as the initial Node LIST completes, so the Lease exists before peers'
-/// warm-up ends and never carries a partial address set.
-async fn run_lease_loop(
-    client: Arc<HyperApiClient>,
-    state: Arc<Mutex<WatchState>>,
-    namespace: String,
-    node_name: String,
-    node_ip: IpAddr,
-    events: NodeEvents,
-) -> anyhow::Result<()> {
-    let mut consecutive_failures = 0u32;
-    loop {
-        let ips = state.lock().unwrap().lease_ips(node_ip);
-        let Some(ips) = ips else {
-            tokio::time::sleep(RETRY_POLL).await;
-            continue;
-        };
-        match renew_lease(&client, &namespace, &node_name, &ips).await {
-            Ok(()) => {
-                consecutive_failures = 0;
-                events.observe(NodeCondition::LeaseUnavailable, "", None);
-            }
-            Err(e) => {
-                eprintln!("controller: WARN renewing node Lease failed (will retry): {e:#}");
-                consecutive_failures += 1;
-                if consecutive_failures >= LEASE_FAILURES_BEFORE_EVENT {
-                    events.observe(
-                        NodeCondition::LeaseUnavailable,
-                        "",
-                        Some(&format!(
-                            "renewing node Lease {} in {namespace} failed {consecutive_failures} \
-                             times in a row: {e:#}. Peers will drop this node's addresses when the \
-                             Lease expires.",
-                            lease_name(&node_name)
-                        )),
-                    );
-                }
-            }
-        }
-        tokio::time::sleep(LEASE_RENEW).await;
     }
 }
 
@@ -1368,16 +1321,15 @@ async fn main() -> anyhow::Result<()> {
                 flow_hash_seed,
             ),
             run_lease_loop(
-                Arc::clone(&client),
-                Arc::clone(&state),
-                args.lease_namespace.clone(),
-                node_name.clone(),
-                node.node_ip,
-                events.clone(),
+                &client,
+                || state.lock().unwrap().lease_ips(node.node_ip),
+                &args.lease_namespace,
+                &node_name,
+                &events,
             ),
             run_prune_loop(
                 Arc::clone(&client),
-                state,
+                Arc::clone(&state),
                 args.lease_namespace.clone(),
                 node_name.clone(),
             ),
