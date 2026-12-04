@@ -41,6 +41,11 @@ pub const PRUNE_JITTER_MAX: Duration = Duration::from_secs(5);
 /// `terminationGracePeriodSeconds`.
 const WITHDRAW_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Deadline for each Lease request. Unlike an outer `tokio::time::timeout`,
+/// politeia evicts the request's connection when this fires, so the retry
+/// dials fresh instead of waiting for keepalive to notice a blackholed one.
+const LEASE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Longest gap between two prune passes of one controller.
 pub const PRUNE_INTERVAL_MAX: Duration =
     Duration::from_secs(LEASE_RENEW.as_secs() + PRUNE_JITTER_MAX.as_secs());
@@ -131,12 +136,17 @@ pub async fn renew_lease(
     let item = format!("{collection}/{}", lease_name(node));
     let mut body = lease_body(namespace, node, ips, &micro_time(SystemTime::now()));
     let (status, current) = client
-        .request(Method::GET, &item, None)
+        .request_with_timeout(Method::GET, &item, None, LEASE_REQUEST_TIMEOUT)
         .await
         .with_context(|| format!("GET {item}"))?;
     if status == StatusCode::NOT_FOUND {
         let (status, _) = client
-            .request(Method::POST, &collection, Some(body.to_string()))
+            .request_with_timeout(
+                Method::POST,
+                &collection,
+                Some(body.to_string()),
+                LEASE_REQUEST_TIMEOUT,
+            )
             .await
             .with_context(|| format!("POST {collection}"))?;
         if !status.is_success() {
@@ -150,7 +160,12 @@ pub async fn renew_lease(
     let current: Value = serde_json::from_str(&current).context("parse Lease GET response")?;
     body["metadata"]["resourceVersion"] = current["metadata"]["resourceVersion"].clone();
     let (status, _) = client
-        .request(Method::PUT, &item, Some(body.to_string()))
+        .request_with_timeout(
+            Method::PUT,
+            &item,
+            Some(body.to_string()),
+            LEASE_REQUEST_TIMEOUT,
+        )
         .await
         .with_context(|| format!("PUT {item}"))?;
     if !status.is_success() {
