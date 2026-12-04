@@ -251,12 +251,14 @@ pub async fn ensure_node_ingress(
     name: &str,
     own_ips: &[IpAddr],
     desired_ips: &[IpAddr],
+    seed: Option<Value>,
     conditions: ConditionSync<'_>,
 ) -> anyhow::Result<()> {
     update_ingress(
         client,
         namespace,
         name,
+        seed,
         |existing| merged_ingress(existing, own_ips, desired_ips),
         Some(conditions),
     )
@@ -311,28 +313,40 @@ fn status_patch(
 /// conditions (`merged_conditions`) in the same PATCH, and posts a Warning
 /// Event for each one that appeared or changed; `None` leaves
 /// `status.conditions` alone. No PATCH is sent when neither part changes.
+///
+/// `seed` is a Service object the caller already holds (a watch event's
+/// object). The first attempt evaluates it instead of GETting: when it needs
+/// no change nothing is requested, and when it does the PATCH carries its
+/// `resourceVersion`, so a stale seed is rejected with 409 and the retry GETs.
 pub async fn update_ingress(
     client: &HyperApiClient,
     namespace: &str,
     name: &str,
+    seed: Option<Value>,
     compute: impl Fn(&[Value]) -> Option<Vec<Value>>,
     conditions: Option<ConditionSync<'_>>,
 ) -> anyhow::Result<()> {
     let get_path = format!("/api/v1/namespaces/{namespace}/services/{name}");
     let status_path = format!("{get_path}/status");
+    let mut seed = seed.filter(|o| o["metadata"]["resourceVersion"].is_string());
 
     for attempt in 0..MAX_CONFLICT_RETRIES {
-        let (status, body) = client
-            .request(Method::GET, &get_path, None)
-            .await
-            .with_context(|| format!("GET {get_path}"))?;
-        if status == hyper::StatusCode::NOT_FOUND {
-            anyhow::bail!(ServiceGone(get_path));
-        }
-        if !status.is_success() {
-            anyhow::bail!("GET {get_path} returned HTTP {status}");
-        }
-        let obj: Value = serde_json::from_str(&body).context("parse Service GET response")?;
+        let obj = match seed.take() {
+            Some(obj) => obj,
+            None => {
+                let (status, body) = client
+                    .request(Method::GET, &get_path, None)
+                    .await
+                    .with_context(|| format!("GET {get_path}"))?;
+                if status == hyper::StatusCode::NOT_FOUND {
+                    anyhow::bail!(ServiceGone(get_path));
+                }
+                if !status.is_success() {
+                    anyhow::bail!("GET {get_path} returned HTTP {status}");
+                }
+                serde_json::from_str(&body).context("parse Service GET response")?
+            }
+        };
         let resource_version = obj["metadata"]["resourceVersion"]
             .as_str()
             .context("Service GET response missing metadata.resourceVersion")?;
