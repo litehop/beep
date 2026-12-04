@@ -43,8 +43,9 @@ use beep::{
     DEFAULT_NODE_ALLOW_MAX_ENTRIES, DEFAULT_POD_TARGETS_MAX_ENTRIES, MAP_NAMES,
 };
 use beep_common::{
-    wire_port, FlowKey, FlowValue, ForwardFlowValue, FrontEndpoint, FrontEndpointKey, FrontMeta,
-    LbFrontBackend, LbFrontKey, TcpFlowKey, FRONT_FLAG_CLIENT_IP_AFFINITY,
+    wire_port, FlowKey, FlowValue, FrontEndpoint, FrontEndpointKey, FrontMeta, LbFrontBackend,
+    LbFrontKey, PendingForwardValue, PendingReverseValue, TcpFlowKey,
+    FRONT_FLAG_CLIENT_IP_AFFINITY,
 };
 use clap::Parser;
 
@@ -81,7 +82,7 @@ fn open_pinned_hash_map<K: aya::Pod, V: aya::Pod>(
 }
 
 /// Deletes `pod_ip`'s `POD_TARGETS` entry and runs `beep::evict_pod_flows`
-/// against the pinned `FWD_PENDING`/`FLOW_TABLE` -- the exact same two steps
+/// against the pinned `FWD_PENDING`/`REV_PENDING`/`FLOW_TABLE` -- the exact same steps
 /// `controller/src/apply.rs`'s `apply_pod_targets` runs on every reconcile
 /// tick for a departed pod, so this trigger proves the real sweep logic
 /// rather than a stand-in.
@@ -92,8 +93,10 @@ fn run_evict_pod(args: EvictPodArgs) -> anyhow::Result<()> {
 
     let mut pod_targets: AyaHashMap<MapData, [u8; 16], u8> =
         open_pinned_hash_map(&pin_dir, "POD_TARGETS")?;
-    let mut fwd_pending: AyaHashMap<MapData, TcpFlowKey, ForwardFlowValue> =
+    let mut fwd_pending: AyaHashMap<MapData, TcpFlowKey, PendingForwardValue> =
         open_pinned_hash_map(&pin_dir, "FWD_PENDING")?;
+    let mut rev_pending: AyaHashMap<MapData, FlowKey, PendingReverseValue> =
+        open_pinned_hash_map(&pin_dir, "REV_PENDING")?;
     let mut flow_table: AyaHashMap<MapData, FlowKey, FlowValue> =
         open_pinned_hash_map(&pin_dir, "FLOW_TABLE")?;
 
@@ -102,10 +105,15 @@ fn run_evict_pod(args: EvictPodArgs) -> anyhow::Result<()> {
             eprintln!("evict-pod: POD_TARGETS delete for {pod_ip} failed: {e:#}");
         }
     }
-    evict_pod_flows(&mut fwd_pending, &mut flow_table, &departed_pods)
-        .context("conntrack eviction sweep")?;
+    evict_pod_flows(
+        &mut fwd_pending,
+        &mut rev_pending,
+        &mut flow_table,
+        &departed_pods,
+    )
+    .context("conntrack eviction sweep")?;
     eprintln!(
-        "evict-pod: swept POD_TARGETS/FWD_PENDING/FLOW_TABLE for {} pod(s) {:?} under {}",
+        "evict-pod: swept POD_TARGETS/FWD_PENDING/REV_PENDING/FLOW_TABLE for {} pod(s) {:?} under {}",
         pod_ips.len(),
         pod_ips,
         pin_dir.display()
@@ -121,6 +129,7 @@ fn run_evict_pod(args: EvictPodArgs) -> anyhow::Result<()> {
 /// BOTH roles combined, a valid basis for its forward role only because
 /// admission control keeps that role unreachable by a flood.
 const DEFAULT_FWD_PENDING_MAX_ENTRIES: u32 = 2048;
+const DEFAULT_REV_PENDING_MAX_ENTRIES: u32 = 2048;
 const DEFAULT_FLOW_TABLE_MAX_ENTRIES: u32 = 16384;
 
 #[derive(Parser, Debug)]
@@ -212,12 +221,17 @@ struct Args {
     #[arg(long, default_value_t = DEFAULT_FWD_PENDING_MAX_ENTRIES)]
     fwd_pending_max_entries: u32,
 
+    /// `REV_PENDING` max_entries -- the backend-side counterpart of
+    /// `FWD_PENDING`: unconfirmed reverse and port-memo rows wait here until
+    /// the flow is confirmed (see `beep-ebpf`'s `REV_PENDING` doc comment).
+    #[arg(long, default_value_t = DEFAULT_REV_PENDING_MAX_ENTRIES)]
+    rev_pending_max_entries: u32,
+
     /// `FLOW_TABLE` max_entries -- the unified forward-established+reverse
-    /// conntrack table. The forward role is reachable only via a flow's
-    /// promoted (i.e. bidirectionally-confirmed) entry; the reverse role
-    /// writes on a backend node's first forward-decap for a flow. Sized to
-    /// legitimate peak established concurrency across BOTH roles combined,
-    /// since they now share one physical capacity pool.
+    /// conntrack table. Both roles enter it only once confirmed (a completed
+    /// TCP handshake, or a UDP reply), via `FWD_PENDING`/`REV_PENDING`. Sized
+    /// to legitimate peak established concurrency across BOTH roles combined,
+    /// since they share one physical capacity pool.
     #[arg(long, default_value_t = DEFAULT_FLOW_TABLE_MAX_ENTRIES)]
     flow_table_max_entries: u32,
 
@@ -451,6 +465,7 @@ fn main() -> anyhow::Result<()> {
         node_ip,
         flow_hash_seed,
         fwd_pending_max_entries,
+        rev_pending_max_entries,
         flow_table_max_entries,
         max_fronts,
         endpoints_per_front,
@@ -478,6 +493,7 @@ fn main() -> anyhow::Result<()> {
     let mut ebpf = load_ebpf(
         &pin_dir,
         fwd_pending_max_entries,
+        rev_pending_max_entries,
         flow_table_max_entries,
         front_meta_max_entries,
         front_endpoints_max_entries,

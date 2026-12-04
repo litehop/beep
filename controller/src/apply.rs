@@ -31,8 +31,8 @@ use beep::front_swap::{
     apply_fronts, DesiredFront, FailureKind, FrontCapacity, FrontFailure, RecentSwaps,
 };
 use beep_common::{
-    unmap_ipv4, FlowKey, FlowValue, ForwardFlowValue, FrontEndpoint, FrontEndpointKey, FrontMeta,
-    LbFrontKey, TcpFlowKey,
+    unmap_ipv4, FlowKey, FlowValue, FrontEndpoint, FrontEndpointKey, FrontMeta, LbFrontKey,
+    PendingForwardValue, PendingReverseValue, TcpFlowKey,
 };
 
 use crate::reconcile::DesiredEntries;
@@ -53,7 +53,8 @@ pub struct PinnedMaps {
     node_allow: AyaHashMap<MapData, [u8; 16], u8>,
     /// Opened for the eviction sweep only (`apply_pod_targets`) -- never
     /// diffed/full-synced like the four maps above.
-    fwd_pending: AyaHashMap<MapData, TcpFlowKey, ForwardFlowValue>,
+    fwd_pending: AyaHashMap<MapData, TcpFlowKey, PendingForwardValue>,
+    rev_pending: AyaHashMap<MapData, FlowKey, PendingReverseValue>,
     flow_table: AyaHashMap<MapData, FlowKey, FlowValue>,
     /// "Has `fronts_known` ever been true in this process." Starts `false`
     /// on every controller start (including a restart), and once
@@ -112,6 +113,7 @@ impl PinnedMaps {
             // is just a compile-time `TryFrom` selector, not a runtime check
             // against the fd's actual kernel map type.
             fwd_pending: open_hash_map(pin_dir, "FWD_PENDING")?,
+            rev_pending: open_hash_map(pin_dir, "REV_PENDING")?,
             flow_table: open_hash_map(pin_dir, "FLOW_TABLE")?,
             fronts_ever_known: false,
             known_backends: HashMap::new(),
@@ -165,13 +167,17 @@ impl PinnedMaps {
             None
         };
         let (orphans, orphan_walk_error) = split_orphan_walk(orphan_walk);
-        let (fwd_pending, flow_table) = (&mut self.fwd_pending, &mut self.flow_table);
+        let (fwd_pending, rev_pending, flow_table) = (
+            &mut self.fwd_pending,
+            &mut self.rev_pending,
+            &mut self.flow_table,
+        );
         let mut plan = plan_tick(
             desired,
             installed_pod_targets.as_deref().unwrap_or_default(),
             &mut self.known_backends,
             orphans.as_ref(),
-            |pods| beep::evict_pod_flows(fwd_pending, flow_table, pods),
+            |pods| beep::evict_pod_flows(fwd_pending, rev_pending, flow_table, pods),
         );
         self.orphans_swept = orphans_swept_after(
             self.orphans_swept,

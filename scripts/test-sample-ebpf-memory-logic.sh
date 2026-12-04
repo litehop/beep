@@ -219,6 +219,7 @@ GOOD_CSV="$TMPDIR_TEST/good.csv"
   echo "2026-09-05T00:00:00Z,191,FLOW_TABLE,hash,16384,2360224"
   echo "2026-09-05T00:00:00Z,192,FRONT_ENDPOINTS,hash,8192,133664"
   echo "2026-09-05T00:00:00Z,193,FWD_PENDING,hash,2048,295840"
+  echo "2026-09-05T00:00:00Z,194,REV_PENDING,hash,2048,295840"
   echo "2026-09-05T00:00:00Z,195,POD_TARGETS,hash,128,5000"
   echo "2026-09-05T00:00:00Z,197,NODE_ALLOW,hash,32,3000"
   echo "2026-09-05T00:00:00Z,198,UPLINK_CONFIG,hash,8,4096"
@@ -228,7 +229,7 @@ set +e
 bash "$ASSERT_SCRIPT" "$GOOD_CSV" $ENTRY_ARGS >/dev/null 2>&1
 GOOD_EXIT=$?
 set -e
-assert_true "a correct single-tick CSV with all 9 known maps passes assert-ebpf-map-memory.sh" "$GOOD_EXIT"
+assert_true "a correct single-tick CSV with all 10 known maps passes assert-ebpf-map-memory.sh" "$GOOD_EXIT"
 
 # The usage-based tripwire: FRONT_ENDPOINTS back to a preallocated footprint
 # (8192 x 136 B) is ~8x its expected usage but far under the 6 MiB gross
@@ -301,6 +302,7 @@ DROPPED_CSV="$TMPDIR_TEST/dropped.csv"
   echo "2026-09-05T00:00:00Z,190,CONFIG,array,1,512"
   echo "2026-09-05T00:00:00Z,191,FLOW_TABLE,hash,16384,2360224"
   echo "2026-09-05T00:00:00Z,193,FWD_PENDING,hash,2048,295840"
+  echo "2026-09-05T00:00:00Z,194,REV_PENDING,hash,2048,295840"
   echo "2026-09-05T00:00:00Z,195,POD_TARGETS,hash,128,5000"
   echo "2026-09-05T00:00:00Z,197,NODE_ALLOW,hash,32,3000"
   echo "2026-09-05T00:00:00Z,198,UPLINK_CONFIG,hash,8,4096"
@@ -311,10 +313,10 @@ DROPPED_OUT="$(bash "$ASSERT_SCRIPT" "$DROPPED_CSV" $ENTRY_ARGS 2>&1)"
 DROPPED_EXIT=$?
 set -e
 if [ "$DROPPED_EXIT" -ne 0 ]; then
-  echo "PASS: a single-tick CSV missing one map (8 of 9) is rejected, not silently summed into a smaller passing total — matches: $DROPPED_OUT"
+  echo "PASS: a single-tick CSV missing one map (9 of 10) is rejected, not silently summed into a smaller passing total — matches: $DROPPED_OUT"
   PASS=$(( PASS + 1 ))
 else
-  echo "FAIL: an 8-of-9-map CSV must not pass — got exit 0: $DROPPED_OUT"
+  echo "FAIL: a 9-of-10-map CSV must not pass — got exit 0: $DROPPED_OUT"
   FAIL=$(( FAIL + 1 ))
 fi
 

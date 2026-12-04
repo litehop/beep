@@ -58,6 +58,7 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 const SEED_POLL: Duration = Duration::from_secs(30);
 
 const DEFAULT_FWD_PENDING_MAX_ENTRIES: u32 = 2048;
+const DEFAULT_REV_PENDING_MAX_ENTRIES: u32 = 2048;
 const DEFAULT_FLOW_TABLE_MAX_ENTRIES: u32 = 16384;
 
 #[derive(Parser, Debug)]
@@ -163,6 +164,10 @@ struct Args {
     /// load-time DaemonSet config knob, not baked into the eBPF object.
     #[arg(long, default_value_t = DEFAULT_FWD_PENDING_MAX_ENTRIES)]
     fwd_pending_max_entries: u32,
+
+    /// `REV_PENDING` max_entries (see `beep-ebpf`'s doc comment).
+    #[arg(long, default_value_t = DEFAULT_REV_PENDING_MAX_ENTRIES)]
+    rev_pending_max_entries: u32,
 
     /// `FLOW_TABLE` max_entries (see `beep-ebpf`'s doc comment).
     #[arg(
@@ -1247,6 +1252,7 @@ async fn main() -> anyhow::Result<()> {
         match load_ebpf(
             &args.pin_dir,
             args.fwd_pending_max_entries,
+            args.rev_pending_max_entries,
             args.flow_table_max_entries,
             front_meta_max_entries,
             front_endpoints_max_entries,

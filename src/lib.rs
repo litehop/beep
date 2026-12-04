@@ -32,7 +32,8 @@ use aya::{
 use beep_common::{
     decode_tcp_flow_key, encode_flow_key, ipv4_mapped_v6, parity_sweep_deletes, port_memo_wanted,
     sweep_class, wire_ip, Config, FlowDirection, FlowKey, FlowValue, ForwardFlowValue, GcParity,
-    TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC, IPPROTO_TCP, IPPROTO_UDP, TCP_FLOW_KEY_LEN,
+    PendingForwardValue, PendingReverseValue, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC,
+    IPPROTO_TCP, IPPROTO_UDP, TCP_FLOW_KEY_LEN,
 };
 use clap::ValueEnum;
 use pin_migrate::{
@@ -44,7 +45,7 @@ use pin_migrate::{
 // `#[map]` statics). Pinned by name below so a loader restart reuses them
 // instead of `Ebpf::load` creating an empty set -- an omission here silently
 // drops that map's state on every restart with no build-time signal.
-pub const MAP_NAMES: [&str; 9] = [
+pub const MAP_NAMES: [&str; 10] = [
     "CONFIG",
     "UPLINK_CONFIG",
     "FRONT_META",
@@ -53,6 +54,7 @@ pub const MAP_NAMES: [&str; 9] = [
     "POD_TARGETS",
     "NODE_ALLOW",
     "FWD_PENDING",
+    "REV_PENDING",
     "FLOW_TABLE",
 ];
 
@@ -311,13 +313,13 @@ pub fn stale_flow_table_keys(keys: &[FlowKey], departed_pods: &HashSet<[u8; 16]>
 /// duplicates, not gaps. A pin
 /// inserted mid-walk may be missed, which only leaves it to LRU eviction.
 pub fn orphaned_pin_backends(
-    fwd_pending: &AyaHashMap<MapData, TcpFlowKey, ForwardFlowValue>,
+    fwd_pending: &AyaHashMap<MapData, TcpFlowKey, PendingForwardValue>,
     flow_table: &AyaHashMap<MapData, FlowKey, FlowValue>,
     live: &HashSet<[u8; 16]>,
 ) -> anyhow::Result<HashSet<[u8; 16]>> {
     let mut pinned = HashSet::new();
     for entry in fwd_pending.iter() {
-        pinned.insert(entry?.1.backend.pod_ip);
+        pinned.insert(entry?.1.flow.backend.pod_ip);
     }
     for entry in flow_table.iter() {
         let (key, value) = entry?;
@@ -338,30 +340,35 @@ pub fn backends_absent_from(
 
 /// Runs the full conntrack eviction sweep for ALL of a tick's departed pod IPs
 /// in one pass over each map (set-membership per row), so a mass scale-down
-/// costs two table walks, not two per pod, against the live pinned
-/// `FWD_PENDING`/`FLOW_TABLE` maps -- shared by the
+/// costs three table walks, not three per pod, against the live pinned
+/// `FWD_PENDING`/`REV_PENDING`/`FLOW_TABLE` maps -- shared by the
 /// controller's per-reconcile `POD_TARGETS` prune (`apply_pod_targets`) and
 /// the loader's hidden `evict-pod` one-shot test trigger, so
 /// `scripts/smoke.sh` exercises the exact sweep logic production runs.
 ///
-/// Collects every matching key from BOTH maps into `Vec`s before removing
-/// any of them: `FWD_PENDING`/`FLOW_TABLE` are both `BPF_MAP_TYPE_LRU_HASH`,
+/// Collects every matching key from ALL maps into `Vec`s before removing
+/// any of them: they are all `BPF_MAP_TYPE_LRU_HASH`,
 /// and deleting while `.iter()` is still walking a live LRU map races the
 /// kernel's own LRU bookkeeping. Logs and continues past an individual
 /// delete failure rather than aborting -- same convention as
 /// `apply_diff_ops` (`controller/src/apply.rs`) -- so one map-at-capacity
 /// error never leaves the other map's stale rows behind.
 pub fn evict_pod_flows(
-    fwd_pending: &mut AyaHashMap<MapData, TcpFlowKey, ForwardFlowValue>,
+    fwd_pending: &mut AyaHashMap<MapData, TcpFlowKey, PendingForwardValue>,
+    rev_pending: &mut AyaHashMap<MapData, FlowKey, PendingReverseValue>,
     flow_table: &mut AyaHashMap<MapData, FlowKey, FlowValue>,
     departed_pods: &HashSet<[u8; 16]>,
 ) -> anyhow::Result<()> {
     if departed_pods.is_empty() {
         return Ok(());
     }
-    let pending_entries: Vec<(TcpFlowKey, ForwardFlowValue)> =
-        fwd_pending.iter().collect::<Result<_, _>>()?;
+    let pending_entries: Vec<(TcpFlowKey, ForwardFlowValue)> = fwd_pending
+        .iter()
+        .map(|entry| entry.map(|(key, value)| (key, value.flow)))
+        .collect::<Result<_, _>>()?;
     let stale_pending = stale_forward_entries(&pending_entries, departed_pods);
+    let rev_pending_keys: Vec<FlowKey> = rev_pending.keys().collect::<Result<_, _>>()?;
+    let stale_rev_pending = stale_flow_table_keys(&rev_pending_keys, departed_pods);
 
     let mut forward_entries = Vec::new();
     let mut reverse_and_port_memo_keys = Vec::new();
@@ -386,6 +393,12 @@ pub fn evict_pod_flows(
         if let Err(e) = fwd_pending.remove(key) {
             failed += 1;
             eprintln!("controller: FWD_PENDING eviction delete failed: {e:#}");
+        }
+    }
+    for key in &stale_rev_pending {
+        if let Err(e) = rev_pending.remove(key) {
+            failed += 1;
+            eprintln!("controller: REV_PENDING eviction delete failed: {e:#}");
         }
     }
     for key in &stale_flow_table {
@@ -606,6 +619,7 @@ pub fn capacity_hint(map_name: &str) -> String {
 pub fn load_ebpf(
     pin_dir: &Path,
     fwd_pending_max_entries: u32,
+    rev_pending_max_entries: u32,
     flow_table_max_entries: u32,
     front_meta_max_entries: u32,
     front_endpoints_max_entries: u32,
@@ -617,6 +631,7 @@ pub fn load_ebpf(
     }
     let max_entries = [
         ("FWD_PENDING", fwd_pending_max_entries),
+        ("REV_PENDING", rev_pending_max_entries),
         ("FLOW_TABLE", flow_table_max_entries),
         ("FRONT_META", front_meta_max_entries),
         ("FRONT_ENDPOINTS", front_endpoints_max_entries),
@@ -937,7 +952,7 @@ fn recreate_mismatched_pins(
                 }
                 Err(e) => format!("snapshot failed ({e:#}); recreating it empty"),
             },
-            _ if matches!(name, "FWD_PENDING" | "FLOW_TABLE") => {
+            _ if matches!(name, "FWD_PENDING" | "REV_PENDING" | "FLOW_TABLE") => {
                 "recreating it empty; its conntrack state is dropped".to_owned()
             }
             _ => "recreating it empty".to_owned(),
@@ -1700,6 +1715,7 @@ mod tests {
         let shapes = requested_shapes(ebpf_object(), &[]).unwrap();
         for name in [
             "FWD_PENDING",
+            "REV_PENDING",
             "FLOW_TABLE",
             "FRONT_META",
             "FRONT_ENDPOINTS",

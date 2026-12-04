@@ -15,8 +15,8 @@
 # ambiguity a fresh single-tick file avoids by construction rather than by
 # parsing around it.
 #
-# Asserts the discovered map set is EXACTLY the 9 known beep maps, not
-# just a byte-count ceiling: a partial-discovery regression (e.g. only 8 of 9
+# Asserts the discovered map set is EXACTLY the 10 known beep maps, not
+# just a byte-count ceiling: a partial-discovery regression (e.g. only 9 of 10
 # maps found) still sums to a smaller, still-passing total -- this is the
 # gate this script exists to close. Also asserts their summed bytes_memlock
 # is > 0 and under a gross-regression ceiling of 6 MiB.
@@ -54,13 +54,14 @@ case "$front_meta_entries$front_endpoints_entries" in
 esac
 [ -n "$front_meta_entries" ] && [ -n "$front_endpoints_entries" ] || { echo "FAIL: $usage" >&2; exit 1; }
 
-# Summed bytes_memlock of the seven non-front maps (all preallocate their full
+# Summed bytes_memlock of the eight non-front maps (all preallocate their full
 # max_entries, so it is a function of their default caps and the kernel's
 # per-element overhead, which differs between the kernel-smoke legs). Refresh by
 # summing the `bytes_memlock` column of every row except FRONT_META and
-# FRONT_ENDPOINTS in a CI memory-smoke CSV; this is the value from CI run
-# 38495427471 (main, 2026-10-14) and a local 6.12 VM reads ~2.67 MB.
-EXPECTED_PREALLOCATED_BYTES=2675240
+# FRONT_ENDPOINTS in a CI memory-smoke CSV; this is the CI value of run
+# 38495427471 (main, 2026-10-14, 2675240) plus the REV_PENDING map and the
+# wider FWD_PENDING value (+328608, from a local 6.12 VM: 3002968 B).
+EXPECTED_PREALLOCATED_BYTES=3003848
 FRONT_HEADER_BYTES=1024
 FRONT_META_ENTRY_BYTES=96
 FRONT_ENDPOINTS_ENTRY_BYTES=128
@@ -80,7 +81,7 @@ total=$(awk -F, 'NR>1 { sum += $6 } END { print sum+0 }' "$csv")
 echo "discovered maps (${#names[@]}): ${names[*]:-none}"
 echo "total bytes_memlock: $total"
 
-expected=(CONFIG FWD_PENDING FLOW_TABLE FRONT_ENDPOINTS FRONT_META FRONT_MISSES POD_TARGETS NODE_ALLOW UPLINK_CONFIG)
+expected=(CONFIG FWD_PENDING REV_PENDING FLOW_TABLE FRONT_ENDPOINTS FRONT_META FRONT_MISSES POD_TARGETS NODE_ALLOW UPLINK_CONFIG)
 actual_sorted="$(printf '%s\n' "${names[@]}" | sort -u)"
 expected_sorted="$(printf '%s\n' "${expected[@]}" | sort -u)"
 
