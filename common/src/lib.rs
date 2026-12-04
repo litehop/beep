@@ -931,6 +931,32 @@ pub fn peer_node_admission(is_known_peer: bool) -> PeerNodeAdmission {
     }
 }
 
+/// VNI stamped on the forward leg (ingress -> backend). Host order.
+pub const VNI_FWD: u32 = 100;
+/// VNI stamped on the return leg (backend -> ingress). Host order.
+pub const VNI_RET: u32 = 200;
+
+/// What `geneve_ingress` does with a packet, decided by its VNI alone.
+/// `geneve0` is an `external` device that accepts any VNI, and the
+/// `NODE_ALLOW` outer-source check lives only inside the two beep branches --
+/// so a VNI beep never emits must never be passed on, or any host reaching
+/// UDP 6081 delivers a forged inner frame onto the node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeneveVniClass {
+    Forward,
+    Return,
+    /// Not a beep VNI: drop, regardless of the outer source.
+    Drop,
+}
+
+pub fn geneve_vni_class(vni: u32) -> GeneveVniClass {
+    match vni {
+        VNI_FWD => GeneveVniClass::Forward,
+        VNI_RET => GeneveVniClass::Return,
+        _ => GeneveVniClass::Drop,
+    }
+}
+
 /// Which checksum fixups a DNAT/un-DNAT address rewrite must run, decided
 /// from whether the inner packet being rewritten is IPv4 or IPv6
 /// (`beep-ebpf`'s `rewrite_ip_port`/`rewrite_ipv6_port`). IPv4 carries its
@@ -2880,6 +2906,22 @@ mod tests {
         // peer's Geneve traffic keeps decapping, not dropped just because
         // the attestation gate now exists.
         assert_eq!(peer_node_admission(true), PeerNodeAdmission::Continue);
+    }
+
+    #[test]
+    fn geneve_vni_class_drops_every_vni_beep_never_emits() {
+        // A non-beep VNI skips the NODE_ALLOW check that lives inside the
+        // two beep branches; passing it would let any host reaching UDP 6081
+        // inject a forged-source inner frame onto geneve0.
+        for vni in [0, 1, 2, 3, 99, 101, 199, 201, 0x00ff_ffff, u32::MAX] {
+            assert_eq!(geneve_vni_class(vni), GeneveVniClass::Drop, "vni {vni}");
+        }
+    }
+
+    #[test]
+    fn geneve_vni_class_keeps_the_two_beep_legs() {
+        assert_eq!(geneve_vni_class(VNI_FWD), GeneveVniClass::Forward);
+        assert_eq!(geneve_vni_class(VNI_RET), GeneveVniClass::Return);
     }
 
     #[test]

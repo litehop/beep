@@ -1564,6 +1564,46 @@ else
   echo "DROP: PARTIAL (BEEP_SMOKE_ALLOW_NO_TCPDUMP=1: DROP-WIRE capture SKIPPED; client-side drop and host-pass control PASS)"
 fi
 
+echo "==> unlisted-VNI drop: a Geneve frame with a VNI beep never emits, from a non-peer source, must not be delivered on geneve0"
+# geneve0 is `external` and accepts any VNI; NODE_ALLOW is consulted only for
+# beep's own two VNIs. The probe is a VNI-3 Geneve datagram from the client
+# netns (CLIENT_IP, absent from NODE_ALLOW) whose inner frame is a UDP packet
+# with a forged source addressed to a host listener. If it reaches the
+# listener, an off-cluster host can inject traffic onto the node.
+hex_bytes() { # <hex-string>: write the bytes to stdout
+  local h="$1" i
+  for ((i = 0; i < ${#h}; i += 2)); do printf "\\x${h:i:2}"; done
+}
+ipv4_csum() { # <16-bit-word>...: header checksum (checksum field passed as 0)
+  local sum=0 w
+  for w in "$@"; do sum=$((sum + w)); done
+  sum=$(((sum & 0xffff) + (sum >> 16)))
+  sum=$(((sum & 0xffff) + (sum >> 16)))
+  printf '%04x' $((~sum & 0xffff))
+}
+VNI_PROBE_PORT=19310
+VNI_PROBE_RX="/tmp/beep-smoke-vni-probe-rx.txt"
+VNI_PROBE_PKT="/tmp/beep-smoke-vni-probe.bin"
+: >"$VNI_PROBE_RX"
+host_listener udp 4 "$FRONT_IP" "$VNI_PROBE_PORT" "$VNI_PROBE_RX"
+geneve0_mac=$(cat /sys/class/net/geneve0/address)
+vni_ip_csum=$(ipv4_csum 0x4500 0x0024 0 0 0x4011 0 0xc612 0x0009 0xcb00 0x7101)
+{
+  hex_bytes "00006558""000003""00"
+  hex_bytes "${geneve0_mac//:/}""020000000099""0800"
+  hex_bytes "45000024""00000000""4011""${vni_ip_csum}""c6120009""cb007101"
+  hex_bytes "9c40$(printf '%04x' "$VNI_PROBE_PORT")""00100000"
+  printf 'VNIPROBE'
+} >"$VNI_PROBE_PKT"
+ip netns exec smoke-client bash -c "cat '$VNI_PROBE_PKT' >/dev/udp/${FRONT_IP}/6081"
+sleep 1
+if grep -q VNIPROBE "$VNI_PROBE_RX"; then
+  echo "FAIL: a VNI-3 Geneve frame from non-peer ${CLIENT_IP} was delivered on geneve0 to a host listener; geneve_ingress must drop every VNI other than beep's own two" >&2
+  exit 1
+fi
+pkill -f "nc -4 -u -l ${FRONT_IP} ${VNI_PROBE_PORT}" 2>/dev/null || true
+echo "VNI-DROP: PASS (unlisted-VNI Geneve frame from non-peer ${CLIENT_IP} never reached the host listener)"
+
 echo "==> anti-spoof negative test: removing this fixture's own NODE_ALLOW entry and confirming geneve_ingress now DROPS its (unchanged) outer tunnel source"
 # This fixture is a self-loop (FRONT_IP is also this node's own address, and
 # `--node-ip $FRONT_IP` seeded NODE_ALLOW with it), so every Geneve packet

@@ -70,27 +70,21 @@ use beep_common::{
     address_rewrite_checksums, backend_port_resolution, decap_forward_pod_admission,
     decode_pod_id_option, egress_return_admission, egress_return_outcome, encode_flow_key,
     encode_pod_id_option, encode_tcp_flow_key, flow_step, flow_step_flags, forward_admission,
-    front_flow_hash, fwd_pending_affinity_pin, ingress_steer, ipv4_mapped_v6,
+    front_flow_hash, fwd_pending_affinity_pin, geneve_vni_class, ingress_steer, ipv4_mapped_v6,
     is_redirected_return_mark, occupant_conflicts, peer_node_admission, resolve_backend_src_port,
     return_authorization, reverse_occupant, tunnel_remote_addr, unmap_ipv4,
     AddressRewriteChecksums, BackendPortDecision, BackendPortResolution, Config,
     DecapForwardPodAdmission, EgressReturnAdmission, EgressReturnOutcome, FlowDirection, FlowKey,
     FlowSide, FlowStep, FlowValue, ForwardAdmission, ForwardFlowValue, FrontEndpoint,
-    FrontEndpointKey, FrontMeta, FwdPendingPin, GcParity, IngressSteer, LbFrontBackend, LbFrontKey,
-    PeerNodeAdmission, PortMemoValue, ReturnAuthorization, RevFlowValue, TcpFlowKey, UplinkConfig,
-    BPF_F_NO_PREALLOC, GENEVE_OPT_CLASS, IPPROTO_TCP, IPPROTO_UDP, POD_ID_OPT_LEN,
-    REDIRECTED_RETURN_MARK,
+    FrontEndpointKey, FrontMeta, FwdPendingPin, GcParity, GeneveVniClass, IngressSteer,
+    LbFrontBackend, LbFrontKey, PeerNodeAdmission, PortMemoValue, ReturnAuthorization,
+    RevFlowValue, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC, GENEVE_OPT_CLASS, IPPROTO_TCP,
+    IPPROTO_UDP, POD_ID_OPT_LEN, REDIRECTED_RETURN_MARK, VNI_FWD, VNI_RET,
 };
 
-/// VNI stamped on the forward leg (ingress -> backend). Host order -- see
-/// module doc's wire-value convention.
-const VNI_FWD: u32 = 100;
-/// VNI stamped on the return leg (backend -> ingress). Distinguishing the
-/// two directions by VNI is how `geneve_ingress` below resolves the
-/// TC_ACT_OK-shadowing hazard from Phase 1's review: one program, one TCX
-/// attachment on `geneve0` ingress, dispatching on this value, instead of
-/// two programs racing to terminally-`TC_ACT_OK` the same chain.
-const VNI_RET: u32 = 200;
+// `VNI_FWD`/`VNI_RET` (beep_common) distinguish the two directions;
+// `geneve_ingress` dispatches on them in one program, one TCX attachment, so
+// two programs never race to terminally-`TC_ACT_OK` the same chain.
 
 /// Return-leg option: `LB_FRONT_IP:LB_FRONT_PORT` echo, captured by the
 /// backend before it DNATs and echoed back so the ingress can un-DNAT
@@ -1111,10 +1105,14 @@ pub fn geneve_ingress(ctx: TcContext) -> i32 {
         None => return TC_ACT_OK,
     };
 
-    match tkey.tunnel_id {
-        VNI_FWD => try_geneve_decap_forward(&ctx, &tkey, used_ipv6).unwrap_or(TC_ACT_SHOT),
-        VNI_RET => try_geneve_decap_return(&ctx, &tkey, used_ipv6).unwrap_or(TC_ACT_SHOT),
-        _ => TC_ACT_OK,
+    match geneve_vni_class(tkey.tunnel_id) {
+        GeneveVniClass::Forward => {
+            try_geneve_decap_forward(&ctx, &tkey, used_ipv6).unwrap_or(TC_ACT_SHOT)
+        }
+        GeneveVniClass::Return => {
+            try_geneve_decap_return(&ctx, &tkey, used_ipv6).unwrap_or(TC_ACT_SHOT)
+        }
+        GeneveVniClass::Drop => TC_ACT_SHOT,
     }
 }
 

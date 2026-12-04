@@ -12,11 +12,12 @@ forged Geneve packet. `rp_filter` is a routing-consistency check, not an
 identity check, and never stopped same-L2 source spoofing — `rp_filter=0`
 removed no protection that would have caught this.
 
-`NODE_ALLOW` (beep-bwh, PR #98) drops (`TC_ACT_SHOT`) any packet whose
-outer Geneve tunnel source is not a known peer node, ANDed before the
-existing pod-admission checks. Key property: a pure drop-on-miss
-tightening that only shrinks the accepted packet set, never expands it —
-it opens no new hole. It fully blocks non-peer, off-L2, or routed
+`NODE_ALLOW` (beep-bwh, PR #98) drops (`TC_ACT_SHOT`) any beep-VNI packet
+whose outer Geneve tunnel source is not a known peer node, ANDed before
+the existing pod-admission checks. `geneve0` is `external` and accepts
+any VNI, so every VNI other than beep's two (forward, return) is dropped
+outright; it would otherwise bypass `NODE_ALLOW`. Both rules only shrink
+the accepted packet set. Together they block non-peer, off-L2, or routed
 attackers, who cannot easily spoof a peer's IP across a routed boundary.
 Against a same-L2 adversary that can spoof a peer's IP, it is only a
 speed bump: the forged outer source passes the IP check, but tunnel
@@ -42,10 +43,9 @@ beep already demonstrates the WireGuard cross-node path.
 
 ## Rationale
 
-Fixing this at beep's layer means re-implementing L2 port security or a
-peer-authenticated transport inside eBPF — out of scope, and worse than
-the tools already built for it. Recording the assumption, instead of
-silently relying on it, lets an operator choose.
+Fixing this in beep means re-implementing L2 port security or a
+peer-authenticated transport inside eBPF — out of scope. Recording the
+assumption lets an operator choose.
 
 ## Consequences
 
