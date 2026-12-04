@@ -394,6 +394,30 @@ There is no affinity table, so the semantics are weaker than kube-proxy's:
   Service condition `beep.litehop.io/SessionAffinityTimeoutIgnored` and posts a
   Warning Event.
 
+### Port ownership
+
+A front is `node address : port : protocol`, shared by every `LoadBalancer`
+Service, so a port and protocol can be fronted by one Service per address
+family. When several Services claim the same one, the oldest wins on every
+node: by `metadata.creationTimestamp`, ties by namespace then name. Each
+other Service:
+
+- gets no front for that port,
+- does not publish this node's address in `status.loadBalancer.ingress` unless
+  one of its other ports is fronted,
+- carries the condition `beep.litehop.io/PortNotFronted`, naming the port and
+  the owning Service, and a Warning Event with reason `PortNotFronted`.
+
+A Service with several ports loses only the clashing port; its other ports stay
+fronted and its address stays published, since ingress is per address, not per
+port. When the owner is deleted, the next oldest Service takes the port.
+
+`--reserved-ports` (default `22,6443,10250`, comma separated, `0` disables)
+lists ports that are never fronted: a front on a node address shadows the
+host's own listener on that port (sshd, kube-apiserver, kubelet). A Service
+port in the list is reported like a clash. Set the flag identically on every
+node.
+
 ### Not supported
 
 beep does not forward these parts of a Service, and reports each on the

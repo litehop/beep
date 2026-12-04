@@ -92,6 +92,10 @@ pub const AFFINITY_CONDITION_TYPE: &str = "beep.litehop.io/SessionAffinityTimeou
 /// `status.conditions` type reporting Service spec content beep drops.
 pub const UNSUPPORTED_CONDITION_TYPE: &str = "beep.litehop.io/UnsupportedSpecIgnored";
 
+/// `status.conditions` type reporting Service ports beep does not front
+/// because another Service owns them or they are reserved.
+pub const PORT_CONDITION_TYPE: &str = "beep.litehop.io/PortNotFronted";
+
 /// One condition beep wants set on a Service. It also becomes a Warning Event
 /// when it first appears or its message changes.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -42,7 +42,7 @@ pub struct ServiceKey {
 /// (`spec.ipFamilyPolicy` itself is never parsed separately: the apiserver
 /// already normalizes a policy's outcome into `ipFamilies`, so there is
 /// nothing left for a policy value to decide here).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Family {
     V4,
     V6,
@@ -76,6 +76,51 @@ struct RawService {
     client_ip_affinity: bool,
     /// `port/PROTOCOL` of every port beep cannot front (SCTP).
     unsupported_ports: Vec<String>,
+    /// `metadata.creationTimestamp` (RFC 3339 UTC, so it sorts as text).
+    created: Option<String>,
+}
+
+/// A front's identity apart from the node address: two Services claiming the
+/// same one would program the same front key on every node.
+type PortClaim = (u16, Protocol, Family);
+
+/// The Service that owns each claim; reserved ports have no owner.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PortOwners(HashMap<PortClaim, ServiceKey>);
+
+impl PortOwners {
+    fn get(&self, claim: &PortClaim) -> Option<&ServiceKey> {
+        self.0.get(claim)
+    }
+}
+
+/// Why a Service port is not fronted.
+#[derive(Debug, PartialEq, Eq)]
+enum PortVerdict {
+    Fronted,
+    Reserved,
+    /// Owned by this older Service.
+    Lost(ServiceKey),
+}
+
+impl RawService {
+    fn claims(&self) -> impl Iterator<Item = PortClaim> + '_ {
+        let families = &self.ip_families;
+        self.ports
+            .iter()
+            .flat_map(move |p| families.iter().map(move |f| (p.port, p.protocol, *f)))
+    }
+
+    /// Oldest first, ties by namespace/name; a Service with no timestamp
+    /// ranks last. Every node derives the same order from the same objects.
+    fn rank<'a>(&'a self, key: &'a ServiceKey) -> (bool, &'a str, &'a str, &'a str) {
+        (
+            self.created.is_none(),
+            self.created.as_deref().unwrap_or(""),
+            &key.namespace,
+            &key.name,
+        )
+    }
 }
 
 impl RawService {
@@ -150,6 +195,8 @@ pub struct WatchState {
     // The warnings `desired` last reported (other-family-only, not fully listed), so a condition
     // that persists across reconcile ticks is logged once, not every tick.
     other_family_warned: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Ports no Service may front (`--reserved-ports`).
+    reserved_ports: Vec<u16>,
 }
 
 /// Replaces `warned` with `current` and returns the messages in `current`
@@ -204,6 +251,13 @@ fn owning_service_key(obj: &Value) -> Option<ServiceKey> {
             .as_str()?
             .to_owned(),
     })
+}
+
+fn proto_label(p: Protocol) -> &'static str {
+    match p {
+        Protocol::Tcp => "TCP",
+        Protocol::Udp => "UDP",
+    }
 }
 
 fn parse_protocol(s: Option<&str>) -> Option<Protocol> {
@@ -294,6 +348,9 @@ fn parse_service(obj: &Value) -> Option<RawService> {
         policy,
         client_ip_affinity: reconcile::client_ip_affinity(obj["spec"]["sessionAffinity"].as_str()),
         unsupported_ports,
+        created: obj["metadata"]["creationTimestamp"]
+            .as_str()
+            .map(str::to_owned),
     })
 }
 
@@ -504,11 +561,67 @@ pub fn stale_ingress_keys(items: &[Value]) -> Vec<ServiceKey> {
 }
 
 impl WatchState {
-    pub fn for_node(node_name: String) -> Self {
+    pub fn for_node(node_name: String, reserved_ports: Vec<u16>) -> Self {
         Self {
             node_name,
+            reserved_ports,
             ..Self::default()
         }
+    }
+
+    /// The Service owning each port claim: the oldest by creation time, ties by
+    /// namespace/name, so every node picks the same one. A reserved port has
+    /// no owner.
+    pub fn port_owners(&self) -> PortOwners {
+        let mut best: HashMap<PortClaim, (&ServiceKey, &RawService)> = HashMap::new();
+        for (key, svc) in &self.services {
+            for claim in svc.claims() {
+                if self.reserved_ports.contains(&claim.0) {
+                    continue;
+                }
+                let beaten = best
+                    .get(&claim)
+                    .is_some_and(|(owner, owner_svc)| owner_svc.rank(owner) <= svc.rank(key));
+                if !beaten {
+                    best.insert(claim, (key, svc));
+                }
+            }
+        }
+        PortOwners(
+            best.into_iter()
+                .map(|(claim, (key, _))| (claim, key.clone()))
+                .collect(),
+        )
+    }
+
+    /// Keys of the Services whose port ownership differs from `before`, e.g.
+    /// a loser promoted because the older Service was deleted.
+    pub fn services_with_changed_ports(&self, before: &PortOwners) -> Vec<ServiceKey> {
+        let after = self.port_owners();
+        self.services
+            .iter()
+            .filter(|(_, svc)| svc.claims().any(|c| before.get(&c) != after.get(&c)))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    fn port_verdict(
+        &self,
+        owners: &PortOwners,
+        key: &ServiceKey,
+        svc: &RawService,
+        port: &RawServicePort,
+    ) -> PortVerdict {
+        if self.reserved_ports.contains(&port.port) {
+            return PortVerdict::Reserved;
+        }
+        svc.ip_families
+            .iter()
+            .find_map(|f| match owners.get(&(port.port, port.protocol, *f)) {
+                Some(owner) if owner != key => Some(PortVerdict::Lost(owner.clone())),
+                _ => None,
+            })
+            .unwrap_or(PortVerdict::Fronted)
     }
 
     /// Returns the event's `ServiceKey` when it left the Service tracked as
@@ -602,6 +715,9 @@ impl WatchState {
             Some(addrs) => addrs.fronts.clone(),
             None => vec![local_node_ip],
         };
+        // A Service whose every port lost its claim in a family is not fronted
+        // there, so its address must not be advertised.
+        let owners = self.port_owners();
         // Only `externalTrafficPolicy: Local` narrows the set further: this
         // node is listed only while it hosts a usable local pod or no node
         // does (fail-open). Until this
@@ -639,6 +755,13 @@ impl WatchState {
             .into_iter()
             .filter(|ip| svc.fronts_family(Family::of(*ip)))
             .filter(|ip| {
+                svc.ports.is_empty()
+                    || svc
+                        .ports
+                        .iter()
+                        .any(|p| owners.get(&(p.port, p.protocol, Family::of(*ip))) == Some(key))
+            })
+            .filter(|ip| {
                 !own_known
                     || reconcile::publishes_ingress(
                         svc.policy,
@@ -652,11 +775,9 @@ impl WatchState {
 
     /// The Service-spec content beep drops for `key`: SCTP ports and
     /// endpoints without a `nodeName` (selector-less external backends). One
-    /// condition, empty when nothing is dropped. Identical on every node.
-    pub fn notices(&self, key: &ServiceKey) -> Vec<Notice> {
-        let Some(svc) = self.services.get(key) else {
-            return Vec::new();
-        };
+    /// condition, `None` when nothing is dropped. Identical on every node.
+    fn unsupported_notice(&self, key: &ServiceKey) -> Option<Notice> {
+        let svc = self.services.get(key)?;
         let mut parts = Vec::new();
         if !svc.unsupported_ports.is_empty() {
             parts.push(format!(
@@ -678,14 +799,48 @@ impl WatchState {
                  and are not load balanced"
             ));
         }
-        if parts.is_empty() {
-            return Vec::new();
-        }
-        vec![Notice {
+        (!parts.is_empty()).then(|| Notice {
             type_: crate::status::UNSUPPORTED_CONDITION_TYPE,
             reason: "UnsupportedSpec",
             message: parts.join("; "),
-        }]
+        })
+    }
+
+    /// The ports of `key` this node does not front because an older Service
+    /// owns them or they are reserved, as one condition.
+    fn port_notice(&self, key: &ServiceKey) -> Option<Notice> {
+        let svc = self.services.get(key)?;
+        let owners = self.port_owners();
+        let unfronted: Vec<String> = svc
+            .ports
+            .iter()
+            .filter_map(|port| {
+                let label = format!("{}/{}", port.port, proto_label(port.protocol));
+                match self.port_verdict(&owners, key, svc, port) {
+                    PortVerdict::Fronted => None,
+                    PortVerdict::Reserved => Some(format!(
+                        "{label} is a reserved port (--reserved-ports) and is never fronted"
+                    )),
+                    PortVerdict::Lost(owner) => Some(format!(
+                        "{label} is already fronted by the older Service {}/{}",
+                        owner.namespace, owner.name
+                    )),
+                }
+            })
+            .collect();
+        (!unfronted.is_empty()).then(|| Notice {
+            type_: crate::status::PORT_CONDITION_TYPE,
+            reason: "PortNotFronted",
+            message: format!("not fronted: {}", unfronted.join("; ")),
+        })
+    }
+
+    /// Every condition `key` should carry on this node.
+    pub fn notices(&self, key: &ServiceKey) -> Vec<Notice> {
+        self.unsupported_notice(key)
+            .into_iter()
+            .chain(self.port_notice(key))
+            .collect()
     }
 
     /// Whether this node may publish `status.loadBalancer.ingress` yet: only
@@ -734,7 +889,7 @@ impl WatchState {
         let obj = &event["object"];
         let (owner, slice_name) = (owning_service_key(obj)?, metadata_name(obj)?);
         let local_policy = self.is_local_policy(&owner);
-        let notices_before = self.notices(&owner);
+        let notices_before = self.unsupported_notice(&owner);
         match kind {
             EventKind::Delete => {
                 if let Some(slices) = self.slices.get_mut(&owner) {
@@ -748,7 +903,7 @@ impl WatchState {
                     .insert(slice_name, parse_endpoint_slice(obj));
             }
         }
-        (local_policy || self.notices(&owner) != notices_before).then_some(owner)
+        (local_policy || self.unsupported_notice(&owner) != notices_before).then_some(owner)
     }
 
     pub fn apply_node_event(&mut self, event: &Value) {
@@ -1034,6 +1189,7 @@ impl WatchState {
             .map(tunnel_remote_v6)
             .collect();
         let local_ips = self.own_node_ips(node.node_ip);
+        let owners = self.port_owners();
         for (key, svc) in &self.services {
             let slices = self.slices.get(key).unwrap_or(&no_slices);
 
@@ -1169,7 +1325,13 @@ impl WatchState {
                     front_ip: *front_ip,
                     policy: svc.policy,
                     client_ip_affinity: svc.client_ip_affinity,
-                    ports: ports.clone(),
+                    ports: ports
+                        .iter()
+                        .filter(|p| {
+                            owners.get(&(p.port, p.protocol, Family::of(*front_ip))) == Some(key)
+                        })
+                        .copied()
+                        .collect(),
                 };
                 let desired = reconcile::reconcile_service(&view, &endpoint_slices, node);
                 for port in reconcile::ports_without_same_family_endpoint(&view, &endpoint_slices) {
@@ -4747,5 +4909,195 @@ mod tests {
             "removing them must clear the condition"
         );
         assert!(state.notices(&svc_a()).is_empty());
+    }
+
+    fn lb_svc(name: &str, created: &str, port: u16) -> Value {
+        let mut s = svc_obj(name);
+        s["metadata"]["creationTimestamp"] = created.into();
+        s["spec"]["ports"][0]["port"] = port.into();
+        s
+    }
+
+    fn svc_slice(svc: &str, pod: &str) -> Value {
+        let mut s = slice_obj(&format!("{svc}-s"), &[(pod, "node-a")]);
+        s["metadata"]["labels"]["kubernetes.io/service-name"] = svc.into();
+        s
+    }
+
+    fn key_of(name: &str) -> ServiceKey {
+        ServiceKey {
+            namespace: "default".into(),
+            name: name.into(),
+        }
+    }
+
+    fn state_with(reserved: Vec<u16>, services: &[Value], slices: &[Value]) -> WatchState {
+        let mut state = WatchState::for_node("node-a".into(), reserved);
+        state.replace_services(services).unwrap();
+        state
+            .replace_nodes(&[node_obj("node-a", "10.0.0.5")], IpAddr::V4(SELF_IP))
+            .unwrap();
+        state.replace_endpoint_slices(slices).unwrap();
+        state
+    }
+
+    fn front_pods(state: &WatchState) -> HashSet<[u8; 16]> {
+        state
+            .desired(&node(SELF_IP))
+            .fronts
+            .values()
+            .flat_map(|f| f.endpoints.iter())
+            .map(|e| e.backend.pod_ip)
+            .collect()
+    }
+
+    fn published(state: &WatchState, name: &str) -> bool {
+        !state
+            .ips_to_publish(&key_of(name), IpAddr::V4(SELF_IP))
+            .is_empty()
+    }
+
+    // The oldest Service must keep the port whatever order the apiserver
+    // lists Services in and whatever their names sort as; otherwise a newly
+    // created Service takes over a live Service's traffic, and different
+    // nodes could disagree.
+    #[test]
+    fn second_service_on_same_port_never_steals_the_oldest_services_front() {
+        let old = lb_svc("zeta", "2026-01-01T00:00:00Z", 80);
+        let new = lb_svc("alpha", "2026-06-01T00:00:00Z", 80);
+        let slices = [
+            svc_slice("zeta", "10.244.1.1"),
+            svc_slice("alpha", "10.244.1.2"),
+        ];
+        for services in [[&old, &new], [&new, &old]] {
+            let services: Vec<Value> = services.into_iter().cloned().collect();
+            let state = state_with(Vec::new(), &services, &slices);
+            assert_eq!(
+                front_pods(&state),
+                HashSet::from([pod_wire(1)]),
+                "the front must belong to the older Service regardless of list order"
+            );
+            assert!(published(&state, "zeta"));
+            assert!(
+                !published(&state, "alpha"),
+                "the loser must not advertise an address that forwards to another Service"
+            );
+            assert!(state.notices(&key_of("zeta")).is_empty());
+            let loser = state.notices(&key_of("alpha"));
+            assert_eq!(loser.len(), 1);
+            assert_eq!(loser[0].type_, crate::status::PORT_CONDITION_TYPE);
+            assert!(
+                loser[0].message.contains("80/TCP") && loser[0].message.contains("default/zeta"),
+                "the condition names the port and the owner: {}",
+                loser[0].message
+            );
+        }
+    }
+
+    // Identical timestamps (one-second resolution) must still resolve the
+    // same way on every node.
+    #[test]
+    fn equal_creation_timestamps_resolve_by_namespace_and_name() {
+        let a = lb_svc("a", "2026-01-01T00:00:00Z", 80);
+        let b = lb_svc("b", "2026-01-01T00:00:00Z", 80);
+        let slices = [svc_slice("a", "10.244.1.1"), svc_slice("b", "10.244.1.2")];
+        for services in [[&a, &b], [&b, &a]] {
+            let services: Vec<Value> = services.into_iter().cloned().collect();
+            let state = state_with(Vec::new(), &services, &slices);
+            assert_eq!(front_pods(&state), HashSet::from([pod_wire(1)]));
+        }
+    }
+
+    // Same number on different protocols are different fronts, so they must
+    // not be treated as a clash.
+    #[test]
+    fn same_port_number_on_different_protocols_does_not_clash() {
+        let tcp = lb_svc("tcp", "2026-01-01T00:00:00Z", 53);
+        let mut udp = lb_svc("udp", "2026-06-01T00:00:00Z", 53);
+        udp["spec"]["ports"][0]["protocol"] = "UDP".into();
+        let slices = [
+            svc_slice("tcp", "10.244.1.1"),
+            svc_slice("udp", "10.244.1.2"),
+        ];
+        let state = state_with(Vec::new(), &[tcp, udp], &slices);
+        assert_eq!(front_pods(&state).len(), 2);
+        assert!(published(&state, "tcp") && published(&state, "udp"));
+    }
+
+    // A front on a node address shadows the host's own listener; fronting
+    // sshd's port would lock operators out of the node.
+    #[test]
+    fn reserved_port_is_never_fronted_or_published() {
+        let ssh = lb_svc("ssh", "2026-01-01T00:00:00Z", 22);
+        let web = lb_svc("web", "2026-01-01T00:00:00Z", 80);
+        let slices = [
+            svc_slice("ssh", "10.244.1.1"),
+            svc_slice("web", "10.244.1.2"),
+        ];
+        let state = state_with(vec![22, 6443], &[ssh.clone(), web.clone()], &slices);
+        assert_eq!(front_pods(&state), HashSet::from([pod_wire(2)]));
+        assert!(!published(&state, "ssh"));
+        assert!(published(&state, "web"));
+        let notices = state.notices(&key_of("ssh"));
+        assert!(notices[0].message.contains("22/TCP") && notices[0].message.contains("reserved"));
+        let open = state_with(Vec::new(), &[ssh, web], &slices);
+        assert_eq!(
+            front_pods(&open).len(),
+            2,
+            "an empty deny list must allow every port"
+        );
+    }
+
+    // Chosen behaviour: a clashing port loses alone. The Service's other
+    // ports stay fronted and its address stays published, since ingress is
+    // per address, not per port.
+    #[test]
+    fn only_the_clashing_port_of_a_multi_port_service_is_dropped() {
+        let old = lb_svc("old", "2026-01-01T00:00:00Z", 80);
+        let mut multi = lb_svc("multi", "2026-06-01T00:00:00Z", 80);
+        multi["spec"]["ports"] = serde_json::json!([
+            {"name": "http", "port": 80, "protocol": "TCP"},
+            {"name": "admin", "port": 9000, "protocol": "TCP"},
+        ]);
+        let mut multi_slice = svc_slice("multi", "10.244.1.2");
+        multi_slice["ports"] = serde_json::json!([
+            {"name": "http", "port": 8080, "protocol": "TCP"},
+            {"name": "admin", "port": 9100, "protocol": "TCP"},
+        ]);
+        let slices = [svc_slice("old", "10.244.1.1"), multi_slice];
+        let state = state_with(Vec::new(), &[old, multi], &slices);
+        let ports: HashSet<u16> = state
+            .desired(&node(SELF_IP))
+            .fronts
+            .keys()
+            .map(|k| u16::from_be(k.front_port))
+            .collect();
+        assert_eq!(ports, HashSet::from([80, 9000]));
+        assert!(published(&state, "multi"));
+        let notices = state.notices(&key_of("multi"));
+        assert!(notices[0].message.contains("80/TCP") && !notices[0].message.contains("9000"));
+    }
+
+    // When the owner goes away the loser must be told, or it stays
+    // unpublished and unfronted until some unrelated event touches it.
+    #[test]
+    fn deleting_the_owning_service_promotes_the_loser_and_flags_it_for_republish() {
+        let old = lb_svc("old", "2026-01-01T00:00:00Z", 80);
+        let new = lb_svc("new", "2026-06-01T00:00:00Z", 80);
+        let slices = [
+            svc_slice("old", "10.244.1.1"),
+            svc_slice("new", "10.244.1.2"),
+        ];
+        let mut state = state_with(Vec::new(), &[old.clone(), new], &slices);
+        assert!(!published(&state, "new"));
+        let before = state.port_owners();
+        state.apply_service_event(&serde_json::json!({"type": "DELETED", "object": old}));
+        assert_eq!(
+            state.services_with_changed_ports(&before),
+            vec![key_of("new")]
+        );
+        assert!(published(&state, "new"));
+        assert!(state.notices(&key_of("new")).is_empty());
+        assert_eq!(front_pods(&state), HashSet::from([pod_wire(2)]));
     }
 }

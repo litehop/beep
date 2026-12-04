@@ -20,8 +20,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carries a `beep.litehop.io/SessionAffinityTimeoutIgnored` entry in
   `status.conditions`: beep pins a client IP to one endpoint with no idle
   timeout and ignores `timeoutSeconds`.
+- Service conditions plus Warning Events (the controller ClusterRole gains
+  `events` `create`) for dropped Service content:
+  `beep.litehop.io/UnsupportedSpecIgnored` for SCTP ports and endpoints without
+  a `nodeName`, and `beep.litehop.io/PortNotFronted` for ports another Service
+  owns or that are reserved.
+- `--reserved-ports` (default `22,6443,10250`, `0` disables): ports never
+  fronted on a node address.
 
 ### Changed
+
+- Two `LoadBalancer` Services on the same port and protocol no longer overwrite
+  each other's front arbitrarily: the oldest Service (`creationTimestamp`, ties
+  by namespace/name) owns it on every node, and the others get no front and no
+  ingress for that port.
+- A named `targetPort` resolves per EndpointSlice, so a rollout that renumbers
+  it keeps serving both pod versions.
+- With no ready endpoint, every policy (not only `externalTrafficPolicy:
+  Local`) uses serving-but-terminating endpoints, as kube-proxy does.
 
 - `deploy/README.md` "MTU requirement": pod MTU must be at most the underlay
   MTU minus 74 B (v4 underlay) or 94 B (v6 underlay). An oversized pod MTU
