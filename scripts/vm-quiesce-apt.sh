@@ -9,9 +9,10 @@ for vm in "$@"; do
   limactl shell "$vm" -- sudo bash -s <<'EOF'
 # unattended-upgrade restarts systemd-networkd, dropping the static v6 state the rigs seed.
 set -euo pipefail
-units="apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service"
+units="apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service"
 systemctl mask $units
-busy() { systemctl is-active --quiet $units || pgrep -x "(dpkg|unattended-upgr)" >/dev/null; }
+systemctl stop apt-daily.timer apt-daily-upgrade.timer
+busy() { systemctl is-active --quiet apt-daily.service apt-daily-upgrade.service || pgrep -x dpkg >/dev/null || pgrep -f "^/usr/bin/python3 /usr/bin/unattended-upgrade( |\$)" >/dev/null; }
 for _ in $(seq 150); do
   busy || exit 0
   sleep 2
