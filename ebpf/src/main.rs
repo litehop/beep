@@ -432,9 +432,11 @@ fn fwd_pending_get(key: TcpFlowKey) -> Option<PendingForwardValue> {
 }
 
 #[inline(always)]
-fn fwd_pending_flow(key: TcpFlowKey) -> Option<ForwardFlowValue> {
+fn fwd_pending_flow(key: TcpFlowKey) -> Option<(ForwardFlowValue, SynAck)> {
     // SAFETY: as `flow_table_get_forward`.
-    FWD_PENDING.get_ptr(&key).map(|p| unsafe { (*p).flow })
+    FWD_PENDING
+        .get_ptr(&key)
+        .map(|p| unsafe { ((*p).flow, (*p).synack) })
 }
 
 /// Stores the pod's SYN-ACK sequence in an existing pending row in place. A
@@ -1937,13 +1939,13 @@ fn forward_row_for_return(
     let pending = fwd_pending_flow(key);
     match return_authorization(false, pending.is_some()) {
         ReturnAuthorization::Pending => {
-            let flow = pending?;
+            let (flow, synack) = pending?;
             let seq = if proto == IPPROTO_TCP {
                 u32::from_be(ctx.load(l4_off + 4).ok()?)
             } else {
                 0
             };
-            match pending_return_step(proto, tcp_flags, seq) {
+            match pending_return_step(proto, tcp_flags, seq, synack) {
                 PendingStep::Keep => {}
                 PendingStep::RecordSynAck(seq) => record_fwd_synack(key, seq),
                 PendingStep::Promote => {
@@ -2148,25 +2150,43 @@ fn egress_reverse_row(
         return Some(rev);
     }
     let rev = rev_pending_reverse(key)?;
+    advance_pending_reverse(ctx, l4_off, key, &rev, proto)?;
+    Some(rev)
+}
+
+/// Applies `pending_return_step` to a `REV_PENDING` row. A real call, not
+/// inlined: the egress hook is instantiated once per family and L2 layout, and
+/// this cold tail would otherwise be duplicated into each. The caller keeps
+/// `rev` (the translation needs it after promotion removes the row).
+#[inline(never)]
+fn advance_pending_reverse(
+    ctx: &TcContext,
+    l4_off: usize,
+    key: &FlowKey,
+    rev: &RevFlowValue,
+    proto: u8,
+) -> Option<()> {
+    // SAFETY: as `flow_table_get_forward`.
+    let synack = REV_PENDING.get_ptr(key).map(|p| unsafe { (*p).synack })?;
     let tcp_flags = tcp_flags_direct(ctx, proto, l4_off)?;
     let seq = if proto == IPPROTO_TCP {
         u32::from_be(ctx.load(l4_off + 4).ok()?)
     } else {
         0
     };
-    match pending_return_step(proto, tcp_flags, seq) {
+    match pending_return_step(proto, tcp_flags, seq, synack) {
         PendingStep::Keep => {}
         PendingStep::RecordSynAck(seq) => record_rev_synack(key, seq),
-        PendingStep::Promote => promote_pending_reverse(key, &rev, proto, tcp_flags),
+        PendingStep::Promote => promote_pending_reverse(key, rev, proto, tcp_flags),
     }
-    Some(rev)
+    Some(())
 }
 
 /// Moves a confirmed pending `Reverse` row, and the `PortMemo` row of a
-/// remapped flow, into `FLOW_TABLE`. A real call, not inlined: the egress hook
-/// is instantiated once per family and L2 layout, and this cold tail would
-/// otherwise be duplicated into each.
-#[inline(never)]
+/// remapped flow, into `FLOW_TABLE`. Inlined into `advance_pending_reverse`,
+/// which is the one real call: a second call level would stack its frame on
+/// the hook's and exceed the 512-byte BPF stack.
+#[inline(always)]
 fn promote_pending_reverse(key: &FlowKey, rev: &RevFlowValue, proto: u8, tcp_flags: u8) {
     let mut row = *rev;
     if let FlowStep::Write(flags) = flow_step(

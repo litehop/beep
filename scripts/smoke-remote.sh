@@ -187,6 +187,11 @@ CAP_FRONT_PORT="19120"
 CAP_TARGET_PORT="18100"
 CAP_UDP_FRONT_PORT="19121"
 CAP_UDP_TARGET_PORT="18101"
+# One established UDP flow held through the same flood: a replying pod behind
+# CAP_UDP_HELD_FRONT_PORT, from a fixed client port.
+CAP_UDP_HELD_FRONT_PORT="19122"
+CAP_UDP_HELD_TARGET_PORT="18102"
+CAP_UDP_HELD_CLIENT_PORT="41122"
 CAP_TABLE_ENTRIES=64
 CAP_TCP_CONNECTIONS=100
 CAP_UDP_DATAGRAMS=100
@@ -236,6 +241,8 @@ cleanup() {
   pkill -f "nc -l -N ${REPLACEMENT_POD_IP} ${EVICT_TARGET_PORT}" 2>/dev/null || true
   pkill -f "nc -l -N ${POD_IP} ${COLD_TARGET_PORT}" 2>/dev/null || true
   pkill -f "nc -l ${POD_IP} ${CAP_TARGET_PORT}" 2>/dev/null || true
+pkill -f "nc -u -p ${CAP_UDP_HELD_CLIENT_PORT} " 2>/dev/null || true
+pkill -f "nc -u -l ${POD_IP} ${CAP_UDP_HELD_TARGET_PORT}" 2>/dev/null || true
   rm -f /tmp/beep-smoke-cap-*
   pkill -f "nc -l -N ${AFF_POD_A} ${AFF_TARGET_PORT}" 2>/dev/null || true
   pkill -f "nc -l -N ${AFF_POD_B} ${AFF_TARGET_PORT}" 2>/dev/null || true
@@ -372,6 +379,7 @@ start_loader() {
     --fixture "${FRONT_IP}:${SRC_DENY_FRONT_PORT}:tcp:${FRONT_IP}:${POD_IP}:${SRC_DENY_TARGET_PORT}:${SRC_DENY_RANGE}" \
     --fixture "${FRONT_IP}:${CAP_FRONT_PORT}:tcp:${FRONT_IP}:${POD_IP}:${CAP_TARGET_PORT}" \
     --fixture "${FRONT_IP}:${CAP_UDP_FRONT_PORT}:udp:${FRONT_IP}:${POD_IP}:${CAP_UDP_TARGET_PORT}" \
+    --fixture "${FRONT_IP}:${CAP_UDP_HELD_FRONT_PORT}:udp:${FRONT_IP}:${POD_IP}:${CAP_UDP_HELD_TARGET_PORT}" \
     ${LOADER_EXTRA_ARGS[@]+"${LOADER_EXTRA_ARGS[@]}"} \
     >"$log" 2>&1 &
   # Not `local`: wait_for_attach (called right after, every time) reads
@@ -981,6 +989,10 @@ echo "==> table capacity: new connections that never complete must not push esta
 # rows must survive and their pods' later replies must still reach the client
 # with the front as source (a lost reverse row sends the reply out with the pod
 # IP instead, and the client resets it).
+# The held UDP flow is flooded only by unconfirmed UDP (an unbound pod port
+# never replies). UDP rows still live in the evicting FLOW_TABLE, so a sweep
+# against a REPLYING UDP pod can still flush established flows; that case is
+# not asserted here.
 stop_loader
 LOADER_EXTRA_ARGS=(--flow-table-max-entries "$CAP_TABLE_ENTRIES")
 start_loader "$LOADER_LOG.capacity"
@@ -1064,6 +1076,26 @@ for idx in 1 2 3; do
   }
   cap_ports+=("$cap_port")
 done
+
+# Held UDP flow (idx 4): the client speaks first so the pod's nc learns its
+# peer, then the pod replies, which confirms the flow into FLOW_TABLE.
+rm -f /tmp/beep-smoke-cap-fifo-4 /tmp/beep-smoke-cap-out-4
+mkfifo /tmp/beep-smoke-cap-fifo-4
+nohup bash -c "exec 7<>/tmp/beep-smoke-cap-fifo-4; exec nc -u -l ${POD_IP} ${CAP_UDP_HELD_TARGET_PORT} <&7 >/dev/null 2>&1" >/dev/null 2>&1 &
+disown
+wait_for_listener "$CAP_UDP_HELD_TARGET_PORT" 5 "$POD_IP"
+nohup ip netns exec smoke-client bash -c "{ printf 'hold'; sleep 120; } | nc -u -p ${CAP_UDP_HELD_CLIENT_PORT} ${FRONT_IP} ${CAP_UDP_HELD_FRONT_PORT} > /tmp/beep-smoke-cap-out-4 2>&1" >/dev/null 2>&1 &
+disown
+sleep 1
+cap_pod_says 4 "pre-4" || {
+  echo "FAIL: held UDP flow (client port $CAP_UDP_HELD_CLIENT_PORT) did not receive the pod's reply before the flood -- harness problem, not a datapath result" >&2
+  exit 1
+}
+cap_rows_present "$CAP_UDP_HELD_CLIENT_PORT" || {
+  echo "FAIL: FLOW_TABLE lacks the Forward or Reverse row of the held UDP flow (client port $CAP_UDP_HELD_CLIENT_PORT) before the flood -- the pod's reply never confirmed it" >&2
+  exit 1
+}
+cap_ports+=("$CAP_UDP_HELD_CLIENT_PORT")
 echo "before flood: held client ports ${cap_ports[*]}; FLOW_TABLE=$(map_entry_count "$PIN_DIR/FLOW_TABLE")/${CAP_TABLE_ENTRIES} entries"
 
 cap_pending_before=$(map_entry_count "$PIN_DIR/FWD_PENDING")
@@ -1092,7 +1124,7 @@ echo "after flood: FLOW_TABLE=$(map_entry_count "$PIN_DIR/FLOW_TABLE")/${CAP_TAB
   exit 1
 }
 
-for idx in 1 2 3; do
+for idx in 1 2 3 4; do
   cap_port="${cap_ports[$((idx - 1))]}"
   cap_rows_present "$cap_port" || {
     echo "FAIL: held connection $idx (client port $cap_port) lost its FLOW_TABLE row after ~$((CAP_TCP_CONNECTIONS + CAP_UDP_DATAGRAMS)) unconfirmed flows hit a ${CAP_TABLE_ENTRIES}-entry table -- unconfirmed flows must not evict established ones" >&2
@@ -1103,7 +1135,7 @@ for idx in 1 2 3; do
     exit 1
   }
 done
-echo "TABLE-CAPACITY: PASS (3 held connections kept their Forward+Reverse rows and still received pod replies after $CAP_TCP_CONNECTIONS never-completed TCP connections and $CAP_UDP_DATAGRAMS UDP datagrams hit a ${CAP_TABLE_ENTRIES}-entry FLOW_TABLE; FWD_PENDING $cap_pending_before -> $cap_pending_after)"
+echo "TABLE-CAPACITY: PASS (3 held TCP connections and 1 held UDP flow kept their Forward+Reverse rows and still received pod replies after $CAP_TCP_CONNECTIONS never-completed TCP connections and $CAP_UDP_DATAGRAMS UDP datagrams hit a ${CAP_TABLE_ENTRIES}-entry FLOW_TABLE; FWD_PENDING $cap_pending_before -> $cap_pending_after)"
 
 pkill -f "nc ${FRONT_IP} ${FRONT_PORT}" 2>/dev/null || true
 pkill -f "nc ${FRONT_IP} ${FRONT_PORT2}" 2>/dev/null || true
@@ -1112,6 +1144,8 @@ pkill -f "nc -l -N ${POD_IP} ${TARGET_PORT}" 2>/dev/null || true
 pkill -f "nc -l -N ${POD_IP} ${TARGET_PORT2}" 2>/dev/null || true
 pkill -f "nc -l -N ${POD_IP} ${UPLINK2_TARGET_PORT}" 2>/dev/null || true
 pkill -f "nc -l ${POD_IP} ${CAP_TARGET_PORT}" 2>/dev/null || true
+pkill -f "nc -u -p ${CAP_UDP_HELD_CLIENT_PORT} " 2>/dev/null || true
+pkill -f "nc -u -l ${POD_IP} ${CAP_UDP_HELD_TARGET_PORT}" 2>/dev/null || true
 wait_for_port_free "$TARGET_PORT" 5 "$POD_IP"
 wait_for_port_free "$TARGET_PORT2" 5 "$POD_IP"
 wait_for_port_free "$UPLINK2_TARGET_PORT" 5 "$POD_IP"
