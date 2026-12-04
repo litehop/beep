@@ -659,6 +659,57 @@ pub struct PortMemoValue {
     pub backend_src_port: u16,
 }
 
+/// The pod's SYN-ACK sequence number, once a pending row has seen it. A row is
+/// promoted on TCP only by the client ACK that acknowledges it
+/// (`pending_client_step`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SynAck {
+    /// Host byte order; meaningful only when `seen` is non-zero.
+    pub seq: u32,
+    pub seen: u8,
+    pub _pad: [u8; 3],
+}
+
+impl SynAck {
+    pub const fn recorded(seq: u32) -> Self {
+        Self {
+            seq,
+            seen: 1,
+            _pad: [0; 3],
+        }
+    }
+
+    pub const fn seq(&self) -> Option<u32> {
+        if self.seen != 0 {
+            Some(self.seq)
+        } else {
+            None
+        }
+    }
+}
+
+/// `FWD_PENDING` value: a forward pin that no return leg has confirmed yet.
+/// `ForwardFlowValue` has no spare bytes, so the handshake state rides beside
+/// it; the pending map's value width is independent of `FLOW_TABLE`'s.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingForwardValue {
+    pub flow: ForwardFlowValue,
+    pub synack: SynAck,
+}
+
+/// `REV_PENDING` value: a `Reverse` or `PortMemo` row (the arm the key's
+/// `FlowDirection` tag names) that no return leg has confirmed yet. The key
+/// is a plain `FlowKey`, so promotion moves the row to `FLOW_TABLE` under the
+/// same key. `synack` is used only by `Reverse` rows.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PendingReverseValue {
+    pub row: FlowValue,
+    pub synack: SynAck,
+}
+
 /// Emits `aya::Pod` for a `#[repr(C)]` map type plus a compile-time proof that
 /// it has no padding: `Pod` promises every byte is initialized and
 /// deterministic, so a compiler-inserted padding byte would reach the kernel's
@@ -759,6 +810,19 @@ impl_pod!(PortMemoValue {
     backend_src_port: u16
 });
 impl_pod!(union FlowValue { forward: ForwardFlowValue, reverse: RevFlowValue, port_memo: PortMemoValue });
+impl_pod!(SynAck {
+    seq: u32,
+    seen: u8,
+    _pad: [u8; 3]
+});
+impl_pod!(PendingForwardValue {
+    flow: ForwardFlowValue,
+    synack: SynAck
+});
+impl_pod!(PendingReverseValue {
+    row: FlowValue,
+    synack: SynAck
+});
 
 /// Safe union-arm readers for the userspace/controller side (the eBPF side
 /// already inlines these same reads directly at each of its few call sites,
@@ -850,15 +914,14 @@ pub fn fwd_pending_affinity_pin(
 
 /// Flow-table admission: return-path decision (`beep-ebpf`'s
 /// `try_geneve_decap_return`, step 7). A MAIN hit is already-established and
-/// authorized outright. A PENDING hit is this flow's FIRST observed return
-/// leg -- proof of bidirectionality that an off-path spoofer cannot produce
-/// without actually receiving traffic -- so it is authorized AND promoted
-/// into MAIN. A miss in both tiers is stale or spoofed and must drop, same
+/// authorized outright. A PENDING hit authorizes the packet (its reply is
+/// still translated) but does not by itself promote: `pending_return_step`
+/// decides that. A miss in both tiers is stale or spoofed and must drop, same
 /// as the pre-split single-table behavior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReturnAuthorization {
     Established,
-    Promote,
+    Pending,
     Drop,
 }
 
@@ -870,9 +933,68 @@ pub fn return_authorization(in_main: bool, in_pending: bool) -> ReturnAuthorizat
     if in_main {
         ReturnAuthorization::Established
     } else if in_pending {
-        ReturnAuthorization::Promote
+        ReturnAuthorization::Pending
     } else {
         ReturnAuthorization::Drop
+    }
+}
+
+/// What one packet does to a pending (unconfirmed) row, on either node role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingStep {
+    /// Leave the pending row as is.
+    Keep,
+    /// Store the pod's SYN-ACK sequence number (host order) in the pending
+    /// row; the handshake is not complete yet.
+    RecordSynAck(u32),
+    /// The flow is confirmed: move its row into `FLOW_TABLE`.
+    Promote,
+}
+
+/// Decision for a pod->client packet that matched a pending row.
+///
+/// UDP has no handshake, so the pod's first reply confirms the flow. For TCP a
+/// SYN-ACK only records its sequence number: a client that never completes
+/// the handshake (a SYN sweep, a spoofed source) must not reach `FLOW_TABLE`.
+/// A pod segment that has ACK but neither SYN nor RST is sent only by a pod
+/// socket that already completed the handshake, so it confirms the flow, but
+/// only when no SYN-ACK was recorded (its pending row was evicted and
+/// re-minted between the SYN-ACK and the client's ACK, or the pod speaks
+/// first). Once a SYN-ACK sequence is recorded, only the client's matching ACK
+/// promotes: a pod ACK is forgeable by anyone who can inject toward a pod's
+/// reply path, and the recorded sequence is what proves the client answered.
+/// `seq` is the segment's sequence number in host order.
+pub fn pending_return_step(proto: u8, tcp_flags: u8, seq: u32, synack: SynAck) -> PendingStep {
+    if proto != IPPROTO_TCP {
+        return PendingStep::Promote;
+    }
+    let (syn, ack, rst) = (
+        tcp_flags & TCP_FLAG_SYN != 0,
+        tcp_flags & TCP_FLAG_ACK != 0,
+        tcp_flags & TCP_FLAG_RST != 0,
+    );
+    if rst || !ack {
+        PendingStep::Keep
+    } else if syn {
+        PendingStep::RecordSynAck(seq)
+    } else if synack.seen != 0 {
+        PendingStep::Keep
+    } else {
+        PendingStep::Promote
+    }
+}
+
+/// Decision for a client->pod packet that matched a pending row: only a TCP
+/// ACK (no SYN, no RST) acknowledging exactly the recorded SYN-ACK completes
+/// the handshake. Blind guessing a 32-bit ISN is what keeps a spoofed source
+/// out. `ack` is the segment's acknowledgement number in host order.
+pub fn pending_client_step(proto: u8, tcp_flags: u8, ack: u32, synack: SynAck) -> PendingStep {
+    let plain_ack = tcp_flags & (TCP_FLAG_ACK | TCP_FLAG_SYN | TCP_FLAG_RST) == TCP_FLAG_ACK;
+    match synack.seq() {
+        Some(seq) if proto == IPPROTO_TCP && plain_ack && ack == seq.wrapping_add(1) => {
+            PendingStep::Promote
+        }
+        _ => PendingStep::Keep,
     }
 }
 
@@ -1461,6 +1583,7 @@ pub const IPPROTO_UDP: u8 = 17;
 pub const TCP_FLAG_FIN: u8 = 0x01;
 pub const TCP_FLAG_SYN: u8 = 0x02;
 pub const TCP_FLAG_RST: u8 = 0x04;
+pub const TCP_FLAG_ACK: u8 = 0x10;
 
 /// `FlowValue::flags` bits (`Forward` and `Reverse` rows).
 ///
@@ -1863,6 +1986,165 @@ mod tests {
             |key: usize, value: usize| 48 + key.next_multiple_of(8) + value.next_multiple_of(8);
         assert_eq!(elem(37, 40) + 16, 144);
         assert_eq!(elem(38, 40) + 16, 144);
+
+        // The pending tiers carry 8 more bytes (the SYN-ACK sequence), so
+        // they cost 152 B per entry.
+        assert_eq!(core::mem::size_of::<SynAck>(), 8);
+        assert_eq!(core::mem::size_of::<PendingForwardValue>(), 48);
+        assert_eq!(core::mem::size_of::<PendingReverseValue>(), 48);
+        assert_eq!(elem(37, 48) + 16, 152);
+        assert_eq!(elem(38, 48) + 16, 152);
+    }
+
+    const SYN: u8 = TCP_FLAG_SYN;
+    const ACK: u8 = TCP_FLAG_ACK;
+    const RST: u8 = TCP_FLAG_RST;
+
+    #[test]
+    fn a_synack_alone_never_promotes_so_a_syn_sweep_cannot_fill_the_table() {
+        // A real client sweeping SYNs to a listening pod gets a SYN-ACK per
+        // SYN and never answers. If the SYN-ACK promoted, every probe would
+        // take a FLOW_TABLE slot and flush idle established flows.
+        assert_eq!(
+            pending_return_step(IPPROTO_TCP, SYN | ACK, 1000, SynAck::default()),
+            PendingStep::RecordSynAck(1000)
+        );
+        assert_ne!(
+            pending_return_step(IPPROTO_TCP, SYN | ACK, 1000, SynAck::default()),
+            PendingStep::Promote
+        );
+    }
+
+    #[test]
+    fn the_client_ack_of_the_recorded_synack_promotes() {
+        let synack = SynAck::recorded(1000);
+        assert_eq!(
+            pending_client_step(IPPROTO_TCP, ACK, 1001, synack),
+            PendingStep::Promote,
+            "a completed handshake must reach FLOW_TABLE or idle connections stay evictable"
+        );
+        assert_eq!(
+            pending_client_step(IPPROTO_TCP, ACK | 0x08, 1001, synack),
+            PendingStep::Promote,
+            "PSH+ACK carrying the first data completes the handshake too"
+        );
+    }
+
+    #[test]
+    fn a_wrong_ack_number_does_not_promote_so_a_blind_spoofer_stays_out() {
+        let synack = SynAck::recorded(1000);
+        for wrong in [0, 1000, 1002, u32::MAX] {
+            assert_eq!(
+                pending_client_step(IPPROTO_TCP, ACK, wrong, synack),
+                PendingStep::Keep,
+                "ack {wrong} must not confirm a SYN-ACK with seq 1000"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ack_check_wraps_with_the_sequence_space() {
+        assert_eq!(
+            pending_client_step(IPPROTO_TCP, ACK, 0, SynAck::recorded(u32::MAX)),
+            PendingStep::Promote
+        );
+    }
+
+    #[test]
+    fn a_client_ack_before_any_synack_was_seen_never_promotes() {
+        assert_eq!(
+            pending_client_step(IPPROTO_TCP, ACK, 1, SynAck::default()),
+            PendingStep::Keep,
+            "a zero ack against an unrecorded SYN-ACK must not match seq 0"
+        );
+    }
+
+    #[test]
+    fn a_client_syn_or_rst_never_promotes_even_with_the_right_ack_number() {
+        let synack = SynAck::recorded(1000);
+        for flags in [SYN | ACK, RST | ACK, SYN, RST, 0] {
+            assert_eq!(
+                pending_client_step(IPPROTO_TCP, flags, 1001, synack),
+                PendingStep::Keep,
+                "flags {flags:#x} are not a handshake-completing ACK"
+            );
+        }
+    }
+
+    #[test]
+    fn udp_is_confirmed_by_the_pods_reply_and_never_by_the_client() {
+        assert_eq!(
+            pending_return_step(IPPROTO_UDP, 0, 0, SynAck::default()),
+            PendingStep::Promote
+        );
+        assert_eq!(
+            pending_client_step(IPPROTO_UDP, 0, 0, SynAck::recorded(0xffff_ffff)),
+            PendingStep::Keep,
+            "client datagrams alone must not confirm a UDP flow"
+        );
+    }
+
+    #[test]
+    fn a_pod_rst_never_promotes() {
+        for flags in [RST, RST | ACK] {
+            assert_eq!(
+                pending_return_step(IPPROTO_TCP, flags, 5, SynAck::default()),
+                PendingStep::Keep,
+                "an RST answers a probe to a closed port and must not take a table slot"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pod_ack_without_syn_confirms_a_flow_whose_synack_row_was_evicted() {
+        // The pending row can be evicted between the SYN-ACK and the client's
+        // ACK. The next pod segment with ACK and no SYN/RST exists only
+        // because the pod socket is established, so it confirms the flow
+        // without the recorded sequence number.
+        assert_eq!(
+            pending_return_step(IPPROTO_TCP, ACK, 77, SynAck::default()),
+            PendingStep::Promote
+        );
+        assert_eq!(
+            pending_return_step(IPPROTO_TCP, ACK | 0x08, 77, SynAck::default()),
+            PendingStep::Promote
+        );
+    }
+
+    #[test]
+    fn a_pod_ack_does_not_promote_a_row_whose_synack_was_recorded() {
+        // A forged pod-sourced ACK must not move a half-open row into the
+        // evicting FLOW_TABLE; only the client's ACK of the recorded SYN-ACK
+        // proves the handshake completed.
+        let synack = SynAck::recorded(1000);
+        for flags in [ACK, ACK | 0x08] {
+            assert_eq!(
+                pending_return_step(IPPROTO_TCP, flags, 77, synack),
+                PendingStep::Keep,
+                "pod flags {flags:#x} must not promote once a SYN-ACK is recorded"
+            );
+        }
+        assert_eq!(
+            pending_client_step(IPPROTO_TCP, ACK, 1001, synack),
+            PendingStep::Promote,
+            "the client ACK must remain the promoting path"
+        );
+    }
+
+    #[test]
+    fn a_synack_retransmit_still_records_when_a_seq_is_already_stored() {
+        assert_eq!(
+            pending_return_step(IPPROTO_TCP, SYN | ACK, 2000, SynAck::recorded(1000)),
+            PendingStep::RecordSynAck(2000)
+        );
+    }
+
+    #[test]
+    fn a_bare_pod_syn_is_not_confirmation() {
+        assert_eq!(
+            pending_return_step(IPPROTO_TCP, SYN, 5, SynAck::default()),
+            PendingStep::Keep
+        );
     }
 
     fn flow_value_bytes(v: &FlowValue) -> [u8; 40] {
@@ -2815,14 +3097,14 @@ mod tests {
     }
 
     #[test]
-    fn return_authorization_first_return_leg_promotes_from_pending() {
-        // The core anti-flush mechanism: the first packet on the return
-        // direction is proof of bidirectionality an off-path spoofer cannot
-        // manufacture (it would need to actually receive the reply), so it
-        // is both authorized and promoted into MAIN.
+    fn return_authorization_pending_hit_authorizes_the_reply_without_promoting() {
+        // A pod's SYN-ACK to a client that never completes the handshake
+        // must still be translated (or the first reply of every connection
+        // breaks), but being in PENDING must not itself reach MAIN:
+        // promotion is `pending_return_step`'s decision.
         assert_eq!(
             return_authorization(false, true),
-            ReturnAuthorization::Promote
+            ReturnAuthorization::Pending
         );
     }
 
@@ -2851,7 +3133,7 @@ mod tests {
         let mut pending: HashSet<u32> = HashSet::new();
         let established_flow: u32 = 1;
 
-        // Establish one flow the ordinary way: forward mints it into
+        // Establish one (UDP) flow the ordinary way: forward mints it into
         // PENDING, then its first return leg promotes it into MAIN.
         assert_eq!(
             forward_admission(main.contains(&established_flow)),
@@ -2862,11 +3144,15 @@ mod tests {
             main.contains(&established_flow),
             pending.contains(&established_flow),
         ) {
-            ReturnAuthorization::Promote => {
+            ReturnAuthorization::Pending => {
+                assert_eq!(
+                    pending_return_step(IPPROTO_UDP, 0, 0, SynAck::default()),
+                    PendingStep::Promote
+                );
                 main.insert(established_flow);
                 pending.remove(&established_flow);
             }
-            other => panic!("expected the first return leg to promote, got {other:?}"),
+            other => panic!("expected the first return leg to be pending, got {other:?}"),
         }
         assert!(main.contains(&established_flow));
 
@@ -3729,7 +4015,6 @@ mod tests {
         assert_eq!(steered, forward_n(1));
     }
 
-    const ACK: u8 = 0x10;
     const SYN_ACK: u8 = TCP_FLAG_SYN | ACK;
     const FIN_ACK: u8 = TCP_FLAG_FIN | ACK;
     const P0: GcParity = GcParity {
