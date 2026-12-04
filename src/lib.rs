@@ -634,6 +634,7 @@ pub fn capacity_hint(map_name: &str) -> String {
 /// Service/EndpointSlice watcher) so both embed and load the exact same
 /// object the exact same way, rather than each re-deriving this from
 /// scratch.
+#[allow(clippy::too_many_arguments)]
 pub fn load_ebpf(
     pin_dir: &Path,
     fwd_pending_max_entries: u32,
