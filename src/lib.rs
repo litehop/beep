@@ -1684,7 +1684,7 @@ mod tests {
         // one recreate its old pin.
         let shapes = requested_shapes(ebpf_object(), &[]).unwrap();
         for (name, shape) in &shapes {
-            let expected = if matches!(*name, "FRONT_META" | "FRONT_ENDPOINTS") {
+            let expected = if matches!(*name, "FRONT_META" | "FRONT_ENDPOINTS" | "SOURCE_RANGES") {
                 BPF_F_NO_PREALLOC
             } else {
                 0
