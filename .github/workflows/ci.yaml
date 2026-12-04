@@ -398,11 +398,31 @@ jobs:
           path: /tmp/beep-kernel-cache
           key: kernel-smoke-${{ matrix.kernel }}-${{ hashFiles('scripts/kernel-smoke.sh') }}
 
+      # The Azure mirror has stalled downloads to a crawl, which
+      # Acquire::http::Timeout (idle-only) never trips. The cache skips the
+      # download on a hit; the step timeout plus per-attempt `timeout` bound
+      # a miss. Key bumps with the package list or runner arch.
+      - name: Cache apt archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/apt-archives
+          key: kernel-smoke-apt-${{ runner.os }}-${{ runner.arch }}-qemu-system-x86-virtme-ng-netcat-openbsd-tcpdump
+
       - name: Install QEMU, virtme-ng, netcat and bpftool
+        timeout-minutes: 8
         run: |
           set -euo pipefail
-          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=3 update -qq
-          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=3 install -y qemu-system-x86 virtme-ng netcat-openbsd tcpdump
+          mkdir -p ~/apt-archives/partial
+          apt_opts=(-o Dir::Cache::archives="$HOME/apt-archives" -o Acquire::http::Timeout=30 -o Acquire::Retries=3)
+          for attempt in 1 2 3; do
+            if sudo timeout 120 apt-get "${apt_opts[@]}" update -qq \
+              && sudo timeout 180 apt-get "${apt_opts[@]}" install -y qemu-system-x86 virtme-ng netcat-openbsd tcpdump; then
+              break
+            fi
+            [ "$attempt" -lt 3 ] || { echo "FAIL: apt install did not complete in 3 attempts" >&2; exit 1; }
+            echo "apt attempt $attempt stalled or failed; retrying" >&2
+            sudo dpkg --configure -a
+          done
           vng --version
           cd /tmp
           curl -sSLO https://github.com/libbpf/bpftool/releases/download/v7.7.0/bpftool-v7.7.0-amd64.tar.gz
