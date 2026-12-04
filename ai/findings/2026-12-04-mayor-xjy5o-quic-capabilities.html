@@ -4,155 +4,81 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>beep and QUIC: capabilities, gaps, options (mayor-xjy5o)</title>
+<title>beep and QUIC (mayor-xjy5o)</title>
 <style>
   :root { color-scheme: light dark; --bg:#fff; --fg:#1b1f24; --muted:#5b6570; --line:#d5dae0; --card:#f5f7fa; --accent:#0b5fd0; --ok:#12713a; --bad:#a3231c; --warn:#8a5a00; }
   @media (prefers-color-scheme: dark) { :root { --bg:#14171b; --fg:#e4e8ec; --muted:#98a3ae; --line:#333a42; --card:#1c2128; --accent:#6aa6ff; --ok:#4cc27f; --bad:#ff7b72; --warn:#e3b341; } }
-  body { background:var(--bg); color:var(--fg); font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif; max-width:60rem; margin:2rem auto; padding:0 1rem; }
-  h1 { font-size:1.6rem; margin-bottom:.2rem; }
-  h2 { font-size:1.25rem; margin-top:2.2rem; border-bottom:1px solid var(--line); padding-bottom:.25rem; }
-  h3 { font-size:1.05rem; margin-top:1.4rem; }
-  .meta { color:var(--muted); font-size:.9rem; }
-  .answer { background:var(--card); border-left:4px solid var(--accent); padding:.8rem 1rem; margin:1.2rem 0; border-radius:4px; }
-  table { border-collapse:collapse; width:100%; margin:.8rem 0; font-size:.92rem; }
-  th, td { border:1px solid var(--line); padding:.4rem .55rem; text-align:left; vertical-align:top; }
+  body { background:var(--bg); color:var(--fg); font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; max-width:60rem; margin:2rem auto; padding:0 1rem; }
+  h1 { font-size:1.5rem; margin-bottom:.2rem; }
+  h2 { font-size:1.2rem; margin-top:1.8rem; border-bottom:1px solid var(--line); padding-bottom:.2rem; }
+  .meta { color:var(--muted); font-size:.88rem; }
+  .answer { background:var(--card); border-left:4px solid var(--accent); padding:.6rem 1rem; margin:1rem 0; border-radius:4px; }
+  .answer p { margin:.35rem 0; }
+  table { border-collapse:collapse; width:100%; margin:.7rem 0; font-size:.9rem; }
+  th, td { border:1px solid var(--line); padding:.35rem .5rem; text-align:left; vertical-align:top; }
   th { background:var(--card); }
   code { font:.86em ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--card); padding:.05rem .25rem; border-radius:3px; }
   a { color:var(--accent); }
   .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
-  .q { background:var(--card); border:1px solid var(--line); border-radius:4px; padding:.1rem 1rem .6rem; margin:1rem 0; }
-  ul { padding-left:1.3rem; }
+  ul { padding-left:1.3rem; margin:.4rem 0; }
+  .small { font-size:.85rem; color:var(--muted); }
 </style>
 </head>
 <body>
 
-<h1>beep and QUIC: what works, what does not, what to do</h1>
-<p class="meta">Bead mayor-xjy5o &middot; 2026-12-04 &middot; research only, no code changed &middot; all <code>file:line</code> cites are against <code>main</code> at <code>2a6ee8d</code> &middot; "front" = a Service load-balancer address</p>
+<h1>beep and QUIC</h1>
+<p class="meta">Bead mayor-xjy5o &middot; 2026-12-04 &middot; research only, no code changed &middot; "front" = a Service load-balancer address &middot; UNVERIFIED marks anything not confirmed against a primary source</p>
 
 <div class="answer">
-<strong>Answer.</strong> Today beep carries QUIC as plain UDP keyed on the 5-tuple, so a QUIC connection works for as long as its client address and port do not change and it stays active, and it loses its backend as soon as either changes. Migration to a new source <em>port</em> can survive for free if the Service sets <code>sessionAffinity: ClientIP</code>, because the client port then drops out of the backend hash; migration to a new source <em>IP</em>, or landing on a node whose local-endpoint set differs, cannot survive without CID routing. I recommend <strong>Option A plus C1</strong>: stay on 4-tuple pass-through, document the limits, and tell QUIC users to set <code>sessionAffinity: ClientIP</code>; do not build the QUIC-LB server_id path (B) until measurement shows migrating clients matter, since native migration is not a v1.0 blocker (operator, 2026-10-13). B needs three things outside beep's control or ownership (backend cooperation, a shared secret, a controller-owned server_id registry), and only Envoy can generate the CIDs today.
+<p><strong>1. Without a cooperating L7:</strong> QUIC survives as plain UDP on the 5-tuple, so it keeps its backend until the client's IP or port changes (a port-only change survives with <code>sessionAffinity: ClientIP</code>; an IP change or a different node does not).</p>
+<p><strong>2. With Envoy:</strong> Envoy can already emit QUIC-LB connection IDs by configuration alone (plaintext mode, no Envoy code change), but beep has nothing that reads them yet, so we would build the CID parser, a server-ID map and a controller registry on our side. Encrypted mode needs AES in the dataplane and is not practical on our 6.6 kernel floor.</p>
 </div>
 
-<h2>1. What beep does with QUIC today</h2>
-<p>beep has no QUIC code at all: grep for "quic" in <code>ebpf/</code> and <code>common/src</code> finds nothing, and the controller's only hit is the word "quick" in a comment (<code>controller/src/main.rs:266</code>). QUIC is handled as <code>IPPROTO_UDP</code>; the dataplane reads IP and UDP headers only and never touches the payload, so QUIC versions, 0-RTT and header protection are invisible to it (header parse: <code>ebpf/src/main.rs:989-1042</code>).</p>
-
+<h2>1. Without a cooperating L7</h2>
+<p>beep keys a UDP flow on client IP, client port, front IP, front port and protocol (<code>common/src/lib.rs:18</code>); the QUIC connection ID is never looked at. A new flow picks its backend by seeded hash, and the choice is pinned for that flow. With <code>sessionAffinity: ClientIP</code> the client port is hashed as 0 (<code>common/src/lib.rs:1160</code>). Pins live per node, and a node that has local endpoints hashes over only those, so two nodes can disagree (<code>common/src/lib.rs:1195-1205</code>). Idle UDP flows are evicted after 120-240 s by default.</p>
 <table>
-<tr><th style="width:22%">Aspect</th><th>Behaviour</th><th style="width:25%">Evidence</th></tr>
-<tr><td>Flow key</td><td>Client IP, client port, front IP, front port, proto (37 bytes) plus a 1-byte direction tag in <code>FLOW_TABLE</code>. No CID in the key.</td><td><code>common/src/lib.rs:18-25</code>, <code>:137-156</code></td></tr>
-<tr><td>Backend selection (new flow)</td><td>Seeded hash of client IP, client port, front, proto, reduced over the front's ready endpoints. With <code>ClientIP</code> affinity the port is hashed as 0. Node-local endpoints win: if the node has any, the hash reduces over only those.</td><td><code>common/src/lib.rs:1153-1166</code>, <code>:1195-1205</code>; call site <code>ebpf/src/main.rs:529-536</code></td></tr>
-<tr><td>Pin</td><td>The choice is written to <code>FWD_PENDING</code> (LRU, default 2048) on the first client packet. An existing pin always beats the hash, so later endpoint changes do not move a live flow.</td><td><code>ebpf/src/main.rs:313-314</code>, <code>:549-555</code>; <code>common/src/lib.rs:1243-1248</code></td></tr>
-<tr><td>Promotion</td><td>The first return packet promotes the pin into <code>FLOW_TABLE</code> (LRU, default 16384) and removes the pending copy. Unanswered flows never reach <code>FLOW_TABLE</code>.</td><td><code>ebpf/src/main.rs:367</code>, <code>:1696-1715</code></td></tr>
-<tr><td>Forward path</td><td>Client packet is Geneve-encapsulated from the ingress node to the backend's node with the pod address and target port in a Geneve option; the backend node DNATs to the pod, keeping the client's source IP.</td><td><code>ebpf/src/main.rs:947-960</code>; <code>:1250-1264</code></td></tr>
-<tr><td>Return path</td><td>Not direct server return. The pod's reply is matched by a <code>Reverse</code> row on the backend node, sent back over Geneve to the <em>ingress</em> node, un-DNATed to the front address, and redirected out the uplink the flow arrived on.</td><td><code>ebpf/src/main.rs:1976-2026</code>, <code>:1730-1769</code></td></tr>
-<tr><td>Idle timeout</td><td>UDP rows are swept by a parity scheme: any matching packet in either direction refreshes the row; a row untouched for 1-2 sweep intervals is deleted. Default interval 120 s, so a quiet QUIC flow is evicted after 120-240 s. There is no per-front or per-Service override; <code>timeoutSeconds</code> is ignored and the controller sets a status condition saying so.</td><td><code>controller/src/main.rs:195-204</code>, <code>:219</code>; <code>common/src/lib.rs:1369-1374</code>, <code>:1458-1460</code>; <code>controller/src/status.rs:85-126</code></td></tr>
-<tr><td>Eviction effect</td><td>After a row is swept or LRU-evicted the next client packet is a new flow: it re-hashes. Same hash input and an unchanged endpoint set give the same backend, otherwise a different one.</td><td><code>ebpf/src/main.rs:520-528</code></td></tr>
-<tr><td>Hash is cluster-wide</td><td>All controllers share one flow-hash seed through a Secret, so every node computes the same hash for the same input.</td><td><code>controller/src/seed.rs:1-5</code></td></tr>
-<tr><td>Checksums</td><td>Port and address rewrites update the UDP checksum incrementally, and skip it when the UDP checksum is 0.</td><td><code>ebpf/src/main.rs:2132-2153</code>, <code>:2239</code></td></tr>
+<tr><th>What the client does</th><th>Result</th><th>Why</th></tr>
+<tr><td>Stays on the same IP and port, same node</td><td class="ok">Works</td><td>Same 5-tuple, the pin holds.</td></tr>
+<tr><td>Idle longer than 120-240 s, then sends again</td><td class="warn">Usually lost</td><td>The pin was swept; the hash re-runs, and without ClientIP affinity the port is in it.</td></tr>
+<tr><td>NAT rebinding: same IP, new port</td><td><span class="ok">Works</span> with ClientIP affinity, <span class="bad">breaks</span> without</td><td>New 5-tuple means a new flow, but with affinity the hash input is unchanged and picks the same backend, provided the endpoint list did not change and the packet reaches the same node (or another node with the same endpoint set).</td></tr>
+<tr><td>Real migration: new client IP (Wi-Fi to cellular)</td><td class="bad">Breaks</td><td>The hash input changes, so the backend is re-rolled (wrong with probability (n-1)/n for n endpoints). The client moves to a new CID (RFC 9000 <a href="https://www.rfc-editor.org/rfc/rfc9000#section-9.5">&sect;9.5</a>), carried in encrypted NEW_CONNECTION_ID frames (<a href="https://www.rfc-editor.org/rfc/rfc9000#section-5.1.1">&sect;5.1.1</a>, <a href="https://www.rfc-editor.org/rfc/rfc9000#section-12.1">&sect;12.1</a>), so beep cannot learn them by snooping.</td></tr>
+<tr><td>Packets land on a different node (ECMP, anycast)</td><td class="bad">Usually breaks</td><td>Nothing replicates pins between nodes.</td></tr>
 </table>
+<p>RFC 9000 &sect;5.1 itself says a load balancer that routes on CID must agree an encoding with the server, so beep cannot do this alone.</p>
 
-<h3>What happens when the client address changes</h3>
-<table>
-<tr><th>Event</th><th>Same node</th><th>Different node</th></tr>
-<tr><td><strong>NAT rebinding</strong> (new source port, same IP)</td>
-  <td>Key changes, so it is a new flow. Without <code>ClientIP</code> affinity the port is in the hash, so the backend is effectively re-rolled and probably differs (<span class="bad">breaks</span>). With <code>ClientIP</code> affinity the hash input is unchanged, so the same slot is picked (<span class="ok">survives</span>) as long as the endpoint list is unchanged.</td>
-  <td>The new node has no pin. It hashes the same way, but slot indexes are per node (<code>common/src/lib.rs:273</code>: slots <code>0..local_count</code> are that node's own pods), so a node with local pods reduces over a different set (<span class="bad">usually breaks</span>); two nodes with no local pods agree (<span class="ok">survives</span> with affinity).</td></tr>
-<tr><td><strong>Client IP change</strong> (Wi-Fi to cellular)</td>
-  <td>The hash input changes; backend is a re-roll even with <code>ClientIP</code> affinity (<span class="bad">breaks</span> with probability (n-1)/n for n endpoints).</td>
-  <td>Same (<span class="bad">breaks</span>).</td></tr>
-</table>
-<p>A packet that lands on a backend with no state for that connection is answered, at best, with a QUIC stateless reset (<a href="https://www.rfc-editor.org/rfc/rfc9000.html#section-10.3">RFC 9000 &sect;10.3</a>), after which the client reconnects with a full handshake. This is graceful degradation, not an outage. The existing design doc says the same (<code>docs/design/quic-cid-keying.md:24-27</code>).</p>
+<h2>2. Cooperating with Envoy</h2>
+<p><strong>What Envoy offers, config only.</strong> Extension <code>envoy.quic.connection_id_generator.quic_lb</code> (<a href="https://github.com/envoyproxy/envoy/blob/main/api/envoy/extensions/quic/connection_id_generator/quic_lb/v3/quic_lb.proto">quic_lb.proto</a>). Fields: <code>server_id</code> (DataSource, so inline, file or env var; 1-18 bytes), <code>server_id_base64_encoded</code>, <code>expected_server_id_length</code>, <code>nonce_length_bytes</code> (4-16; server ID plus nonce at most 18), <code>encryption_parameters</code> (SDS GenericSecret with <code>encryption_key</code>, 16 bytes, and <code>configuration_version</code>, 0-6) and <code>unencrypted_mode</code>. Plaintext mode needs no key but the secret is still required; the proto says to use a dummy key. The proto calls plaintext "useful for testing or a simplified implementation of the downstream load balancer", says it leaks which server IDs exist and lets observers link CIDs, and "does not comply with the RFC". It is a normal config flag, not a build-time unsafe gate. Maturity: <a href="https://github.com/envoyproxy/envoy/blob/main/source/extensions/extensions_metadata.yaml">extensions_metadata.yaml</a> lists it <code>status: stable</code> (<code>security_posture: unknown</code>), and <a href="https://github.com/envoyproxy/envoy/pull/46275">PR #46275</a> removed work-in-progress status (2026-07-29) saying "used in production and interoperating correctly". It was added by <a href="https://github.com/envoyproxy/envoy/pull/38390">PR #38390</a> (merged 2025-03-10), so v1.34 is likely (release note not checked, UNVERIFIED).</p>
 
-<h2>2. What beep cannot do</h2>
-<table>
-<tr><th style="width:26%">Gap</th><th>Why (code or protocol)</th></tr>
-<tr><td>Migration to a new client IP on the same node</td><td>The key contains the client IP; nothing maps the new tuple back to the old connection. QUIC lets the client keep its CID across a path change (<a href="https://www.rfc-editor.org/rfc/rfc9000.html#section-9">RFC 9000 &sect;9</a>), but beep never reads the CID.</td></tr>
-<tr><td>Migration or reconnect landing on another node</td><td>Pins live in each node's own <code>FWD_PENDING</code>/<code>FLOW_TABLE</code> (<code>ebpf/src/main.rs:313</code>, <code>:367</code>); nothing replicates them. Only the shared hash seed lets two nodes agree, and node-local preference breaks that agreement (<code>common/src/lib.rs:1195-1205</code>). Anycast or ECMP can send a client to any node.</td></tr>
-<tr><td>CID-based routing</td><td>No CID parser exists. A non-terminating dataplane cannot mint CIDs, since the receiving endpoint chooses them (<a href="https://www.rfc-editor.org/rfc/rfc9000.html#section-7.2">RFC 9000 &sect;7.2</a>); it can only decode ones the backend encodes (<a href="https://datatracker.ietf.org/doc/draft-ietf-quic-load-balancers/">QUIC-LB draft</a>). Short headers carry no CID length (<a href="https://www.rfc-editor.org/rfc/rfc9000.html#section-17.3.1">&sect;17.3.1</a>), so decoding needs a configured fixed length.</td></tr>
-<tr><td>Long quiet periods</td><td>UDP rows die after 120-240 s idle by default (see table above), with no per-Service knob. A QUIC connection with a long idle timeout and no keep-alive loses its pin, then re-hashes. It survives only if the hash still yields the same backend. This is a UDP limit in general, not QUIC specific.</td></tr>
-<tr><td>Oversized datagrams</td><td>The design doc budgets Geneve overhead as inner L3 &le; underlay MTU &minus; 74 (v4 underlay) (<code>docs/design/ebpf-lb-dataplane.md:240-246</code>). A QUIC client probing for a full 1500-byte path MTU would exceed that. I found no ICMP handling and no IP-fragment handling in <code>ebpf/src/main.rs</code> (grep for icmp, fragment, frag: no hits); what the kernel does with the oversized packet was not tested. See "Not verified".</td></tr>
-<tr><td>IPv4 with options</td><td>Header length other than 5 is passed through unprocessed at every hook (<code>ebpf/src/main.rs:999</code>, <code>:1242</code>, <code>:1654</code>, <code>:1943</code>). Rare for QUIC.</td></tr>
-<tr><td>0-RTT</td><td>Not a gap. beep never reads payload, so 0-RTT data rides the same 5-tuple pin as any packet. Replay protection stays a backend concern.</td></tr>
-</table>
+<p><strong>QUIC-LB format</strong> (<a href="https://datatracker.ietf.org/doc/draft-ietf-quic-load-balancers/">draft-ietf-quic-load-balancers-22</a>, still a draft, Standards Track): first octet = 3 config-rotation bits (0b111 reserved) plus a 5-bit length field, then server ID, then nonce (nonce at least 4 bytes, total at most 19). No key: server ID sits in the clear at byte 1, so a load balancer needs only the server-ID length (&sect;5.5). With a key: AES-128-ECB, one pass when server ID plus nonce is exactly 16 bytes, else a four-pass Feistel network (&sect;5.4); the load balancer needs the 16-byte key, the lengths and the per-rotation-bit config.</p>
 
-<h2>3. Missing parts, per gap</h2>
-<table>
-<tr><th style="width:18%">To close</th><th>What must exist</th><th style="width:20%">Owner</th></tr>
-<tr><td>Cross-node CID routing (server_id)</td>
-  <td><strong>Dataplane:</strong> short/long-header DCID parser at ingress, a <code>SERVER_IDS</code> map, fallback to hash for Initial and undecodable packets, stable server_ids independent of slot index. Encrypted CIDs also need AES in tc eBPF (kernel kfunc support unverified). <br>
-      <strong>Controller:</strong> assign a persistent server_id per endpoint and program <code>SERVER_IDS</code> on every node, as it does today for <code>FRONT_ENDPOINTS</code>. <br>
-      <strong>CRD/API:</strong> none exists. The controller only watches Services and EndpointSlices (grep for CustomResource in <code>controller/src</code>: no hits), so a new CRD, ConfigMap or annotation convention is net new. <br>
-      <strong>Backend cooperation:</strong> each QUIC backend must emit QUIC-LB CIDs with that server_id. Envoy can (<a href="https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/quic/connection_id_generator/quic_lb/v3/quic_lb.proto">quic_lb.proto</a>), but its server_id is static config (inline, file or env var) and no Envoy or Gateway API resource publishes the mapping (bead note, 2026-09-07). <br>
-      <strong>Key distribution and rotation:</strong> the encrypted variants need one key shared by all nodes and all backends, rotated in lockstep, with the draft leaving distribution out of scope. The plaintext variant needs none.</td>
-  <td>beep: dataplane, controller, CRD. Cluster operator or backend team: injecting ids into pods and enabling QUIC-LB. Upstream: nothing in Envoy to wait for.</td></tr>
-<tr><td>Same-node migration, new client IP</td>
-  <td>Dataplane parser as above plus a CID-to-backend map learned from backend replies (the ADR rejects this as per-CID state that cannot cross nodes: <code>docs/design/quic-cid-keying.md:37-41</code>). Needs no backend cooperation.</td>
-  <td>beep only</td></tr>
-<tr><td>Port-only rebinding</td>
-  <td>Nothing to build. The Service sets <code>sessionAffinity: ClientIP</code>, which the controller already reads (<code>controller/src/reconcile.rs:230-236</code>) and the dataplane honours (<code>common/src/lib.rs:1160</code>). Needs documentation, and ideally a docs note that <code>timeoutSeconds</code> is ignored.</td>
-  <td>beep docs; Service author</td></tr>
-<tr><td>Idle timeout for long-lived QUIC</td>
-  <td>A per-front or per-protocol UDP sweep interval. Today only a global interval exists (<code>controller/src/main.rs:195-204</code>). Not required for migration.</td>
-  <td>beep controller</td></tr>
-<tr><td>MTU headroom</td>
-  <td>A documented minimum underlay MTU, or a verified ICMP behaviour, so QUIC's path MTU discovery settles correctly.</td>
-  <td>beep docs; cluster operator</td></tr>
-</table>
-
-<h2>4. Options</h2>
-<table>
-<tr><th>Option</th><th>Cost (my estimate)</th><th>Risk</th><th>What it buys</th><th>Outside dependency</th></tr>
-<tr><td><strong>A.</strong> Stay on 4-tuple pass-through, document limits</td><td>Docs only</td><td>Low. Migrating clients get a reset and a fresh handshake.</td><td>Every non-migrating QUIC flow works today.</td><td>None</td></tr>
-<tr><td><strong>C1.</strong> A plus <code>sessionAffinity: ClientIP</code> on QUIC fronts (recommended)</td><td>Docs plus a Service setting; zero code</td><td>Low. Skews load toward clients behind one NAT. Pins are lost on endpoint-set changes only when no row exists.</td><td>Same-IP port rebinding survives on the same node; on other nodes only when the endpoint sets agree (see section 1 table).</td><td>None</td></tr>
-<tr><td><strong>C2.</strong> Node-local CID-to-backend map</td><td>Medium: DCID parser, learn-on-return path, new map, verifier headroom</td><td>Medium. Per-CID entries compete with <code>FLOW_TABLE</code> (16384); backends need no change.</td><td>Same-node IP-change migration only. The ADR calls this dominated.</td><td>None</td></tr>
-<tr><td><strong>B.</strong> QUIC-LB server_id in CID (<code>docs/design/quic-cid-keying.md</code>)</td><td>Large: parser, <code>SERVER_IDS</code>, controller assignment and distribution, injection tooling, optional crypto</td><td>High. Verifier pressure on an already large program (the design doc itself flags this); crypto kfunc availability unverified; decode secret rotation.</td><td>Migration and cross-node reconnect, stateless, on every node.</td><td>Backends must generate QUIC-LB CIDs (only Envoy today); someone must inject ids; ECMP spread must actually matter.</td></tr>
-</table>
-
-<p><strong>Recommendation: A + C1 now; B deferred behind data.</strong> The operator has ruled migration is not a v1.0 blocker. B is the only option that fixes cross-node landing, but it needs a subsystem beep would own (assign, publish, inject) plus backend cooperation, while A and C1 cost nothing and already cover NAT rebinding on a single node. Collect the three data items in the ADR first (fraction of clients that migrate or re-land, whether any in-scope backend emits QUIC-LB CIDs, kernel crypto support) before committing to B. C2 is not worth building: it pays the parser cost of B for a fraction of the benefit.</p>
-
-<h2>5. The ADR's four open questions</h2>
-<p>ADR: <code>docs/decisions/quic-cid-keying.md</code>, status Proposed. Per the operator's rule, each question has the data needed and a suggested answer.</p>
-
-<div class="q">
-<h3>Q1. Do clients land on different nodes (ECMP/anycast), or does upstream pin a client to one node?</h3>
-<p><strong>Data needed:</strong> how front addresses are advertised (BGP/ECMP, cloud NLB, a single VIP-holder); the upstream hash fields (5-tuple vs source IP); and whether real clients migrate at all (server-side QUIC metrics from a backend, e.g. path-validation counts).</p>
-<p><strong>Suggested answer:</strong> treat as unknown and measure. If upstream hashes on source IP only, cross-node landing is rare for NAT rebinding and C1 suffices. If it hashes the 5-tuple, a port change moves the client to another node, which is exactly the case C1 cannot fully cover when nodes hold local endpoints.</p>
-</div>
-
-<div class="q">
-<h3>Q2. Does beep own server_id assignment (CRD or ConfigMap plus injection into backends), or is QUIC migration out of scope?</h3>
-<p><strong>Data needed:</strong> which backends carry QUIC traffic in scope and whether they can emit QUIC-LB CIDs. From the survey, Envoy is the only mainstream proxy that can; nginx, HAProxy and Traefik terminate QUIC with no external routable-CID scheme (bead mayor-g3lag notes; the g3lag findings file is not in this repository's git history, so I could not re-check it).</p>
-<p><strong>Suggested answer:</strong> out of scope for now. Owning assignment means a new CRD, controller logic and an injection path into pods beep does not control, for a feature that is off the v1.0 critical path. Revisit if a concrete Envoy-fronted workload asks for it.</p>
-</div>
-
-<div class="q">
-<h3>Q3. Is a plaintext server_id in the CID acceptable (no shared secret)?</h3>
-<p><strong>Data needed:</strong> the threat model for the fronted workloads, since the plaintext variant exposes the server_id on the wire and lets an on-path observer link one client's CIDs across a migration (the privacy property RFC 9000 &sect;5.1 asks CIDs to preserve; see also the draft's own security section). Also whether tc eBPF on the target kernels can run AES (unverified).</p>
-<p><strong>Suggested answer:</strong> yes, if B is ever built. It removes lockstep key rotation and the crypto-kfunc dependency, and the leak is of a backend id, not user data. Decide per workload, not globally.</p>
-</div>
-
-<div class="q">
-<h3>Q4. May <code>FlowKey</code> stay unchanged, with <code>SERVER_IDS</code> as a new map only?</h3>
-<p><strong>Data needed:</strong> none beyond the layout. The key is a fixed 37-byte array plus the 1-byte direction tag, shared with the loader through <code>beep-common</code> (<code>common/src/lib.rs:18-25</code>), so changing it is a map-layout break for the loader too.</p>
-<p><strong>Suggested answer:</strong> yes. The server_id route resolves the backend before or instead of the tuple, and the pin can still be written under the tuple afterwards (design doc, <code>quic-cid-keying.md:72-75</code>), so the existing key never needs a CID field.</p>
-</div>
-
-<h2>Not verified</h2>
+<p><strong>What beep plus the controller would build</strong> (none of it exists today):</p>
 <ul>
-<li><strong>GSO/GRO.</strong> I found no GSO/GRO handling in <code>ebpf/src/main.rs</code> and did not test how a coalesced UDP super-packet (UDP_GRO, UDP_SEGMENT) behaves at the tc hooks or after Geneve encap. Marked a possible risk, not a confirmed gap.</li>
-<li><strong>Oversized and fragmented packets.</strong> No ICMP or fragment handling found in the source; actual runtime behaviour at the 74-byte Geneve overhead boundary untested.</li>
-<li><strong>g3lag findings file.</strong> The bead cites <code>ai/findings/2026-09-06-mayor-g3lag-quic-cid-conntrack-keying.md</code> at commit <code>78c738bf</code>; that commit is not in this repository's object store and no git-history entry matches. I used the g3lag and mayor-xjy5o bead notes instead.</li>
-<li><strong>Stale doc.</strong> <code>docs/decisions/servicelb-flow-admission-affinity.md:20</code> still says <code>FWD_MAIN</code> has a separate 4096-entry QUIC size; the code has no QUIC-specific table or size (<code>ebpf/src/main.rs:313</code>, <code>:367</code>). Not fixed here (research only).</li>
-<li><strong>Effort sizes</strong> in section 4 are my estimates, not measured. The Envoy facts come from the bead research note; I confirmed only that the quic_lb.proto URL resolves.</li>
-<li><strong>Typical client behaviour</strong> (how often real clients migrate, QUIC idle timeouts in practice) is not measured here; Q1 asks for that data.</li>
+<li>Controller: assign a server ID per backend pod, inject it into Envoy (env var or file) and publish a server-ID to endpoint map. Config rotation and ID reuse need a registry.</li>
+<li>Dataplane: for non-Initial QUIC packets, parse the CID at the agreed length, look up the server ID and pin or route to that endpoint; Initial and 0-RTT packets still use the 4-tuple hash, because the DCID is client-chosen. This is the same shape as Katran, which reads a host ID from the CID of non-Initial packets and falls back to the client hash for Initial/0-RTT (<a href="https://github.com/facebookincubator/katran/blob/main/katran/lib/bpf/pckt_parsing.h"><code>pckt_parsing.h</code> <code>parse_quic</code></a>). Katran's IDs are mvfst's own host-ID encoding (<a href="https://github.com/facebook/mvfst/blob/main/quic/codec/DefaultConnectionIdAlgo.cpp"><code>DefaultConnectionIdAlgo.cpp</code></a>), i.e. also server cooperation, and unencrypted.</li>
 </ul>
 
-<h2>Sources</h2>
-<ul>
-<li><a href="https://www.rfc-editor.org/rfc/rfc9000.html">RFC 9000</a>: &sect;5.1 (CID privacy), &sect;7.2 (receiver-chosen CIDs), &sect;9 (migration), &sect;10.3 (stateless reset), &sect;17.3.1 (short header has no CID length).</li>
-<li><a href="https://datatracker.ietf.org/doc/draft-ietf-quic-load-balancers/">draft-ietf-quic-load-balancers</a> (QUIC-LB): server_id encoding, plaintext and encrypted CIDs; parameter distribution out of scope.</li>
-<li><a href="https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/quic/connection_id_generator/quic_lb/v3/quic_lb.proto">Envoy quic_lb.proto</a>: server_id is a static <code>DataSource</code> (inline, file, env).</li>
-<li>In repo: <code>docs/design/quic-cid-keying.md</code>, <code>docs/decisions/quic-cid-keying.md</code> (PR #174), <code>docs/design/ebpf-lb-dataplane.md:147-156</code>; beads mayor-xjy5o, mayor-g3lag, beep-5ug (closed, removed unused <code>QuicDcidKey</code>), mayor-88n36 (L7-proxy RSS measurement gate, unrelated to the QUIC decision unless an L7 tier is prototyped).</li>
-</ul>
+<p><strong>Plaintext vs encrypted.</strong> Plaintext is the practical path: reading a few bytes needs no crypto. Encrypted needs AES-ECB in the TC program. The kernel's <code>bpf_crypto_encrypt/decrypt</code> kfuncs are registered for TC (<code>SCHED_CLS</code>) and XDP, but the context-create kfunc is sleepable and registered only for <code>BPF_PROG_TYPE_SYSCALL</code>, so the loader must create the context and hand it to the TC program through a map (<a href="https://github.com/torvalds/linux/blob/master/kernel/bpf/crypto.c"><code>kernel/bpf/crypto.c</code></a>). The file exists in v6.10 and not in <a href="https://github.com/torvalds/linux/blob/v6.9/kernel/bpf/crypto.c">v6.9</a>, so:</p>
+<table>
+<tr><th>Kernel</th><th>AES in TC eBPF</th></tr>
+<tr><td>6.6 to 6.9 (our floor, <code>bd recall supported-platforms-2026-10-16</code>)</td><td class="bad">No kfuncs. Hand-written AES with four passes per packet in BPF is not something we know to be done or sized (UNVERIFIED); treat as impractical.</td></tr>
+<tr><td>6.10 and later</td><td class="warn">Possible via the kfuncs. Not tried: UNVERIFIED that <code>ecb(aes)</code> is built in on target distros, and the four-pass case needs several calls per packet.</td></tr>
+</table>
+
+<p><strong>Verdict: config-only, feasible, in plaintext mode.</strong> Envoy needs no code change; beep needs new work. Encrypted mode is config-only on Envoy's side but impractical for beep on 6.6. Unencrypted CIDs make a client's CIDs linkable by observers, which weakens QUIC's migration privacy (RFC 9000 &sect;9.5).</p>
+
+<h2>Other L7s</h2>
+<table>
+<tr><th>L7</th><th>QUIC-LB CID generation</th><th>Source</th></tr>
+<tr><td>Envoy</td><td class="ok">Yes</td><td>Above.</td></tr>
+<tr><td>nginx</td><td class="bad">No</td><td>Only an open request to adopt it: <a href="https://github.com/nginx/nginx/issues/1803">nginx#1803</a>.</td></tr>
+<tr><td>HAProxy</td><td class="warn">No evidence</td><td>No mention in <code>doc/configuration.txt</code> on master (searched, absence only; UNVERIFIED).</td></tr>
+<tr><td>Caddy</td><td class="warn">No evidence</td><td>No issue or doc found; quic-go has a custom CID generator hook (<a href="https://github.com/quic-go/quic-go/pull/3452">quic-go#3452</a>), not QUIC-LB (UNVERIFIED).</td></tr>
+<tr><td>Traefik</td><td class="warn">Not yet</td><td>Open PR adds it behind an env var for AWS NLB: <a href="https://github.com/traefik/traefik/pull/14287">traefik#14287</a>. It mirrors Envoy's unencrypted output, which shows plaintext QUIC-LB is what an existing LB consumes.</td></tr>
+</table>
+<p class="small">Other eBPF LBs: Katran routes on CID as above. No CID routing found in Cilium's <code>bpf/bpf_lxc.c</code> or its issue search (UNVERIFIED beyond that).</p>
+
+<h2>Recommendation</h2>
+<p>Ship QUIC as is and tell users to set <code>sessionAffinity: ClientIP</code>, which covers NAT rebinding on a stable node. Treat real migration as a later feature, built only if measurement shows migrating clients matter: Envoy plaintext QUIC-LB plus a beep CID parser, server-ID map and controller registry, with Envoy as the only L7 that works without code changes today. Do not plan encrypted-CID decoding until the kernel floor reaches 6.10.</p>
 
 </body>
 </html>
