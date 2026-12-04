@@ -24,6 +24,7 @@ use crate::reconcile::{
     self, DesiredEntries, Endpoint, EndpointPolicy, EndpointSliceView, NodeContext, Protocol,
     ServicePort, ServiceView,
 };
+use crate::status::Notice;
 
 /// Namespace+name identity for a Service and the EndpointSlices that back
 /// it. An `EndpointSlice` references its owning Service by name only (the
@@ -73,6 +74,8 @@ struct RawService {
     ip_families: Vec<Family>,
     policy: EndpointPolicy,
     client_ip_affinity: bool,
+    /// `port/PROTOCOL` of every port beep cannot front (SCTP).
+    unsupported_ports: Vec<String>,
 }
 
 impl RawService {
@@ -112,6 +115,8 @@ struct RawEndpointSlice {
 /// by `apply_*_event`, then turned into dataplane map entries by `desired`.
 #[derive(Default)]
 pub struct WatchState {
+    /// This node's name, the reporter of Service Events.
+    pub node_name: String,
     services: HashMap<ServiceKey, RawService>,
     // Keyed on (owning Service, this EndpointSlice's own object name): a
     // Service can be sharded across more than one EndpointSlice, and each
@@ -243,6 +248,18 @@ fn parse_service(obj: &Value) -> Option<RawService> {
     if obj["spec"]["type"].as_str()? != "LoadBalancer" {
         return None;
     }
+    let unsupported_ports = obj["spec"]["ports"]
+        .as_array()?
+        .iter()
+        .filter(|p| parse_protocol(p["protocol"].as_str()).is_none())
+        .map(|p| {
+            format!(
+                "{}/{}",
+                p["port"],
+                p["protocol"].as_str().unwrap_or("unknown")
+            )
+        })
+        .collect();
     let ports = obj["spec"]["ports"]
         .as_array()?
         .iter()
@@ -276,6 +293,7 @@ fn parse_service(obj: &Value) -> Option<RawService> {
         ip_families,
         policy,
         client_ip_affinity: reconcile::client_ip_affinity(obj["spec"]["sessionAffinity"].as_str()),
+        unsupported_ports,
     })
 }
 
@@ -461,10 +479,9 @@ pub fn stale_ingress_key(event: &Value) -> Option<ServiceKey> {
     let has_ingress = obj["status"]["loadBalancer"]["ingress"]
         .as_array()
         .is_some_and(|ingress| !ingress.is_empty());
-    let has_condition = obj["status"]["conditions"].as_array().is_some_and(|cs| {
-        cs.iter()
-            .any(|c| c["type"].as_str() == Some(crate::status::AFFINITY_CONDITION_TYPE))
-    });
+    let has_condition = obj["status"]["conditions"]
+        .as_array()
+        .is_some_and(|cs| cs.iter().any(crate::status::is_ours));
     (service_type != "LoadBalancer" && (has_ingress || has_condition))
         .then(|| service_key(obj))
         .flatten()
@@ -487,6 +504,13 @@ pub fn stale_ingress_keys(items: &[Value]) -> Vec<ServiceKey> {
 }
 
 impl WatchState {
+    pub fn for_node(node_name: String) -> Self {
+        Self {
+            node_name,
+            ..Self::default()
+        }
+    }
+
     /// Returns the event's `ServiceKey` when it left the Service tracked as
     /// `type=LoadBalancer` (a fresh ADDED/MODIFIED), or `None` for a delete,
     /// a type change away from LoadBalancer, or an event this state doesn't
@@ -625,6 +649,44 @@ impl WatchState {
             .collect()
     }
 
+    /// The Service-spec content beep drops for `key`: SCTP ports and
+    /// endpoints without a `nodeName` (selector-less external backends). One
+    /// condition, empty when nothing is dropped. Identical on every node.
+    pub fn notices(&self, key: &ServiceKey) -> Vec<Notice> {
+        let Some(svc) = self.services.get(key) else {
+            return Vec::new();
+        };
+        let mut parts = Vec::new();
+        if !svc.unsupported_ports.is_empty() {
+            parts.push(format!(
+                "port(s) {} use a protocol beep does not support (only TCP and UDP) and are not fronted",
+                svc.unsupported_ports.join(", ")
+            ));
+        }
+        let nodeless = self
+            .slices
+            .get(key)
+            .into_iter()
+            .flat_map(|slices| slices.values())
+            .flat_map(|slice| slice.endpoints.iter())
+            .filter(|e| e.node_name.is_none())
+            .count();
+        if nodeless > 0 {
+            parts.push(format!(
+                "{nodeless} endpoint(s) have no nodeName (selector-less or external backends) \
+                 and are not load balanced"
+            ));
+        }
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        vec![Notice {
+            type_: crate::status::UNSUPPORTED_CONDITION_TYPE,
+            reason: "UnsupportedSpec",
+            message: parts.join("; "),
+        }]
+    }
+
     /// Whether this node may publish `status.loadBalancer.ingress` yet: only
     /// once the Service, EndpointSlice and Node LISTs have all completed.
     /// Before that `desired` programs no front (`fronts_known` is false), so an
@@ -671,6 +733,7 @@ impl WatchState {
         let obj = &event["object"];
         let (owner, slice_name) = (owning_service_key(obj)?, metadata_name(obj)?);
         let local_policy = self.is_local_policy(&owner);
+        let notices_before = self.notices(&owner);
         match kind {
             EventKind::Delete => {
                 if let Some(slices) = self.slices.get_mut(&owner) {
@@ -684,7 +747,7 @@ impl WatchState {
                     .insert(slice_name, parse_endpoint_slice(obj));
             }
         }
-        local_policy.then_some(owner)
+        (local_policy || self.notices(&owner) != notices_before).then_some(owner)
     }
 
     pub fn apply_node_event(&mut self, event: &Value) {
@@ -4573,5 +4636,62 @@ mod tests {
                 name: "old".into()
             }]
         );
+    }
+
+    fn svc_a() -> ServiceKey {
+        ServiceKey {
+            namespace: "default".into(),
+            name: "svc-a".into(),
+        }
+    }
+
+    // An SCTP port is not fronted; without a notice the user sees a Service
+    // with an ingress address that never answers on that port.
+    #[test]
+    fn sctp_port_is_reported_instead_of_silently_dropped() {
+        let mut obj = svc_obj("svc-a");
+        obj["spec"]["ports"] = serde_json::json!([
+            {"port": 80, "protocol": "TCP"},
+            {"port": 9999, "protocol": "SCTP"},
+        ]);
+        let mut state = WatchState::default();
+        state.replace_services(&[obj]).unwrap();
+        let notices = state.notices(&svc_a());
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].type_, crate::status::UNSUPPORTED_CONDITION_TYPE);
+        assert!(
+            notices[0].message.contains("9999/SCTP") && !notices[0].message.contains("80/TCP"),
+            "only the dropped port is named: {}",
+            notices[0].message
+        );
+    }
+
+    // Selector-less (external) backends carry no nodeName and are dropped
+    // from the dataplane; the Service must say so, and the slice event that
+    // introduces them must trigger a republish of the condition.
+    #[test]
+    fn selector_less_endpoints_are_reported_and_trigger_a_republish() {
+        let mut state = WatchState::default();
+        state.replace_services(&[svc_obj("svc-a")]).unwrap();
+        assert!(state.notices(&svc_a()).is_empty());
+        let mut slice = slice_obj("s1", &[]);
+        slice["endpoints"] = serde_json::json!([{"addresses": ["192.0.2.7"]}]);
+        let republish = state.apply_endpoint_slice_event(&added(&slice));
+        assert_eq!(
+            republish,
+            Some(svc_a()),
+            "the condition changed, so the Service's status must be rewritten"
+        );
+        let notices = state.notices(&svc_a());
+        assert!(notices[0]
+            .message
+            .contains("1 endpoint(s) have no nodeName"));
+        slice["endpoints"] = serde_json::json!([]);
+        assert_eq!(
+            state.apply_endpoint_slice_event(&added(&slice)),
+            Some(svc_a()),
+            "removing them must clear the condition"
+        );
+        assert!(state.notices(&svc_a()).is_empty());
     }
 }

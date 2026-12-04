@@ -34,7 +34,7 @@ use beep_controller::{
     },
     reconcile::{DesiredEntries, IpCidr, Ipv4Cidr, Ipv6Cidr, NodeContext, PodCidrs},
     seed::{converge_seed, load_or_create_seed, read_config_parity, write_config_parity},
-    status::{ensure_node_ingress, update_ingress, ServiceGone},
+    status::{ensure_node_ingress, update_ingress, ConditionSync, Notice, ServiceGone},
     watch::{
         deleted_service_key, run_list_watch, stale_ingress_key, stale_ingress_keys, ServiceKey,
         WatchState,
@@ -638,18 +638,24 @@ fn publish_ingress(
     key: ServiceKey,
     own_ips: Vec<IpAddr>,
     desired_ips: Vec<IpAddr>,
+    conditions: (Vec<Notice>, String),
     clear: bool,
 ) {
     let client = Arc::clone(client);
     let pending = Arc::clone(pending);
     tokio::spawn(async move {
+        let (notices, node_name) = conditions;
         let result = ensure_node_ingress(
             &client,
             &key.namespace,
             &key.name,
             &own_ips,
             &desired_ips,
-            !clear,
+            ConditionSync {
+                fronted: !clear,
+                notices: &notices,
+                node: &node_name,
+            },
         )
         .await;
         if let Err(e) = &result {
@@ -682,7 +688,7 @@ fn publish_ingress_for(
     node: &NodeContext,
     key: ServiceKey,
 ) {
-    let (own_ips, desired_ips) = {
+    let (own_ips, desired_ips, conditions) = {
         let state = state.lock().unwrap();
         if !state.ingress_decidable() {
             return;
@@ -690,9 +696,18 @@ fn publish_ingress_for(
         (
             state.own_node_ips(node.node_ip),
             state.ips_to_publish(&key, node.node_ip),
+            (state.notices(&key), state.node_name.clone()),
         )
     };
-    publish_ingress(client, pending, key, own_ips, desired_ips, false);
+    publish_ingress(
+        client,
+        pending,
+        key,
+        own_ips,
+        desired_ips,
+        conditions,
+        false,
+    );
 }
 
 /// Withdraws this node's own entries from `key`'s ingress: a Service that left
@@ -709,7 +724,15 @@ fn clear_ingress_for(
         pending.lock().unwrap().defer_clear(&key);
         return;
     };
-    publish_ingress(client, pending, key, own_ips, Vec::new(), true);
+    publish_ingress(
+        client,
+        pending,
+        key,
+        own_ips,
+        Vec::new(),
+        (Vec::new(), String::new()),
+        true,
+    );
 }
 
 /// The addresses a clear must withdraw, or `None` while they are not yet
@@ -1285,17 +1308,17 @@ async fn main() -> anyhow::Result<()> {
             .expect("clap requires --node-ip unless --node-prep, which already returned above"),
         pod_cidr: PodCidrs::new(args.pod_cidr).map_err(anyhow::Error::msg)?,
     };
-    let state = Arc::new(Mutex::new(WatchState::default()));
+    let node_name = args
+        .node_name
+        .clone()
+        .expect("clap requires --node-name unless --node-prep, which already returned above");
+    let state = Arc::new(Mutex::new(WatchState::for_node(node_name.clone())));
     let maps = Arc::new(Mutex::new(
         PinnedMaps::open(&args.pin_dir).context("opening pinned dataplane maps")?,
     ));
 
     eprintln!("all 3 hooks attached; watching Service/EndpointSlice/Node");
 
-    let node_name = args
-        .node_name
-        .clone()
-        .expect("clap requires --node-name unless --node-prep, which already returned above");
     let (events, events_rx) = NodeEvents::new(&node_name);
     let controller = async {
         let (watches, seed, lease, prune, sweep, poster) = tokio::join!(

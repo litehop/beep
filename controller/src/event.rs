@@ -134,6 +134,40 @@ pub fn restore_failed_events(
     out
 }
 
+/// A Warning on a Service, in the Service's own namespace.
+pub fn service_warning_event(
+    service: (&str, &str, Option<&str>),
+    node: &str,
+    reason: &str,
+    message: &str,
+    now: &str,
+) -> (String, Value) {
+    let (namespace, name, uid) = service;
+    let mut involved = json!({
+        "apiVersion": "v1", "kind": "Service", "name": name, "namespace": namespace,
+    });
+    if let Some(uid) = uid {
+        involved["uid"] = json!(uid);
+    }
+    let kind = EventKind {
+        name_prefix: "beep-service-",
+        reason,
+        type_: "Warning",
+    };
+    (
+        namespace.to_owned(),
+        event(namespace, involved, node, message, now, &kind),
+    )
+}
+
+/// Posts Service Warnings; failures are logged and swallowed.
+pub async fn post_service_warnings(client: &HyperApiClient, events: Vec<(String, Value)>) {
+    post_all(events, POST_DEADLINE, |path, body| async move {
+        client.request(Method::POST, &path, Some(body)).await
+    })
+    .await;
+}
+
 /// Posts the Events for `err` if it is a restore failure; any other error is
 /// not this module's to report. Failures are logged and swallowed.
 pub async fn report_restore_failure(

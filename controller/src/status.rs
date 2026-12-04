@@ -82,8 +82,24 @@ pub fn merged_ingress(
     changed.then_some(merged)
 }
 
+/// Prefix of every `status.conditions` type this controller owns; entries of
+/// that prefix absent from the wanted set are removed.
+const CONDITION_PREFIX: &str = "beep.litehop.io/";
+
 /// `status.conditions` type reporting that `timeoutSeconds` is ignored.
 pub const AFFINITY_CONDITION_TYPE: &str = "beep.litehop.io/SessionAffinityTimeoutIgnored";
+
+/// `status.conditions` type reporting Service spec content beep drops.
+pub const UNSUPPORTED_CONDITION_TYPE: &str = "beep.litehop.io/UnsupportedSpecIgnored";
+
+/// One condition beep wants set on a Service. It also becomes a Warning Event
+/// when it first appears or its message changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub type_: &'static str,
+    pub reason: &'static str,
+    pub message: String,
+}
 
 /// The apiserver's default `sessionAffinityConfig.clientIP.timeoutSeconds`,
 /// filled into every ClientIP Service, so it carries no user intent.
@@ -100,51 +116,100 @@ fn affinity_timeout_ignored(obj: &Value) -> Option<i64> {
         .filter(|t| *t != DEFAULT_CLIENT_IP_TIMEOUT_SECONDS)
 }
 
+fn affinity_notice(obj: &Value) -> Option<Notice> {
+    let timeout = affinity_timeout_ignored(obj)?;
+    Some(Notice {
+        type_: AFFINITY_CONDITION_TYPE,
+        reason: "TimeoutSecondsNotSupported",
+        message: format!(
+            "beep pins a client IP to one endpoint with no idle timeout; \
+             sessionAffinityConfig.clientIP.timeoutSeconds={timeout} is ignored"
+        ),
+    })
+}
+
+pub fn is_ours(c: &Value) -> bool {
+    c["type"]
+        .as_str()
+        .is_some_and(|t| t.starts_with(CONDITION_PREFIX))
+}
+
 /// The corrected `status.conditions` list, or `None` if already correct.
 /// The merge patch replaces the whole list, so every entry of another writer
-/// is carried over. The condition is present only while `fronted` (this node
-/// fronts the Service) and the Service sets a non-default ClientIP
-/// `timeoutSeconds`. `lastTransitionTime` moves only when the entry appears.
-pub fn merged_conditions(obj: &Value, fronted: bool, now: &str) -> Option<Vec<Value>> {
+/// is carried over in place. Owned conditions are present only while
+/// `fronted` (this node fronts the Service): the affinity one when the
+/// Service sets a non-default ClientIP `timeoutSeconds`, plus every `notices`
+/// entry. `lastTransitionTime` moves only when an entry appears.
+pub fn merged_conditions(
+    obj: &Value,
+    fronted: bool,
+    notices: &[Notice],
+    now: &str,
+) -> Option<Vec<Value>> {
     let existing = obj["status"]["conditions"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let is_ours = |c: &Value| c["type"].as_str() == Some(AFFINITY_CONDITION_TYPE);
-    let current = existing.iter().find(|c| is_ours(c));
-    let timeout = fronted.then(|| affinity_timeout_ignored(obj)).flatten();
-
-    let Some(timeout) = timeout else {
-        return current.map(|_| existing.iter().filter(|c| !is_ours(c)).cloned().collect());
+    let wanted: Vec<Notice> = if fronted {
+        affinity_notice(obj)
+            .into_iter()
+            .chain(notices.iter().cloned())
+            .collect()
+    } else {
+        Vec::new()
     };
-    let wanted = json!({
-        "type": AFFINITY_CONDITION_TYPE,
-        "status": "True",
-        "reason": "TimeoutSecondsNotSupported",
-        "message": format!(
-            "beep pins a client IP to one endpoint with no idle timeout; \
-             sessionAffinityConfig.clientIP.timeoutSeconds={timeout} is ignored"
-        ),
-        "observedGeneration": obj["metadata"]["generation"],
-        "lastTransitionTime": current
-            .map_or(json!(now), |c| c["lastTransitionTime"].clone()),
-    });
-    match current {
-        Some(c) if *c == wanted => None,
-        Some(_) => Some(
-            existing
+    let entry = |n: &Notice| {
+        let current = existing
+            .iter()
+            .find(|c| c["type"].as_str() == Some(n.type_));
+        json!({
+            "type": n.type_,
+            "status": "True",
+            "reason": n.reason,
+            "message": n.message,
+            "observedGeneration": obj["metadata"]["generation"],
+            "lastTransitionTime": current
+                .map_or(json!(now), |c| c["lastTransitionTime"].clone()),
+        })
+    };
+    let mut merged: Vec<Value> = existing
+        .iter()
+        .filter_map(|c| {
+            if !is_ours(c) {
+                return Some(c.clone());
+            }
+            wanted
                 .iter()
-                .map(|c| {
-                    if is_ours(c) {
-                        wanted.clone()
-                    } else {
-                        c.clone()
-                    }
-                })
-                .collect(),
-        ),
-        None => Some(existing.iter().cloned().chain([wanted]).collect()),
+                .find(|n| c["type"].as_str() == Some(n.type_))
+                .map(entry)
+        })
+        .collect();
+    for n in &wanted {
+        if !merged.iter().any(|c| c["type"].as_str() == Some(n.type_)) {
+            merged.push(entry(n));
+        }
     }
+    (merged != existing).then_some(merged)
+}
+
+/// `(reason, message)` of every owned condition in `merged` that is new or
+/// has a different message than in `existing`: what is worth an Event.
+pub fn announced(existing: &[Value], merged: &[Value]) -> Vec<(String, String)> {
+    merged
+        .iter()
+        .filter(|c| is_ours(c))
+        .filter(|c| {
+            !existing
+                .iter()
+                .any(|e| e["type"] == c["type"] && e["message"] == c["message"])
+        })
+        .filter_map(|c| {
+            Some((
+                c["reason"].as_str()?.to_owned(),
+                c["message"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
 }
 
 /// Bounds the get-modify-patch loop against a persistently contended Service
@@ -178,16 +243,25 @@ pub async fn ensure_node_ingress(
     name: &str,
     own_ips: &[IpAddr],
     desired_ips: &[IpAddr],
-    fronted: bool,
+    conditions: ConditionSync<'_>,
 ) -> anyhow::Result<()> {
     update_ingress(
         client,
         namespace,
         name,
         |existing| merged_ingress(existing, own_ips, desired_ips),
-        Some(fronted),
+        Some(conditions),
     )
     .await
+}
+
+/// What `update_ingress` reconciles in `status.conditions`.
+pub struct ConditionSync<'a> {
+    /// Whether this node fronts the Service; `false` removes every owned condition.
+    pub fronted: bool,
+    pub notices: &'a [Notice],
+    /// Reporting node of the Events.
+    pub node: &'a str,
 }
 
 /// The Service no longer exists (GET returned 404); the field is the GET path.
@@ -225,15 +299,16 @@ fn status_patch(
 
 /// The get-modify-patch loop shared by every writer of the atomic ingress
 /// list: `compute` maps the live list to the corrected one, or `None` to skip
-/// the ingress part of the PATCH. `fronted` also reconciles the affinity
-/// condition (`merged_conditions`) in the same PATCH; `None` leaves
+/// the ingress part of the PATCH. `conditions` also reconciles the owned
+/// conditions (`merged_conditions`) in the same PATCH, and posts a Warning
+/// Event for each one that appeared or changed; `None` leaves
 /// `status.conditions` alone. No PATCH is sent when neither part changes.
 pub async fn update_ingress(
     client: &HyperApiClient,
     namespace: &str,
     name: &str,
     compute: impl Fn(&[Value]) -> Option<Vec<Value>>,
-    fronted: Option<bool>,
+    conditions: Option<ConditionSync<'_>>,
 ) -> anyhow::Result<()> {
     let get_path = format!("/api/v1/namespaces/{namespace}/services/{name}");
     let status_path = format!("{get_path}/status");
@@ -259,13 +334,10 @@ pub async fn update_ingress(
             .unwrap_or_default();
 
         let new_ingress = compute(&existing);
-        let new_conditions = fronted.and_then(|f| {
-            merged_conditions(
-                &obj,
-                f,
-                &crate::lease::micro_time(std::time::SystemTime::now()),
-            )
-        });
+        let now = crate::lease::micro_time(std::time::SystemTime::now());
+        let new_conditions = conditions
+            .as_ref()
+            .and_then(|c| merged_conditions(&obj, c.fronted, c.notices, &now));
         if new_ingress.is_none() && new_conditions.is_none() {
             return Ok(());
         }
@@ -275,6 +347,28 @@ pub async fn update_ingress(
         // patch, same as a PUT: a resourceVersion that no longer matches the
         // live object (another node's PATCH landed first) is rejected with
         // 409 Conflict rather than silently applied over a stale read.
+        let warnings = match (&conditions, &new_conditions) {
+            (Some(c), Some(merged)) => {
+                let existing = obj["status"]["conditions"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let uid = obj["metadata"]["uid"].as_str();
+                announced(existing, merged)
+                    .into_iter()
+                    .map(|(reason, message)| {
+                        crate::event::service_warning_event(
+                            (namespace, name, uid),
+                            c.node,
+                            &reason,
+                            &message,
+                            &now,
+                        )
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
         let patch = status_patch(resource_version, new_ingress, new_conditions);
         let (status, resp_body) = client
             .request_with_content_type(
@@ -286,6 +380,7 @@ pub async fn update_ingress(
             .await
             .with_context(|| format!("PATCH {status_path}"))?;
         if status.is_success() {
+            crate::event::post_service_warnings(client, warnings).await;
             return Ok(());
         }
         if status == hyper::StatusCode::CONFLICT {
@@ -554,7 +649,7 @@ mod tests {
     fn non_default_client_ip_timeout_sets_the_condition() {
         let obj = svc("ClientIP", Some(60), json!([]));
         assert_eq!(
-            merged_conditions(&obj, true, "T1"),
+            merged_conditions(&obj, true, &[], "T1"),
             Some(vec![ours(60, "T1")])
         );
     }
@@ -564,7 +659,7 @@ mod tests {
     #[test]
     fn default_timeout_is_not_flagged() {
         let obj = svc("ClientIP", Some(10800), json!([]));
-        assert_eq!(merged_conditions(&obj, true, "T1"), None);
+        assert_eq!(merged_conditions(&obj, true, &[], "T1"), None);
     }
 
     // A stale timeoutSeconds under sessionAffinity=None is not in effect, so
@@ -572,7 +667,7 @@ mod tests {
     #[test]
     fn timeout_without_client_ip_affinity_is_not_flagged() {
         let obj = svc("None", Some(60), json!([]));
-        assert_eq!(merged_conditions(&obj, true, "T1"), None);
+        assert_eq!(merged_conditions(&obj, true, &[], "T1"), None);
     }
 
     // A Service edited back to the default (or off ClientIP) must lose the
@@ -580,14 +675,14 @@ mod tests {
     #[test]
     fn condition_is_cleared_when_no_longer_applicable() {
         let obj = svc("ClientIP", Some(10800), json!([ours(60, "T1")]));
-        assert_eq!(merged_conditions(&obj, true, "T2"), Some(vec![]));
+        assert_eq!(merged_conditions(&obj, true, &[], "T2"), Some(vec![]));
     }
 
     // A Service that left LoadBalancer is no longer fronted by beep.
     #[test]
     fn condition_is_cleared_when_service_is_no_longer_fronted() {
         let obj = svc("ClientIP", Some(60), json!([ours(60, "T1")]));
-        assert_eq!(merged_conditions(&obj, false, "T2"), Some(vec![]));
+        assert_eq!(merged_conditions(&obj, false, &[], "T2"), Some(vec![]));
     }
 
     // The merge patch replaces the whole list; dropping another writer's
@@ -597,7 +692,7 @@ mod tests {
         let foreign = json!({"type": "LoadBalancerPortsError", "status": "True"});
         let obj = svc("ClientIP", Some(60), json!([foreign.clone()]));
         assert_eq!(
-            merged_conditions(&obj, true, "T1"),
+            merged_conditions(&obj, true, &[], "T1"),
             Some(vec![foreign.clone(), ours(60, "T1")])
         );
         let obj = svc(
@@ -605,7 +700,50 @@ mod tests {
             Some(10800),
             json!([foreign.clone(), ours(60, "T1")]),
         );
-        assert_eq!(merged_conditions(&obj, true, "T2"), Some(vec![foreign]));
+        assert_eq!(
+            merged_conditions(&obj, true, &[], "T2"),
+            Some(vec![foreign])
+        );
+    }
+
+    fn sctp_notice(msg: &str) -> Notice {
+        Notice {
+            type_: UNSUPPORTED_CONDITION_TYPE,
+            reason: "UnsupportedSpec",
+            message: msg.to_owned(),
+        }
+    }
+
+    // A user whose SCTP port is silently not fronted needs the Service itself
+    // to say so, and the Event is what `kubectl describe` shows.
+    #[test]
+    fn dropped_sctp_port_sets_a_condition_and_is_announced_once() {
+        let obj = svc("None", None, json!([]));
+        let notices = [sctp_notice("SCTP port 80 is not fronted")];
+        let merged = merged_conditions(&obj, true, &notices, "T1").expect("condition added");
+        assert_eq!(merged[0]["type"], UNSUPPORTED_CONDITION_TYPE);
+        assert_eq!(
+            announced(&[], &merged),
+            vec![(
+                "UnsupportedSpec".to_owned(),
+                "SCTP port 80 is not fronted".to_owned()
+            )]
+        );
+        let obj = svc("None", None, json!(merged.clone()));
+        assert_eq!(merged_conditions(&obj, true, &notices, "T2"), None);
+        assert!(
+            announced(&merged, &merged).is_empty(),
+            "an unchanged condition must not re-post an Event from every node on every tick"
+        );
+    }
+
+    // Fixing the spec must remove the warning, or users keep chasing it.
+    #[test]
+    fn notice_is_cleared_when_the_unsupported_spec_is_gone() {
+        let notices = [sctp_notice("x")];
+        let with = merged_conditions(&svc("None", None, json!([])), true, &notices, "T1").unwrap();
+        let obj = svc("None", None, json!(with));
+        assert_eq!(merged_conditions(&obj, true, &[], "T2"), Some(vec![]));
     }
 
     // All K nodes reconcile the same Service; an already-correct condition
@@ -614,10 +752,10 @@ mod tests {
     #[test]
     fn up_to_date_is_a_noop_and_message_change_keeps_transition_time() {
         let obj = svc("ClientIP", Some(60), json!([ours(60, "T1")]));
-        assert_eq!(merged_conditions(&obj, true, "T2"), None);
+        assert_eq!(merged_conditions(&obj, true, &[], "T2"), None);
         let obj = svc("ClientIP", Some(120), json!([ours(60, "T1")]));
         assert_eq!(
-            merged_conditions(&obj, true, "T2"),
+            merged_conditions(&obj, true, &[], "T2"),
             Some(vec![ours(120, "T1")])
         );
     }

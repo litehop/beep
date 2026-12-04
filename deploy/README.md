@@ -386,8 +386,23 @@ There is no affinity table, so the semantics are weaker than kube-proxy's:
   endpoints, so a client reaching different nodes can land on different pods.
   kube-proxy's affinity is likewise per node.
 - `spec.sessionAffinityConfig.clientIP.timeoutSeconds` is not honoured; a
-  client is not released after an idle period. No
-  Event or Service condition reports this.
+  client is not released after an idle period. A non-default value sets the
+  Service condition `beep.litehop.io/SessionAffinityTimeoutIgnored` and posts a
+  Warning Event.
+
+### Not supported
+
+beep does not forward these parts of a Service, and reports each on the
+Service: the condition
+`beep.litehop.io/UnsupportedSpecIgnored` names what is dropped and a Warning
+Event with reason `UnsupportedSpec` is posted when it appears or changes. Both
+clear once the Service no longer carries the content.
+
+- SCTP ports. Only TCP and UDP are fronted; other ports of the same Service
+  keep working.
+- EndpointSlice endpoints without a `nodeName` (a Service with no selector
+  backed by hand-written Endpoints or EndpointSlices pointing at external
+  addresses). Only pod backends on cluster nodes are load balanced.
 
 ## Security & underlay assumptions
 
