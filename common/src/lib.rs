@@ -931,6 +931,58 @@ pub fn peer_node_admission(is_known_peer: bool) -> PeerNodeAdmission {
     }
 }
 
+/// Where an IPv4 packet sits in a fragmented datagram. Only a `Whole` packet
+/// is guaranteed to carry a valid L4 header at `IHL*4`; a `NonFirst` fragment's
+/// "L4 header" is arbitrary payload bytes an attacker controls, and a `First`
+/// fragment's header describes a datagram that can never be steered whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ipv4Fragment {
+    Whole,
+    First,
+    NonFirst,
+}
+
+/// `flags_frag_off`: the IPv4 header's 16-bit flags + fragment-offset field in
+/// HOST order (callers `u16::from_be` the raw load). DF and the reserved bit
+/// are ignored; MF or a nonzero offset makes it a fragment.
+pub fn ipv4_fragment(flags_frag_off: u16) -> Ipv4Fragment {
+    const MF: u16 = 0x2000;
+    const OFFSET_MASK: u16 = 0x1fff;
+    if flags_frag_off & OFFSET_MASK != 0 {
+        Ipv4Fragment::NonFirst
+    } else if flags_frag_off & MF != 0 {
+        Ipv4Fragment::First
+    } else {
+        Ipv4Fragment::Whole
+    }
+}
+
+/// VNI stamped on the forward leg (ingress -> backend). Host order.
+pub const VNI_FWD: u32 = 100;
+/// VNI stamped on the return leg (backend -> ingress). Host order.
+pub const VNI_RET: u32 = 200;
+
+/// What `geneve_ingress` does with a packet, decided by its VNI alone.
+/// `geneve0` is an `external` device that accepts any VNI, and the
+/// `NODE_ALLOW` outer-source check lives only inside the two beep branches --
+/// so a VNI beep never emits must never be passed on, or any host reaching
+/// UDP 6081 delivers a forged inner frame onto the node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeneveVniClass {
+    Forward,
+    Return,
+    /// Not a beep VNI: drop, regardless of the outer source.
+    Drop,
+}
+
+pub fn geneve_vni_class(vni: u32) -> GeneveVniClass {
+    match vni {
+        VNI_FWD => GeneveVniClass::Forward,
+        VNI_RET => GeneveVniClass::Return,
+        _ => GeneveVniClass::Drop,
+    }
+}
+
 /// Which checksum fixups a DNAT/un-DNAT address rewrite must run, decided
 /// from whether the inner packet being rewritten is IPv4 or IPv6
 /// (`beep-ebpf`'s `rewrite_ip_port`/`rewrite_ipv6_port`). IPv4 carries its
@@ -2880,6 +2932,35 @@ mod tests {
         // peer's Geneve traffic keeps decapping, not dropped just because
         // the attestation gate now exists.
         assert_eq!(peer_node_admission(true), PeerNodeAdmission::Continue);
+    }
+
+    #[test]
+    fn geneve_vni_class_drops_every_vni_beep_never_emits() {
+        // A non-beep VNI skips the NODE_ALLOW check that lives inside the
+        // two beep branches; passing it would let any host reaching UDP 6081
+        // inject a forged-source inner frame onto geneve0.
+        for vni in [0, 1, 2, 3, 99, 101, 199, 201, 0x00ff_ffff, u32::MAX] {
+            assert_eq!(geneve_vni_class(vni), GeneveVniClass::Drop, "vni {vni}");
+        }
+    }
+
+    #[test]
+    fn ipv4_fragment_never_calls_a_fragment_whole() {
+        // A fragment misread as `Whole` has its payload bytes parsed as an
+        // L4 header: hostile bytes can mint conntrack rows and get rewritten.
+        assert_eq!(ipv4_fragment(0x0000), Ipv4Fragment::Whole);
+        assert_eq!(ipv4_fragment(0x4000), Ipv4Fragment::Whole, "DF only");
+        assert_eq!(ipv4_fragment(0x2000), Ipv4Fragment::First, "MF, offset 0");
+        assert_eq!(ipv4_fragment(0x4000 | 0x2000), Ipv4Fragment::First);
+        assert_eq!(ipv4_fragment(0x00b9), Ipv4Fragment::NonFirst, "last frag");
+        assert_eq!(ipv4_fragment(0x2001), Ipv4Fragment::NonFirst, "middle frag");
+        assert_eq!(ipv4_fragment(0x1fff), Ipv4Fragment::NonFirst, "max offset");
+    }
+
+    #[test]
+    fn geneve_vni_class_keeps_the_two_beep_legs() {
+        assert_eq!(geneve_vni_class(VNI_FWD), GeneveVniClass::Forward);
+        assert_eq!(geneve_vni_class(VNI_RET), GeneveVniClass::Return);
     }
 
     #[test]
