@@ -27,7 +27,8 @@ use beep_controller::{
     event::{report_restore_failure, run_event_poster, NodeEvents, PodRef},
     lease::{
         confirmed_pruned_ingress, lease_name, list_leases, may_prune, run_lease_loop,
-        withdraw_lease, LeaseTracker, PruneSuspects, LEASE_RENEW, PRUNE_JITTER_MAX,
+        services_to_prune, withdraw_lease, LeaseTracker, PruneSuspects, LEASE_RENEW,
+        PRUNE_JITTER_MAX,
     },
     reconcile::{DesiredEntries, IpCidr, Ipv4Cidr, Ipv6Cidr, NodeContext, PodCidrs},
     seed::{converge_seed, load_or_create_seed, read_config_parity, write_config_parity},
@@ -515,8 +516,8 @@ async fn run_prune_loop(
             suspects.lock().unwrap().reset();
             continue;
         }
-        let keys = state.lock().unwrap().service_keys();
-        for key in keys {
+        let published = state.lock().unwrap().published_ingress_ips();
+        for key in services_to_prune(published, tracker.leases(), now) {
             let result = update_ingress(
                 &client,
                 &key.namespace,

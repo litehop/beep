@@ -80,6 +80,8 @@ struct RawService {
     unsupported_ports: Vec<String>,
     /// `metadata.creationTimestamp` (RFC 3339 UTC, so it sorts as text).
     created: Option<String>,
+    /// `ip` of every `status.loadBalancer.ingress` entry, as last observed.
+    ingress_ips: Vec<String>,
 }
 
 /// A front's identity apart from the node address: two Services claiming the
@@ -364,6 +366,13 @@ fn parse_service(obj: &Value) -> Option<RawService> {
         created: obj["metadata"]["creationTimestamp"]
             .as_str()
             .map(str::to_owned),
+        ingress_ips: obj["status"]["loadBalancer"]["ingress"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|e| e["ip"].as_str().map(str::to_owned))
+            .collect(),
     })
 }
 
@@ -908,6 +917,15 @@ impl WatchState {
     /// carries no signal about which Service specifically is affected.
     pub fn service_keys(&self) -> Vec<ServiceKey> {
         self.services.keys().cloned().collect()
+    }
+
+    /// Each tracked Service with the ingress addresses its last watch event
+    /// carried.
+    pub fn published_ingress_ips(&self) -> Vec<(ServiceKey, Vec<String>)> {
+        self.services
+            .iter()
+            .map(|(key, svc)| (key.clone(), svc.ingress_ips.clone()))
+            .collect()
     }
 
     /// Returns the owning Service's key when its ingress depends on local
@@ -2452,6 +2470,45 @@ mod tests {
             "FRONT_META/FRONT_ENDPOINTS must cover every known node's address as a front, not just \
              this node's own -- otherwise the backend node can never decap a forward packet \
              whose client dialed a DIFFERENT node's front IP"
+        );
+    }
+
+    // The prune loop decides which Services to GET from the ingress addresses
+    // the watch last delivered. If the cache never followed later events, a
+    // dead node's address published after the first event would never be pruned.
+    #[test]
+    fn published_ingress_ips_follow_each_service_event() {
+        let mut state = WatchState::default();
+        let event = |ingress: &[&str]| {
+            serde_json::json!({
+                "type": "MODIFIED",
+                "object": {
+                    "metadata": {"namespace": "default", "name": "svc-a"},
+                    "spec": {
+                        "type": "LoadBalancer",
+                        "ports": [{"port": 80, "protocol": "TCP"}],
+                        "ipFamilies": ["IPv4"],
+                    },
+                    "status": {"loadBalancer": {"ingress": ingress
+                        .iter()
+                        .map(|ip| serde_json::json!({"ip": ip}))
+                        .collect::<Vec<_>>()}},
+                },
+            })
+        };
+        let ips = |state: &WatchState| {
+            state
+                .published_ingress_ips()
+                .into_iter()
+                .map(|(_, ips)| ips)
+                .collect::<Vec<_>>()
+        };
+        state.apply_service_event(&event(&["10.0.0.1"]));
+        assert_eq!(ips(&state), vec![vec!["10.0.0.1".to_owned()]]);
+        state.apply_service_event(&event(&["10.0.0.1", "10.0.0.9"]));
+        assert_eq!(
+            ips(&state),
+            vec![vec!["10.0.0.1".to_owned(), "10.0.0.9".to_owned()]]
         );
     }
 
