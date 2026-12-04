@@ -30,8 +30,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - BPF map layouts changed: `FLOW_TABLE` is now a HASH, there are new
   `REV_PENDING` and `SOURCE_RANGES` maps, the `FWD_PENDING` value type changed,
-  and `FRONT_MISSES` grew from 1 to 2 slots. Upgrade the loader and controller
-  together; maps pinned by 0.7.x are not compatible (#388, #393, #395).
+  and `FRONT_MISSES` grew from 1 to 2 slots. The loader recreates the
+  mismatched pins on start, so the upgrade does not fail, but those maps,
+  including every conntrack row, restart empty: established connections through
+  beep are reset once. The stock DaemonSet runs the loader and controller as
+  one process, so rolling the DaemonSet upgrades both together. A custom
+  deployment that runs them separately must stop the controller, upgrade the
+  loader, then upgrade the controller (#388, #393, #395).
+- `loadBalancerSourceRanges` is now enforced (it was ignored before): a Service
+  that sets it starts dropping clients outside the listed ranges (#388).
+- IPv4 fragments to a front and Geneve VNIs other than beep's are now dropped
+  (#382).
 - When `FLOW_TABLE` is full, new flows are refused instead of evicting
   established ones. A dead controller means the table fills and new flows are
   refused (#395).
