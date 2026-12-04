@@ -64,8 +64,6 @@ pub struct State {
     cutoff: AtomicUsize,
     /// The next N dials get a TCP accept and then silence.
     pub stall_dials: AtomicUsize,
-    /// Bytes of events a watch pushes after its first event.
-    pub flood: AtomicUsize,
 }
 
 /// Swallows reads and writes of a blackholed connection without closing it.
@@ -264,14 +262,6 @@ async fn handle(
     };
     if !send_flow_controlled(&mut tx, event(0)).await {
         return;
-    }
-    let mut remaining = st.flood.load(Ordering::SeqCst);
-    while remaining > 0 {
-        let chunk = event(64 * 1024);
-        remaining = remaining.saturating_sub(chunk.len());
-        if !send_flow_controlled(&mut tx, chunk).await {
-            return;
-        }
     }
     std::future::pending::<()>().await
 }

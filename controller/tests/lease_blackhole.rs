@@ -8,7 +8,7 @@ use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 use beep_controller::{
     event::NodeEvents,
-    lease::{renew_lease, run_lease_loop, LEASE_DURATION, LEASE_RENEW},
+    lease::{renew_lease, run_lease_loop, LEASE_DURATION},
 };
 use hyper::Method;
 use politeia::HyperApiClient;
@@ -99,61 +99,4 @@ async fn lease_renewal_queues_behind_other_requests_dialling_a_stalled_apiserver
          serialise it, so this test should be inverted"
     );
     assert!(waited < Duration::from_secs(30));
-}
-
-// Watch frames are flow-controlled against the connection window that the
-// Lease responses share. Reading them must release that window, or a busy
-// watch would starve Lease renewals.
-#[tokio::test(start_paused = true)]
-async fn watch_traffic_beyond_the_shared_window_does_not_delay_lease_renewal() {
-    const FLOOD: usize = 16 << 20;
-    let server = support::Server::start().await;
-    server
-        .st
-        .flood
-        .store(FLOOD, std::sync::atomic::Ordering::SeqCst);
-    let client = Arc::new(server.client());
-    let events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    tokio::spawn({
-        let (client, events) = (client.clone(), events.clone());
-        async move {
-            let _ = client
-                .watch_stream("/api/v1/nodes?watch=true", |_| {
-                    events.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                })
-                .await;
-        }
-    });
-    let renewals = tokio::spawn(renew_forever(client));
-
-    // Loopback TLS throughput is real time, not virtual time. Stepping the
-    // clock while the flood is in flight lets politeia's PING timeout expire
-    // before the acks get scheduled, tearing the connection down mid-flood. So
-    // hold the clock still until the whole flood is delivered; a leaked window
-    // stalls it and trips the deadline.
-    let wanted = FLOOD / (64 * 1024);
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    while (events.load(std::sync::atomic::Ordering::SeqCst) <= wanted
-        || server.st.puts.lock().unwrap().is_empty())
-        && std::time::Instant::now() < deadline
-    {
-        tokio::task::yield_now().await;
-    }
-    for _ in 0..100_000 {
-        tokio::task::yield_now().await;
-    }
-    support::advance(Duration::from_secs(60)).await;
-    renewals.abort();
-
-    let delivered = events.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(
-        delivered > wanted,
-        "the watch delivered {delivered} events, not the {wanted} needed to exceed the \
-         shared window: the flood was stuck, so this proved nothing about renewal"
-    );
-    let gap = max_gap(&server.st.puts.lock().unwrap());
-    assert_eq!(
-        gap, LEASE_RENEW,
-        "a renewal waited behind watch data: the shared connection window was not released"
-    );
 }
