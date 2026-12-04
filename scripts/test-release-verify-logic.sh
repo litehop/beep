@@ -286,14 +286,16 @@ rm -f "$FAKE/scripts/untracked"
 cp "$REPO/scripts/cargo-zigbuild.sh" "$FAKE/scripts/"
 cat > "$WORK/bin/cargo" <<CARGO
 #!/usr/bin/env bash
-mkdir -p "$FAKE/target/aarch64-unknown-linux-gnu/release"
-printf ctrl > "$FAKE/target/aarch64-unknown-linux-gnu/release/beep-controller"
-printf loader > "$FAKE/target/aarch64-unknown-linux-gnu/release/beep"
+for p in release debug; do
+  mkdir -p "$FAKE/target/aarch64-unknown-linux-gnu/\$p"
+  printf ctrl-\$p > "$FAKE/target/aarch64-unknown-linux-gnu/\$p/beep-controller"
+  printf loader-\$p > "$FAKE/target/aarch64-unknown-linux-gnu/\$p/beep"
+done
 CARGO
 chmod +x "$WORK/bin/cargo"
 OUT="$(PATH="$WORK/bin:$PATH" bash "$FAKE/scripts/cargo-zigbuild.sh" --release -p beep-controller --target aarch64-unknown-linux-gnu.2.36)"
-want_ctrl="$(printf ctrl | "$REPO/scripts/rc-sha256.sh")"
-want_beep="$(printf loader | "$REPO/scripts/rc-sha256.sh")"
+want_ctrl="$(printf ctrl-release | "$REPO/scripts/rc-sha256.sh")"
+want_beep="$(printf loader-release | "$REPO/scripts/rc-sha256.sh")"
 if [ "$OUT" = "RC-BUILD: $HEAD_SHA $want_ctrl" ]; then
   echo "PASS: zigbuild_hashes_the_controller_binary_for_p_beep_controller"
   PASS=$((PASS + 1))
@@ -307,6 +309,15 @@ if [ "$OUT" = "RC-BUILD: $HEAD_SHA $want_beep" ]; then
   PASS=$((PASS + 1))
 else
   echo "FAIL: zigbuild_hashes_the_loader_binary_by_default (got '$OUT')"
+  FAIL=$((FAIL + 1))
+fi
+want_dbg="$(printf ctrl-debug | "$REPO/scripts/rc-sha256.sh")"
+OUT="$(PATH="$WORK/bin:$PATH" bash "$FAKE/scripts/cargo-zigbuild.sh" -p beep-controller --target aarch64-unknown-linux-gnu.2.36)"
+if [ "$OUT" = "RC-BUILD: $HEAD_SHA $want_dbg" ]; then
+  echo "PASS: zigbuild_without_release_hashes_the_debug_binary_cargo_actually_built"
+  PASS=$((PASS + 1))
+else
+  echo "FAIL: zigbuild_without_release_hashes_the_debug_binary_cargo_actually_built (got '$OUT'; CI's non-release cross-compile would fail)"
   FAIL=$((FAIL + 1))
 fi
 
