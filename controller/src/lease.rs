@@ -177,6 +177,11 @@ pub async fn renew_lease(
 /// How often `run_lease_loop` re-checks `lease_ips` while it yields `None`.
 const LEASE_IPS_POLL: Duration = Duration::from_secs(1);
 
+/// Pause after a failed renewal. Each failed attempt can take two request
+/// timeouts (GET and PUT), so waiting a full `LEASE_RENEW` would let two
+/// failures in a row consume `LEASE_DURATION`.
+const LEASE_RETRY: Duration = Duration::from_secs(2);
+
 /// Renews this node's Lease every `LEASE_RENEW`. The first renew runs as soon
 /// as `lease_ips` yields an address set (after the initial Node LIST), so the
 /// Lease exists before peers' warm-up ends and never carries a partial set.
@@ -193,10 +198,11 @@ pub async fn run_lease_loop(
             tokio::time::sleep(LEASE_IPS_POLL).await;
             continue;
         };
-        match renew_lease(client, namespace, node_name, &ips).await {
+        let pause = match renew_lease(client, namespace, node_name, &ips).await {
             Ok(()) => {
                 consecutive_failures = 0;
                 events.observe(NodeCondition::LeaseUnavailable, "", None);
+                LEASE_RENEW
             }
             Err(e) => {
                 eprintln!("controller: WARN renewing node Lease failed (will retry): {e:#}");
@@ -213,9 +219,10 @@ pub async fn run_lease_loop(
                         )),
                     );
                 }
+                LEASE_RETRY
             }
-        }
-        tokio::time::sleep(LEASE_RENEW).await;
+        };
+        tokio::time::sleep(pause).await;
     }
 }
 
