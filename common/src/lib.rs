@@ -1749,6 +1749,23 @@ mod tests {
         assert_eq!(core::mem::size_of::<FlowValue>(), 40);
     }
 
+    #[test]
+    fn conntrack_entry_sizes_match_the_capacity_model() {
+        // The capacity doc prices every conntrack entry at 144 B of kernel
+        // memory (48 B htab_elem header + 8-rounded key + value + a 16 B
+        // bucket). A key or value that grows silently invalidates the
+        // memory sizing operators choose --flow-table-max-entries from.
+        assert_eq!(core::mem::size_of::<TcpFlowKey>(), 37);
+        assert_eq!(core::mem::size_of::<FlowKey>(), 38);
+        assert_eq!(core::mem::size_of::<ForwardFlowValue>(), 40);
+        assert_eq!(core::mem::size_of::<RevFlowValue>(), 40);
+        assert_eq!(core::mem::size_of::<FlowValue>(), 40);
+        let elem =
+            |key: usize, value: usize| 48 + key.next_multiple_of(8) + value.next_multiple_of(8);
+        assert_eq!(elem(37, 40) + 16, 144);
+        assert_eq!(elem(38, 40) + 16, 144);
+    }
+
     fn flow_value_bytes(v: &FlowValue) -> [u8; 40] {
         // SAFETY: `FlowValue` is exactly 40 bytes (asserted by
         // `flow_value_size_matches_its_largest_arm_with_no_extra_padding`) and
