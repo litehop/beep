@@ -1750,6 +1750,47 @@ pub fn port_memo_wanted(memo_client_port: u16, reverse_original_port: Option<u16
     reverse_original_port == Some(memo_client_port)
 }
 
+/// `FRONT_MISSES` slot counting ingress lookups that found no usable endpoint.
+pub const FRONT_MISS_SLOT: u32 = 0;
+/// `FRONT_MISSES` slot counting promotions `FLOW_TABLE` refused because it was
+/// full (`flow_table_full_refused`).
+pub const FLOW_TABLE_FULL_REFUSED_SLOT: u32 = 1;
+/// `FRONT_MISSES` `max_entries`.
+pub const FRONT_MISS_SLOTS: u32 = 2;
+
+/// Moves a confirmed `Reverse` row, and the `PortMemo` row of a remapped flow,
+/// into the non-evicting `FLOW_TABLE`: both land or neither does. The memo is
+/// inserted second, and a refused memo rolls the reverse row back, so a refusal
+/// never leaves a reverse row without its memo (the remapped flow would be
+/// un-NATed to the wrong port). The caller removes the pending rows only on
+/// `true`, so a refusal leaves them for the retransmit to retry.
+///
+/// `insert_reverse` and `insert_memo` return whether `FLOW_TABLE` accepted the
+/// row (`insert_memo` is only called when `remapped`, and returns `true` when
+/// there is no memo to move); `rollback_reverse` deletes the reverse row.
+pub fn promote_reverse_pair(
+    remapped: bool,
+    insert_reverse: impl FnOnce() -> bool,
+    insert_memo: impl FnOnce() -> bool,
+    rollback_reverse: impl FnOnce(),
+) -> bool {
+    if !insert_reverse() {
+        return false;
+    }
+    if remapped && !insert_memo() {
+        rollback_reverse();
+        return false;
+    }
+    true
+}
+
+/// Whether the controller should log the table-pressure line as a WARN:
+/// `FLOW_TABLE` refused promotions since the previous check, or it holds at
+/// least 90 % of `max_entries`.
+pub fn table_pressure_warn(refused_total: u64, refused_before: u64, rows: usize, max: u32) -> bool {
+    refused_total > refused_before || (rows as u64) * 10 >= u64::from(max) * 9
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4581,5 +4622,81 @@ mod tests {
             !port_memo_wanted(1234, Some(999)),
             "the reverse row now belongs to another flow"
         );
+    }
+
+    /// A non-evicting table of `cap` rows: a new key into a full table is
+    /// refused, as `BPF_MAP_TYPE_HASH` refuses with E2BIG.
+    struct FakeTable {
+        rows: std::cell::RefCell<std::collections::HashSet<&'static str>>,
+        cap: usize,
+    }
+
+    impl FakeTable {
+        fn insert(&self, key: &'static str) -> bool {
+            let mut rows = self.rows.borrow_mut();
+            rows.contains(key) || (rows.len() < self.cap && rows.insert(key))
+        }
+        fn remove(&self, key: &'static str) {
+            self.rows.borrow_mut().remove(key);
+        }
+        fn has(&self, key: &'static str) -> bool {
+            self.rows.borrow().contains(key)
+        }
+    }
+
+    fn promote(table: &FakeTable, remapped: bool) -> bool {
+        promote_reverse_pair(
+            remapped,
+            || table.insert("reverse"),
+            || table.insert("memo"),
+            || table.remove("reverse"),
+        )
+    }
+
+    #[test]
+    fn memo_refusal_leaves_no_reverse_row_so_the_retry_stays_possible() {
+        // A reverse row without its memo un-NATs a remapped flow to the wrong
+        // port, and the caller keeps the pending rows only on `false`: a
+        // half-promoted pair would be invisible to the retransmit.
+        let table = FakeTable {
+            rows: Default::default(),
+            cap: 1,
+        };
+        assert!(!promote(&table, true));
+        assert!(
+            !table.has("reverse"),
+            "a refused memo must roll the reverse row back"
+        );
+        let table = FakeTable { cap: 2, ..table };
+        assert!(promote(&table, true), "the retry lands once a slot frees");
+        assert!(table.has("reverse") && table.has("memo"));
+    }
+
+    #[test]
+    fn reverse_refusal_inserts_nothing_and_a_plain_flow_needs_no_memo_slot() {
+        let full = FakeTable {
+            rows: Default::default(),
+            cap: 0,
+        };
+        assert!(!promote(&full, true));
+        assert!(!full.has("memo"), "no memo without its reverse row");
+        let one = FakeTable {
+            rows: Default::default(),
+            cap: 1,
+        };
+        assert!(
+            promote(&one, false),
+            "an unremapped flow must not need a second slot"
+        );
+        assert!(!one.has("memo"));
+    }
+
+    #[test]
+    fn table_pressure_warns_on_new_refusals_or_ninety_percent_occupancy() {
+        // A silent full table looks like a client-side connect failure.
+        assert!(table_pressure_warn(5, 4, 0, 16384), "a refusal advanced");
+        assert!(table_pressure_warn(0, 0, 14746, 16384), "90% occupancy");
+        assert!(!table_pressure_warn(5, 5, 14745, 16384));
+        assert!(!table_pressure_warn(0, 0, 0, 16384));
     }
 }
