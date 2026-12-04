@@ -23,7 +23,7 @@ use beep::{
     DEFAULT_MAX_FRONTS, DEFAULT_NODE_ALLOW_MAX_ENTRIES, DEFAULT_POD_TARGETS_MAX_ENTRIES,
 };
 use beep_controller::{
-    apply::PinnedMaps,
+    apply::{PinCheck, PinnedMaps},
     event::{report_restore_failure, run_event_poster, NodeEvents, PodRef},
     lease::{
         confirmed_pruned_ingress, lease_name, list_leases, may_prune, run_lease_loop,
@@ -350,6 +350,24 @@ fn needs_apply(last: Option<&DesiredEntries>, desired: &DesiredEntries, force: b
     force || last != Some(desired)
 }
 
+/// Whether the pin check demands a full apply. A re-pin also forgets the last
+/// applied state: it describes the old, detached maps, not the new ones.
+fn pin_check_forces_apply(check: PinCheck, last_applied: &LastApplied) -> bool {
+    match check {
+        PinCheck::Steady => false,
+        PinCheck::ResyncDue => true,
+        PinCheck::Repinned(_) => {
+            *last_applied.lock().unwrap() = None;
+            true
+        }
+    }
+}
+
+fn pins_force_apply(maps: &Mutex<PinnedMaps>, last_applied: &LastApplied) -> bool {
+    let check = maps.lock().unwrap().check_pins(Instant::now());
+    pin_check_forces_apply(check, last_applied)
+}
+
 fn apply_reconcile(
     state: &Mutex<WatchState>,
     maps: &Mutex<PinnedMaps>,
@@ -359,6 +377,7 @@ fn apply_reconcile(
     events: &NodeEvents,
     force: bool,
 ) {
+    let force = pins_force_apply(maps, last_applied) || force;
     let desired = state.lock().unwrap().desired(node);
     if !needs_apply(last_applied.lock().unwrap().as_ref(), &desired, force) {
         return;
@@ -453,6 +472,9 @@ async fn run_retry_loop(
             },
             || apply_reconcile(&state, &maps, &retry, &last_applied, &node, &events, true),
         );
+        if pins_force_apply(&maps, &last_applied) {
+            apply_reconcile(&state, &maps, &retry, &last_applied, &node, &events, true);
+        }
     }
 }
 
@@ -2177,6 +2199,34 @@ mod tests {
             needs_apply(Some(&applied), &after_change, false),
             "a new backend after a burst of no-ops must still be programmed"
         );
+    }
+
+    #[test]
+    fn a_repinned_map_forgets_the_last_apply_so_the_unchanged_state_is_rewritten() {
+        let state = state_with_one_service();
+        let desired = state.desired(&test_node());
+        let last_applied: LastApplied = Mutex::new(Some(state.desired(&test_node())));
+
+        assert!(!pin_check_forces_apply(PinCheck::Steady, &last_applied));
+        assert!(last_applied.lock().unwrap().is_some());
+
+        assert!(pin_check_forces_apply(
+            PinCheck::Repinned(vec!["FRONT_META"]),
+            &last_applied
+        ));
+        assert!(
+            needs_apply(last_applied.lock().unwrap().as_ref(), &desired, false),
+            "the new maps are empty; skipping the apply because the state is unchanged \
+             leaves the dataplane serving nothing"
+        );
+    }
+
+    #[test]
+    fn an_overdue_resync_forces_an_apply_of_an_unchanged_state() {
+        let state = state_with_one_service();
+        let desired = state.desired(&test_node());
+        let last_applied: LastApplied = Mutex::new(Some(desired));
+        assert!(pin_check_forces_apply(PinCheck::ResyncDue, &last_applied));
     }
 
     // A failed apply stores nothing, so the retry that follows it is never
