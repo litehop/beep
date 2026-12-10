@@ -50,7 +50,7 @@ jobs:
           esac
           docs_only=false
           if [ -n "$base" ]; then
-            docs_only=$(git diff --name-only "$base" "$head" | bash scripts/ci-docs-only.sh)
+            docs_only=$(bash scripts/ci-docs-only.sh "$base" "$head")
           fi
           queue_smokes=false
           if [ "$EVENT" = merge_group ] && [ "$docs_only" = false ]; then
