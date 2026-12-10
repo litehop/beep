@@ -461,6 +461,19 @@ wait_for_listener() { # <port> [timeout_s] [addr] [netns]
   exit 1
 }
 
+# Polls <cmd>... every 50ms until it succeeds (return 0) or <timeout_s> passes
+# (return 1). Callers keep their own assertion on the awaited condition, so a
+# timeout surfaces as that assertion's FAIL.
+poll_until() { # <timeout_s> <cmd>...
+  local timeout_s="$1" i
+  shift
+  for ((i = 0; i < timeout_s * 20; i++)); do
+    "$@" && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
 # Polls until NO TCP/UDP listener remains on <port>. A `pkill` returns before
 # the old nc has exited, so a relaunch (or wait_for_listener, which would pass
 # against the dying socket) straight after it races the old listener's
@@ -900,12 +913,37 @@ nohup nc -l -d "$REMAP_TARGET_PORT" >/dev/null 2>&1 &
 remap_srv_a=$!
 disown
 wait_for_listener "$REMAP_TARGET_PORT"
-{ printf 'GET / HTTP/1.0\r\nHost: beep\r\n\r\n'; sleep 10; } \
-  | timeout 3 ip netns exec smoke-client nc -p "$REMAP_CLIENT_PORT" "$FRONT_IP" "$REMAP_FRONT_PORT_A" >/dev/null 2>&1 &
+# Process substitution, not a pipe: `wait` on a pipeline also waits for its
+# input side, which would hold the client's stdin open (and this step) 10s.
+ip netns exec smoke-client nc -p "$REMAP_CLIENT_PORT" "$FRONT_IP" "$REMAP_FRONT_PORT_A" \
+  < <(printf 'GET / HTTP/1.0\r\nHost: beep\r\n\r\n'; sleep 10) >/dev/null 2>&1 &
 remap_cli_a=$!
-sleep 1
+remap_a_rows_live() {
+  [ -n "$(ss -tnH state established "( sport = :${REMAP_TARGET_PORT} )")" ] &&
+    map_json "$PIN_DIR/FLOW_TABLE" | jq -e --arg hi "$(printf '0x%02x' $((REMAP_CLIENT_PORT >> 8)))" --arg lo "$(printf '0x%02x' $((REMAP_CLIENT_PORT & 255)))" '
+      any(.[]; .key[37] == "0x00" and .key[32] == $hi and .key[33] == $lo) and
+      any(.[]; .key[37] == "0x01" and .key[32] == $hi and .key[33] == $lo)' >/dev/null
+}
+poll_until 5 remap_a_rows_live || {
+  echo "FAIL: flow A never reached ESTABLISHED with Forward+Reverse FLOW_TABLE rows -- harness problem, not a datapath result" >&2
+  exit 1
+}
 kill -STOP "$remap_srv_a"
+remap_srv_stopped() { [ "$(ps -o stat= -p "$remap_srv_a" | cut -c1)" = T ]; }
+poll_until 2 remap_srv_stopped || {
+  echo "FAIL: flow A's pod listener did not stop -- harness problem, not a datapath result" >&2
+  exit 1
+}
+pkill -f "^nc -p ${REMAP_CLIENT_PORT} ${FRONT_IP} ${REMAP_FRONT_PORT_A}" 2>/dev/null || true
 wait "$remap_cli_a" || true
+# `ss -K` on a socket whose FIN is not yet ACKed sends an RST, which would
+# mark flow A closed; once the frozen pod's kernel ACKs the FIN the socket is a
+# bare FIN_WAIT2 and is destroyed silently.
+remap_cli_fin_acked() { [ -n "$(ip netns exec smoke-client ss -Htan state fin-wait-2 sport = ":${REMAP_CLIENT_PORT}")" ]; }
+poll_until 5 remap_cli_fin_acked || {
+  echo "FAIL: the frozen pod never ACKed flow A's FIN -- harness problem, not a datapath result" >&2
+  exit 1
+}
 # The killed client's socket lingers on the fixed source port and curl's
 # explicit bind() cannot reuse it (rc 45, EADDRINUSE). Destroy it if the
 # kernel allows, else wait it out.
@@ -917,7 +955,9 @@ for _ in $(seq 1 70); do
   [ -z "$(ip netns exec smoke-client ss -Htan sport = ":${REMAP_CLIENT_PORT}")" ] && break
   sleep 1
 done
-{ printf 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n'; sleep 8; printf 'REMAPB'; } \
+remap_release_file=/tmp/beep-smoke-remap-release-B
+rm -f "$remap_release_file"
+{ printf 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n'; for _ in $(seq 1 400); do [ -e "$remap_release_file" ] && break; sleep 0.05; done; printf 'REMAPB'; } \
   | nohup nc -l "$POD_IP" "$REMAP_TARGET_PORT" >/dev/null 2>&1 &
 disown
 wait_for_listener "$REMAP_TARGET_PORT" 5 "$POD_IP"
@@ -927,8 +967,11 @@ rm -f "$remap_rc_file"
     "http://${FRONT_IP}:${REMAP_FRONT_PORT_B}/" > /tmp/beep-smoke-remap-body-B 2> /tmp/beep-smoke-remap-err-B || rc=$?
   echo "$rc" > "$remap_rc_file" ) &
 remap_pid=$!
-sleep 2.5
+remap_memo_rows() { map_json "$PIN_DIR/FLOW_TABLE" | jq -e 'any(.[]; .key[37] == "0x02")' >/dev/null; }
+poll_until 5 remap_memo_rows || true
 remap_memos=$(map_json "$PIN_DIR/FLOW_TABLE" | jq -c '[.[] | select(.key[37] == "0x02")]')
+# Flow B stays live until the memo has been read.
+touch "$remap_release_file"
 echo "port_memo entries while flow B is live (key tag 02): $remap_memos"
 [ "$(jq 'length' <<<"$remap_memos")" -ge 1 ] || {
   echo "FAIL: no port_memo (key tag 02) FLOW_TABLE entry after two fronts onto ${POD_IP}:${REMAP_TARGET_PORT} from client port ${REMAP_CLIENT_PORT} -- the remap path was never exercised, so the zero-tail check proves nothing" >&2
@@ -948,16 +991,20 @@ wait "$remap_pid"
   echo "FAIL: expected body 'REMAPB' via front ${REMAP_FRONT_PORT_B}, got: $(cat /tmp/beep-smoke-remap-body-B)" >&2
   exit 1
 }
-sleep 1
 # A closed connection's row is marked closed (bit 0x10 of the flags word at
 # value byte 38), not deleted: it keeps passing retransmits until the sweep.
 # Of the reverse rows carrying the fixed client port, A's (half-closed) must be
 # live and B's must be closed.
-remap_closed=$(map_json "$PIN_DIR/FLOW_TABLE" | jq -c '
+remap_closed_flags() {
+  map_json "$PIN_DIR/FLOW_TABLE" | jq -c '
   def hexb: ltrimstr("0x") | ascii_downcase | explode | map(if . > 96 then . - 87 else . - 48 end) | .[0] * 16 + .[1];
   [.[] | select(.key[37] == "0x01"
       and ((.value[34] == "0x40" and .value[35] == "0x9c") or (.value[34] == "0x9c" and .value[35] == "0x40")))
-    | ((.value[38] | hexb) / 16 | floor) % 2 == 1] | sort')
+    | ((.value[38] | hexb) / 16 | floor) % 2 == 1] | sort'
+}
+remap_closed_as_expected() { [ "$(remap_closed_flags)" = "[false,true]" ]; }
+poll_until 5 remap_closed_as_expected || true
+remap_closed=$(remap_closed_flags)
 [ "$remap_closed" = "[false,true]" ] || {
   echo "FAIL: reverse rows for client port ${REMAP_CLIENT_PORT} closed-flags (live=false, closed=true) are ${remap_closed}, want [false,true] -- the cleanly closed remapped connection must be marked closed while the half-closed one stays live" >&2
   map_json "$PIN_DIR/FLOW_TABLE" | jq -c '.[]' >&2 || true
@@ -1139,7 +1186,8 @@ disown
 wait_for_listener "$CAP_UDP_HELD_TARGET_PORT" 5 "$POD_IP"
 nohup ip netns exec smoke-client bash -c "{ printf 'hold'; sleep 120; } | nc -u -p ${CAP_UDP_HELD_CLIENT_PORT} ${FRONT_IP} ${CAP_UDP_HELD_FRONT_PORT} > /tmp/beep-smoke-cap-out-4 2>&1" >/dev/null 2>&1 &
 disown
-sleep 1
+cap_udp_peer_learned() { [ -n "$(ss -uanH state established "( sport = :${CAP_UDP_HELD_TARGET_PORT} )")" ]; }
+poll_until 5 cap_udp_peer_learned || true
 cap_pod_says 4 "pre-4" || {
   echo "FAIL: held UDP flow (client port $CAP_UDP_HELD_CLIENT_PORT) did not receive the pod's reply before the flood -- harness problem, not a datapath result" >&2
   exit 1
@@ -1160,8 +1208,13 @@ ip netns exec smoke-client bash -c "
     timeout 4 bash -c 'exec 3<>/dev/tcp/${FRONT_IP}/${CAP_FRONT_PORT}' >/dev/null 2>&1 &
     sleep 0.02
   done
-  wait
 "
+# Every attempt must be parked in SYN_SENT (SYN out, SYN-ACK dropped) before
+# the abort; aborting from SYN_SENT sends nothing, whereas letting the 4s
+# timeouts run past the DROP rule's removal would complete retransmitted handshakes.
+cap_syns_parked() { [ "$(ip netns exec smoke-client ss -tnH state syn-sent "( dport = :${CAP_FRONT_PORT} )" | wc -l)" -ge "$CAP_TCP_CONNECTIONS" ]; }
+poll_until 5 cap_syns_parked || true
+pkill -f "bash -c exec 3<>/dev/tcp/${FRONT_IP}/${CAP_FRONT_PORT}" 2>/dev/null || true
 ip netns exec smoke-client bash -c "
   for i in \$(seq 1 $CAP_UDP_DATAGRAMS); do
     exec 3>/dev/udp/${FRONT_IP}/${CAP_UDP_FRONT_PORT}
@@ -1214,7 +1267,7 @@ disown
 wait_for_listener "$CAP_TARGET_PORT" 5 "$POD_IP"
 nohup socat "UDP-RECVFROM:${CAP_UDP_TARGET_PORT},bind=${POD_IP},fork" "SYSTEM:exec cat # FULLLEG" >/dev/null 2>&1 &
 disown
-sleep 1
+wait_for_listener "$CAP_UDP_TARGET_PORT" 5 "$POD_IP"
 
 full_rows_before=$(map_entry_count "$PIN_DIR/FLOW_TABLE")
 full_refused_before=$(flow_table_refused)
@@ -1229,9 +1282,9 @@ for i in $(seq 1 "$FULL_HOLD_MAX"); do
   rm -f "$full_out"
   nohup ip netns exec smoke-client bash -c "exec 3<>/dev/tcp/${FRONT_IP}/${CAP_FRONT_PORT}; read -t 3 -u 3 line; echo \"\$line\" > ${full_out}; exec sleep 101" >/dev/null 2>&1 &
   disown
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 300); do
     [ -e "$full_out" ] && break
-    sleep 0.1
+    sleep 0.02
   done
   if grep -q FULLLEG-banner "$full_out" 2>/dev/null; then
     full_ok=$((full_ok + 1))
@@ -1239,7 +1292,6 @@ for i in $(seq 1 "$FULL_HOLD_MAX"); do
     full_refused_conn=$i
     break
   fi
-  sleep 0.1
 done
 echo "table full: $full_ok completed connections held (table ${full_rows_before} -> $(map_entry_count "$PIN_DIR/FLOW_TABLE")/${CAP_TABLE_ENTRIES} rows); first connection without a greeting: ${full_refused_conn:-none}"
 [ "$full_ok" -ge 10 ] || {
@@ -1282,7 +1334,8 @@ ip netns exec smoke-client bash -c "
     sleep 0.05
   done
 "
-sleep 1
+full_udp_refusals_counted() { [ "$(flow_table_refused)" -ge "$((full_refused_tcp + FULL_UDP_DATAGRAMS))" ]; }
+poll_until 2 full_udp_refusals_counted || true
 full_refused_udp=$(flow_table_refused)
 [ "$full_refused_udp" -gt "$full_refused_tcp" ] || {
   echo "FAIL: $FULL_UDP_DATAGRAMS datagrams from distinct client ports to a replying UDP pod did not advance flow_table_full_refused ($full_refused_tcp -> $full_refused_udp) -- the replies were not refused by the full table" >&2
@@ -1304,9 +1357,15 @@ done
 # closed-row sweep (two passes CLOSED_TCP_TIMEOUT apart, as the controller runs
 # it) must free the slots.
 pkill -f "sleep 101" 2>/dev/null || true
-sleep 2
+full_filler_conns_gone() {
+  [ -z "$(ss -tnH state established "( sport = :${CAP_TARGET_PORT} )")" ] &&
+    [ -z "$(ip netns exec smoke-client ss -tnH state established "( dport = :${CAP_FRONT_PORT} )")" ]
+}
+poll_until 5 full_filler_conns_gone || true
 full_closed_rows=$(map_entry_count "$PIN_DIR/FLOW_TABLE")
-"$BIN" sweep-closed --pin-dir "$PIN_DIR" 2>&1 | tee "$LOADER_LOG.sweep-closed"
+# The sweep reclaims a row on the second pass that sees it closed; the pass
+# spacing is wall-clock only, not part of the condition under test.
+"$BIN" sweep-closed --pin-dir "$PIN_DIR" --interval-secs 1 2>&1 | tee "$LOADER_LOG.sweep-closed"
 full_rows_after=$(map_entry_count "$PIN_DIR/FLOW_TABLE")
 [ -n "$full_rows_after" ] && [ "$full_rows_after" -le "$((full_rows_before + 2))" ] || {
   echo "FAIL: FLOW_TABLE held $full_closed_rows rows after the filler connections closed and ${full_rows_after} after two closed-row sweep passes, expected at most $((full_rows_before + 2)) -- closed connections must free their slots within the closed-row timeout" >&2
@@ -1955,10 +2014,19 @@ assert_udp_dropped() { # <label> <addr> <port> <host-listener-rx-file>
   }
   echo "DROP-UDP ($1): PASS (read timed out, no ICMP, nothing reached the host listener)"
 }
-assert_tcp_dropped "v4" "http://${FRONT_IP}:${DROP_TCP4_PORT}/"
-assert_udp_dropped "v4" "$FRONT_IP" "$DROP_UDP4_PORT" "$DROP_UDP4_RX"
-assert_tcp_dropped "v6" "http://[${FRONT_IP6}]:${DROP_TCP6_PORT}/" -g
-assert_udp_dropped "v6" "$FRONT_IP6" "$DROP_UDP6_PORT" "$DROP_UDP6_RX"
+# Each probe is a fixed silence window that cannot be polled to success; the
+# four use disjoint ports, fronts and rx files, so they run concurrently.
+assert_tcp_dropped "v4" "http://${FRONT_IP}:${DROP_TCP4_PORT}/" &
+drop_pids=($!)
+assert_udp_dropped "v4" "$FRONT_IP" "$DROP_UDP4_PORT" "$DROP_UDP4_RX" &
+drop_pids+=($!)
+assert_tcp_dropped "v6" "http://[${FRONT_IP6}]:${DROP_TCP6_PORT}/" -g &
+drop_pids+=($!)
+assert_udp_dropped "v6" "$FRONT_IP6" "$DROP_UDP6_PORT" "$DROP_UDP6_RX" &
+drop_pids+=($!)
+for drop_pid in "${drop_pids[@]}"; do
+  wait "$drop_pid" || exit 1
+done
 
 control4=$(ip netns exec smoke-client nc -w 3 "$FRONT_IP" "$CONTROL_TCP4_PORT" </dev/null 2>&1 || true)
 control6=$(ip netns exec smoke-client nc -6 -w 3 "$FRONT_IP6" "$CONTROL_TCP6_PORT" </dev/null 2>&1 || true)
@@ -2097,8 +2165,12 @@ if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reac
     FRAGREPLY_CAP_PID=$!
     wait_tcpdump_listening "$FRAGREPLY_CAP.err"
   }
-  stop_client_capture() {
-    sleep 1
+  # Waits for <ready-cmd> (up to 2s), then 0.2s more so tcpdump has printed
+  # whatever followed the awaited packet: absence cannot be polled, only
+  # bounded by the packets that must precede it.
+  stop_client_capture() { # <ready-cmd>...
+    poll_until 2 "$@" || true
+    sleep 0.2
     kill "$FRAGREPLY_CAP_PID" 2>/dev/null || true
     wait "$FRAGREPLY_CAP_PID" 2>/dev/null || true
   }
@@ -2110,6 +2182,8 @@ if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reac
     [ "$1" = v6 ] && tag="IP6"
     echo $(($(grep -cF "$tag $2." "$FRAGREPLY_CAP" || true) + $(grep -cF "$tag $2 >" "$FRAGREPLY_CAP" || true)))
   }
+  fragreply_drop_counted() { [ "$(($(front_misses_slot 3) - drops_before))" -ge 1 ] && [ "$(cap_from "$1" "$2")" -ge 1 ]; } # <v4|v6> <addr>: counted, and the unfragmented control was captured
+  fragreply_delivered() { [ "$(cap_from "$1" "$2")" -ge 3 ]; } # <v4|v6> <addr>
   fragreply_fail() {
     echo "FAIL: $1" >&2
     cat "$FRAGREPLY_CAP" >&2
@@ -2134,13 +2208,13 @@ if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reac
   # capture and the egress path are live.
   nohup nc -u -l "$POD_IP" "$FRAGREPLY_TARGET_PORT" <"$FRAGREPLY_BIN" >/dev/null 2>&1 &
   disown
-  sleep 1
+  wait_for_listener "$FRAGREPLY_TARGET_PORT" 5 "$POD_IP"
   drops_before=$(front_misses_slot 3)
   [ -n "$drops_before" ] || { echo "FAIL: could not read the egress-fragment-drop counter (FRONT_MISSES slot 3)" >&2; exit 1; }
   start_client_capture leak4
   send_small v4 "$POD_IP" "$CLIENT_IP"
-  printf 'ask' | ip netns exec smoke-client nc -u -q1 "$FRONT_IP" "$FRAGREPLY_FRONT_PORT" >/dev/null 2>&1 || true
-  stop_client_capture
+  printf 'ask' | ip netns exec smoke-client nc -u -q0 "$FRONT_IP" "$FRAGREPLY_FRONT_PORT" >/dev/null 2>&1 || true
+  stop_client_capture fragreply_drop_counted v4 "$POD_IP"
   pod_pkts=$(cap_from v4 "$POD_IP")
   drops_after=$(front_misses_slot 3)
   [ "$pod_pkts" = 1 ] || fragreply_fail "the client saw $pod_pkts packets sourced from the pod ${POD_IP} (expected exactly the 1 unfragmented control datagram): a fragmented backend reply left the node with the raw pod source address"
@@ -2154,7 +2228,7 @@ if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reac
   start_client_capture leak6
   send_small v6 "$POD6_A" "$CLIENT_IP6"
   send_big x v6 "$POD6_A" "$CLIENT_IP6"
-  stop_client_capture
+  stop_client_capture fragreply_drop_counted v6 "$POD6_A"
   pod_pkts=$(cap_from v6 "$POD6_A")
   drops_after=$(front_misses_slot 3)
   [ "$pod_pkts" = 1 ] || fragreply_fail "the client saw $pod_pkts v6 packets sourced from the pod ${POD6_A} (expected exactly the 1 unfragmented control datagram): fragmented v6 pod traffic left the node with the raw pod source address"
@@ -2175,13 +2249,13 @@ if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reac
   drops_before=$(front_misses_slot 3)
   start_client_capture incluster4
   send_big x v4 "$POD_IP" "$INCLUSTER_IP"
-  stop_client_capture
+  stop_client_capture fragreply_delivered v4 "$POD_IP"
   expect_delivered "FRAGREPLY-CONTROL-INCLUSTER-V4" v4 "$POD_IP"
 
   drops_before=$(front_misses_slot 3)
   start_client_capture incluster6
   send_big x v6 "$POD6_A" "$INCLUSTER_IP6"
-  stop_client_capture
+  stop_client_capture fragreply_delivered v6 "$POD6_A"
   expect_delivered "FRAGREPLY-CONTROL-INCLUSTER-V6" v6 "$POD6_A"
 
   # Destination is a node address: same pod and client as the leak case, the
@@ -2191,7 +2265,7 @@ if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reac
   drops_before=$(front_misses_slot 3)
   start_client_capture nodedst
   send_big x v4 "$POD_IP" "$CLIENT_IP"
-  stop_client_capture
+  stop_client_capture fragreply_delivered v4 "$POD_IP"
   bpftool map delete pinned "$PIN_DIR/NODE_ALLOW" key $client_key
   expect_delivered "FRAGREPLY-CONTROL-NODE-DST" v4 "$POD_IP"
 
@@ -2202,7 +2276,7 @@ if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reac
   drops_before=$(front_misses_slot 3)
   start_client_capture nodesrc
   send_big x v4 "$FRONT_IP" "$CLIENT_IP"
-  stop_client_capture
+  stop_client_capture fragreply_delivered v4 "$FRONT_IP"
   bpftool map delete pinned "$PIN_DIR/POD_TARGETS" key $node_key
   expect_delivered "FRAGREPLY-CONTROL-NODE-SRC" v4 "$FRONT_IP"
 
@@ -2211,7 +2285,7 @@ if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reac
   drops_before=$(front_misses_slot 3)
   start_client_capture icmp6
   ping -6 -c 1 -W 1 -s 4000 -I "$POD6_A" "$CLIENT_IP6" >/dev/null 2>&1 || true
-  stop_client_capture
+  stop_client_capture fragreply_delivered v6 "$POD6_A"
   expect_delivered "FRAGREPLY-CONTROL-ICMPV6" v6 "$POD6_A"
 
   echo "FRAGREPLY: PASS (pod reply fragments dropped for external clients on v4+v6; in-cluster, node-destined, node-sourced and ICMPv6 fragments delivered)"
