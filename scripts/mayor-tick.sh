@@ -781,7 +781,6 @@ cleanup_merged_worktrees() {
         echo "mayor-tick: branch-delete-failed: $branch could not be deleted after removing $path -- inspect by hand" >&2
         WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$path" --arg branch "$branch" '{path:$path, branch:$branch, reason:"branch-delete-failed"}')")
         WORKTREE_STALE_COUNT=$(( WORKTREE_STALE_COUNT + 1 ))
-        continue
       fi
       MERGED_PRS+=("$num")
     fi

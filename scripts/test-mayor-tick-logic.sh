@@ -102,7 +102,7 @@ invoke_tick() {
   TICK_RC=0
   local extra_args=()
   [ -n "$live_agents" ] && extra_args=(--live-agents "$live_agents")
-  TICK_OUT=$(PATH="$stub_bin:$PATH" \
+  TICK_OUT=$(cd "$repo" && PATH="$stub_bin:$PATH" \
     MAYOR_TICK_QUEUE_DIR="$repo/.claude/review-queue" \
     MAYOR_TICK_STATE_FILE="$TICK_STATE" \
     MAYOR_TICK_DASHBOARD_FILE="$repo/no-such-dashboard.md" \
@@ -1470,6 +1470,19 @@ assert "...and it reaches the state file as worktree-remove-failed, not dirty-wo
   "$([ "$(jq -r '[.worktree_anomalies[] | select(.reason=="worktree-remove-failed")] | length' "$TICK_STATE")" = "1" ] && [ "$(jq -r '[.worktree_anomalies[] | select(.reason=="dirty-worktree")] | length' "$TICK_STATE")" = "0" ] && [ "$(jq -r '.merged_prs | length' "$TICK_STATE")" = "0" ] && echo 1 || echo 0)"
 assert "...and the branch is kept -- deleting it would strand the still-present worktree" \
   "$(git -C "$SCRATCH_REPO" rev-parse --verify -q refs/heads/worker/agent-mgagent >/dev/null && echo 1 || echo 0)"
+
+build_merged_worker_repo
+git init -q --bare "$(dirname "$SCRATCH_REPO")/origin.git"
+git -C "$SCRATCH_REPO" remote add origin "$(dirname "$SCRATCH_REPO")/origin.git"
+git -C "$MG_WORKTREE" push -q origin HEAD:refs/heads/main
+: > "$SCRATCH_REPO/.git/packed-refs.lock"
+invoke_tick "$STUB_MERGED_BIN" "$SCRATCH_REPO" 0 "" "mgagent"
+assert "A branch delete that git refuses does not abort the tick -- an abort loses the state file, dashboard and every later check" \
+  "$([ -s "$TICK_STATE" ] && [ "$TICK_RC" -eq 30 ] && echo 1 || echo 0)"
+assert "...and it reaches the state file as branch-delete-failed -- otherwise the leftover branch goes unnoticed" \
+  "$([ "$(jq -r '[.worktree_anomalies[] | select(.reason=="branch-delete-failed")] | length' "$TICK_STATE")" = "1" ] && echo 1 || echo 0)"
+assert "...and the PR is still in merged_prs -- it is merged on GitHub; the failed local delete is only a cleanup anomaly" \
+  "$([ "$(jq -r '.merged_prs | length' "$TICK_STATE")" = "1" ] && echo 1 || echo 0)"
 
 build_merged_worker_repo
 git -C "$SCRATCH_REPO" remote add origin "$(dirname "$SCRATCH_REPO")/no-such-origin.git"
