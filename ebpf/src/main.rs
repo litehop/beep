@@ -81,8 +81,9 @@ use beep_common::{
     GeneveVniClass, IngressSteer, Ipv4Fragment, LbFrontBackend, LbFrontKey, PeerNodeAdmission,
     PendingForwardValue, PendingReverseValue, PendingStep, PortMemoValue, ReturnAuthorization,
     RevFlowValue, SourceRangeData, SynAck, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC,
-    FLOW_TABLE_FULL_REFUSED_SLOT, FRONT_MISS_SLOT, FRONT_MISS_SLOTS, GENEVE_OPT_CLASS, IPPROTO_TCP,
-    IPPROTO_UDP, POD_ID_OPT_LEN, REDIRECTED_RETURN_MARK, TCP_FLOW_KEY_LEN, VNI_FWD, VNI_RET,
+    FLOW_TABLE_FULL_REFUSED_SLOT, FLOW_TABLE_NEW_FLOW_SLOT, FRONT_MISS_SLOT, FRONT_MISS_SLOTS,
+    GENEVE_OPT_CLASS, IPPROTO_TCP, IPPROTO_UDP, POD_ID_OPT_LEN, REDIRECTED_RETURN_MARK,
+    TCP_FLOW_KEY_LEN, VNI_FWD, VNI_RET,
 };
 
 // `VNI_FWD`/`VNI_RET` (beep_common) distinguish the two directions;
@@ -197,7 +198,10 @@ static SOURCE_RANGES: LpmTrie<SourceRangeData, u8> = LpmTrie::with_max_entries(1
 /// back cluster-wide for `externalTrafficPolicy: Local` without a local pod),
 /// or the controller's generation-swap protocol was violated or an endpoint
 /// write failed. Slot `FLOW_TABLE_FULL_REFUSED_SLOT`: promotions `FLOW_TABLE`
-/// refused because it was full; each dropped its packet.
+/// refused because it was full; each dropped its packet. Slot
+/// `FLOW_TABLE_NEW_FLOW_SLOT`: forward rows promoted into `FLOW_TABLE`
+/// (successful forward promotions; can slightly overcount when two CPUs
+/// promote the same flow concurrently).
 #[map]
 static FRONT_MISSES: PerCpuArray<u64> = PerCpuArray::with_max_entries(FRONT_MISS_SLOTS, 0);
 
@@ -648,6 +652,7 @@ fn promote_forward(
         count_flow_table_refused();
         return None;
     }
+    count_slot(FLOW_TABLE_NEW_FLOW_SLOT);
     let _ = FWD_PENDING.remove(&flow_key);
     Some(value)
 }

@@ -24,6 +24,10 @@
 #   loader-rss.csv        ts,pid,rss_kb
 #                         one row per tick, resolved via `pgrep -f
 #                         <loader-bin-name>` + `ps -o rss=`.
+#   flow-new-rate.csv     ts,new_flows_total,new_flows_per_s
+#                         one row per tick: the cumulative new-flow counter
+#                         (FRONT_MISSES slot 2) and its rate since the previous
+#                         tick (empty on the first row).
 # ts format matches sample-run-metrics.sh: `date -u +%Y-%m-%dT%H:%M:%SZ`.
 #
 # Modes:
@@ -87,10 +91,12 @@ PIDFILE="$OUT_DIR/sample-ebpf-memory.pid"
 LOGFILE="$OUT_DIR/sample-ebpf-memory.log"
 MAP_CSV="$OUT_DIR/ebpf-map-memory.csv"
 RSS_CSV="$OUT_DIR/loader-rss.csv"
+FLOW_CSV="$OUT_DIR/flow-new-rate.csv"
 
 ensure_csv_headers() {
   [ -f "$MAP_CSV" ] || echo "ts,map_id,map_name,map_type,max_entries,bytes_memlock" > "$MAP_CSV"
   [ -f "$RSS_CSV" ] || echo "ts,pid,rss_kb" > "$RSS_CSV"
+  [ -f "$FLOW_CSV" ] || echo "ts,new_flows_total,new_flows_per_s" > "$FLOW_CSV"
 }
 
 # Unions map_ids across every pinned prog, deduping via the `seen`
@@ -132,11 +138,43 @@ sample_loader_rss() {
   echo "${ts},${pid},${rss}" >> "$RSS_CSV"
 }
 
+# FRONT_MISSES slot 2 (beep_common::FLOW_TABLE_NEW_FLOW_SLOT) summed over
+# CPUs: forward rows promoted into FLOW_TABLE (successful forward promotions; can
+# slightly overcount when two CPUs promote the same flow concurrently). Values dump as
+# 8 little-endian "0xXX" byte tokens. Prints nothing if the map is unreadable.
+read_new_flows_total() {
+  bpftool map dump pinned "$1/FRONT_MISSES" --json 2>/dev/null | jq '
+    def hexb: ascii_downcase | ltrimstr("0x") | explode | map(if . >= 97 then . - 87 else . - 48 end) | .[0] * 16 + .[1];
+    [ .[] | select((.key | if type == "array" then (map(hexb) | .[0]) else . end) == 2)
+      | .values[].value
+      | if type == "array" then (map(hexb) | to_entries | map(.value * pow(256; .key)) | add) else . end
+    ] | add // empty' 2>/dev/null || true
+}
+
+# The rate is empty on the first row and after a counter reset (loader
+# restart); the sampler's own prior tick is the baseline, so a `once` row has
+# none.
+PREV_NEW_FLOWS=""
+PREV_NEW_FLOWS_EPOCH=""
+sample_new_flows() {
+  local ts="$1" pin_dir="$2" total now rate=""
+  total="$(read_new_flows_total "$pin_dir")"
+  [ -z "$total" ] && return 0
+  now="$(date -u +%s)"
+  if [ -n "$PREV_NEW_FLOWS" ] && [ "$total" -ge "$PREV_NEW_FLOWS" ] && [ "$now" -gt "$PREV_NEW_FLOWS_EPOCH" ]; then
+    rate="$(jq -n --argjson d "$((total - PREV_NEW_FLOWS))" --argjson s "$((now - PREV_NEW_FLOWS_EPOCH))" '$d / $s * 100 | round / 100')"
+  fi
+  PREV_NEW_FLOWS="$total"
+  PREV_NEW_FLOWS_EPOCH="$now"
+  echo "${ts},${total},${rate}" >> "$FLOW_CSV"
+}
+
 sample_tick() {
   local ts
   ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   sample_maps "$ts" "$PIN_DIR"
   sample_loader_rss "$ts" "$LOADER_BIN_NAME"
+  sample_new_flows "$ts" "$PIN_DIR"
 }
 
 sampler_loop() {

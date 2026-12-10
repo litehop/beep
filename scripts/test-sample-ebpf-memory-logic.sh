@@ -101,6 +101,16 @@ case "$1 $2 $3" in
       *) exit 1 ;;
     esac
     ;;
+  "map dump pinned")
+    case "$(basename "$4")" in
+      FRONT_MISSES)
+        echo '[{"key":["0x00","0x00","0x00","0x00"],"values":[{"cpu":0,"value":["0x63","0x00","0x00","0x00","0x00","0x00","0x00","0x00"]}]},
+              {"key":["0x01","0x00","0x00","0x00"],"values":[{"cpu":0,"value":["0x09","0x00","0x00","0x00","0x00","0x00","0x00","0x00"]}]},
+              {"key":["0x02","0x00","0x00","0x00"],"values":[{"cpu":0,"value":["0x07","0x00","0x00","0x00","0x00","0x00","0x00","0x00"]},{"cpu":1,"value":["0x00","0x01","0x00","0x00","0x00","0x00","0x00","0x00"]}]}]'
+        ;;
+      *) exit 1 ;;
+    esac
+    ;;
   *) exit 1 ;;
 esac
 STUB
@@ -143,6 +153,15 @@ assert_true "once exits 0 despite one broken pinned prog in the pin-dir" "$ONCE2
 CSV2="$OUT2/ebpf-map-memory.csv"
 GOOD_ROWS2="$(awk -F, 'NR>1' "$CSV2" | wc -l | tr -d ' ')"
 assert_eq "the good prog's 2 maps (10, 11) are still sampled — one bad pin doesn't blank out the whole tick" "2" "$GOOD_ROWS2"
+
+# New-flow counter: the per-CPU slot 2 values (7 on cpu0, 256 on cpu1) must
+# sum to 263 and ignore slots 0/1 (front misses, table-full refusals) --
+# summing the wrong slot would report drops as traffic. The first row has no
+# rate: a rate needs the previous tick.
+FLOW_ROWS1="$(awk -F, 'NR>1' "$OUT1/flow-new-rate.csv")"
+FLOW_COLS="$(awk -F, 'NR==1{print $1 "|" $2 "|" $3}' "$OUT1/flow-new-rate.csv")"
+assert_eq "flow-new-rate.csv header" "ts|new_flows_total|new_flows_per_s" "$FLOW_COLS"
+assert_eq "new-flow total sums slot 2 over CPUs only, and the first row carries no rate" "263," "$(echo "$FLOW_ROWS1" | cut -d, -f2-)"
 
 # ===========================================================================
 # 3. Pidfile idempotency: `stop` on a pin-dir that was never started, and on
