@@ -4,8 +4,9 @@ Bead: beep-tkqj
 
 Answer: the 1-of-3 same-node failure (TESTB, tailnet client -> front on
 node-a -> veth pod on node-a, no Geneve) did not recur in 47 attempts, so no
-root cause is established; the evidence leans toward a rig-only transient, not
-a dataplane hairpin bug, and the rig now captures what is needed if it recurs.
+root cause is established and the flake is neither reproduced nor excluded; the
+rig now captures failure evidence only when run with `--capture`, to keep the
+default timing unperturbed.
 
 ## Measurement (2026-12-10, 09:00Z-09:47Z, same rig HEAD as PR #420)
 
@@ -15,9 +16,12 @@ a dataplane hairpin bug, and the rig now captures what is needed if it recurs.
 - 33 standalone same-node iterations against a kept rig (new backend
   responder, new client source port each, pcaps on tailscale0/vpod0/geneve0
   armed per iteration): 33 PASS.
-- Failure rate observed: 0/47, versus 1/3 originally. At the original rate the
-  chance of 0 failures in 47 is ~1e-8, so the original failure was
-  state-dependent, not a steady-state dataplane fault.
+- Failure rate observed: 0/47, versus 1/3 originally. The 33 iterations reuse
+  one kept rig and are not independent of the 14 cases, so 47 is an upper
+  bound on the effective sample. 0/47 only bounds the true failure rate below
+  about 6% (95% confidence); that is compatible with the original 1-of-3
+  observation, which came from a tiny sample. This run neither reproduces nor
+  rules out the flake.
 
 ## Does the rig use the beep-8uk1 setup for the same-node case?
 
@@ -30,17 +34,18 @@ same configuration on node-a, which fits the original report that the failure
 appeared "both on stock rules and with the ts-input workaround" (it is not
 related to the 8uk1 drop).
 
-## Why a dataplane bug is unlikely
+## Dataplane path (no evidence either way)
 
 TESTB path: packet enters node-a `tailscale0` (iif tailscale0, so ts-input
 `-s 100.64.0.0/10 ! -i tailscale0 -j DROP` does not match), is DNAT'd to the
 veth pod and forwarded through FORWARD/ts-forward; the pod reply returns via
-vpod0 and is un-DNAT'd and sent out tailscale0. All of this is deterministic
-per flow; 47 flows with distinct source ports exercised the flow-table insert
-path each time. The original observation "ts-forward saw only the pod's reply"
-means the SYN was forwarded and the pod answered, so loss was on the reply leg
-(pod -> tailscale0 -> client) or on the client side, which depends on
-tailscaled's WireGuard session, not on beep state.
+vpod0 and is un-DNAT'd and sent out tailscale0. The original observation
+"ts-forward saw only the pod's reply" suggests the SYN was forwarded and the
+pod answered, but that inference is unproven: no capture of the failed run
+exists. Two details do not fit it cleanly. A stale responder (hypothesis 1)
+would return a wrong body (as TEST2 did, `200 2` instead of `200 20000`),
+whereas TESTB failed as a missing reply, not a wrong body. So the TEST2 race
+is a suspect for the class of rig races, not a demonstrated cause of TESTB.
 
 ## Ranked hypotheses (none verified)
 
@@ -65,11 +70,15 @@ tailscaled's WireGuard session, not on beep state.
 
 ## What changed in the rig
 
-On a TESTB failure the rig now prints, from node-a: pcaps of tailscale0,
-vpod0 and geneve0 for the failed curl, and `iptables-save -c` plus
+On a TESTB failure with `--capture`, the rig prints, from node-a: pcaps of
+tailscale0, vpod0 and geneve0 for the failed curl, and `iptables-save -c` plus
 `nft list ruleset` (per-rule counters) before and after the curl, in addition
-to the existing pod/FRONT_META dump. A recurrence will therefore carry the
-evidence the review asked for.
+to the existing pod/FRONT_META dump. Capture is opt-in because arming it adds
+about 2 s (three 0.5 s tcpdump starts plus counter dumps) immediately before
+the curl, inside the suspected stale-responder race window, and could mask the
+flake. Capture-call failures (for example no geneve0) are recorded as capture
+errors instead of aborting the run. A failure in a default run should be
+rerun with `--capture`.
 
 ## Not done
 
