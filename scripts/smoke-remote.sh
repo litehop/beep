@@ -652,25 +652,31 @@ echo "CLIENT-IP-AFFINITY: PASS (${AFF_CONNECTIONS} new connections from ${CLIENT
 
 # Drives one POST with a 256 KiB body and a 256 KiB reply through a front and
 # checks, on the wire at the Geneve underlay (`lo`, since the backend node is
-# this node): the forward option is the 24-byte pod-id TLV carrying the target
-# port; a full-size (1500-byte inner) packet crossed in BOTH directions, so the
-# 24-byte options fit; and neither payload was corrupted.
+# this node): the forward option is the pod-id TLV carrying the target port,
+# 12 bytes for a v4 pod and 24 for a v6 pod; a full-size (1500-byte inner)
+# packet crossed in BOTH directions (the return echo has the same per-family
+# length); and neither payload was corrupted.
 #   $1 label  $2 nc family flag  $3 pod ip  $4 backend port  $5 front url
 #   $6 pod ip as 32 hex chars (v4 pods v4-mapped)  $7 target port as 4 hex chars (wire order)
 FULL_PAYLOAD="/tmp/beep-smoke-full-payload.bin"
 FULL_REPLY="/tmp/beep-smoke-full-reply.bin"
 FULL_REQUEST_SEEN="/tmp/beep-smoke-full-request.bin"
 FULL_GOT="/tmp/beep-smoke-full-got.bin"
-FULL_FRAME_BYTES=1574 # 14 outer eth + 20 IP + 8 UDP + 8 Geneve + 24 option + 1500 inner IP
 full_size_leg() {
   local label="$1" ncflag="$2" pod="$3" port="$4" url="$5" pod_hex="$6" port_hex="$7"
   local cap_opt=/tmp/beep-smoke-cap-opt.txt cap_fwd=/tmp/beep-smoke-cap-fwd.txt cap_ret=/tmp/beep-smoke-cap-ret.txt
   # Captures select this leg's frames by pod IP (option data, udp offset 20) and
   # Geneve protocol type (udp offset 10), so a late frame from the previous leg
-  # cannot satisfy them.
-  local ethertype=0x0800
-  [ "$ncflag" = "-6" ] && ethertype=0x86dd
-  local pod_match="udp[20:4] = 0x${pod_hex:0:8} and udp[24:4] = 0x${pod_hex:8:8} and udp[28:4] = 0x${pod_hex:16:8} and udp[32:4] = 0x${pod_hex:24:8}"
+  # cannot satisfy them. Option length, Geneve opt-len word, address bytes and
+  # frame length depend on the pod's family: 14 outer eth + 20 IP + 8 UDP + 8
+  # Geneve + option + 1500 inner IP.
+  local ethertype=0x0800 opt_len=12 opt_words=03 type_len=0102 addr_hex="${pod_hex:24:8}"
+  local pod_match="udp[20:4] = 0x${pod_hex:24:8}"
+  if [ "$ncflag" = "-6" ]; then
+    ethertype=0x86dd opt_len=24 opt_words=06 type_len=0105 addr_hex="$pod_hex"
+    pod_match="udp[20:4] = 0x${pod_hex:0:8} and udp[24:4] = 0x${pod_hex:8:8} and udp[28:4] = 0x${pod_hex:16:8} and udp[32:4] = 0x${pod_hex:24:8}"
+  fi
+  local FULL_FRAME_BYTES=$((14 + 20 + 8 + 8 + opt_len + 1500))
   rm -f "$cap_opt" "$cap_fwd" "$cap_ret" "$FULL_REQUEST_SEEN" "$FULL_GOT"
   nohup bash -c "{ sleep 2; printf 'HTTP/1.1 200 OK\r\nContent-Length: 262144\r\nConnection: close\r\n\r\n'; cat ${FULL_REPLY}; } | nc ${ncflag} -l -N ${pod} ${port} >${FULL_REQUEST_SEEN} 2>/dev/null" >/dev/null 2>&1 &
   disown
@@ -704,25 +710,26 @@ full_size_leg() {
     echo "FULL-SIZE ${label}: PARTIAL (BEEP_SMOKE_ALLOW_NO_TCPDUMP=1: wire-option/frame-size assertions SKIPPED; payload integrity PASS, 256 KiB each way)"
     return 0
   fi
-  # Geneve header (8 bytes at frame offset 42: opt-len 6 words, inner
-  # protocol type 0x0800/0x86dd, VNI 100) then the option: class ffff, type 01, 5 data
-  # words, pod ip, target port, 2 pad bytes.
+  # Geneve header (8 bytes at frame offset 42: opt-len in 4-byte words, inner
+  # protocol type 0x0800/0x86dd, VNI 100) then the option: class ffff, type 01,
+  # data words (2 for v4, 5 for v6), pod ip (4 or 16 bytes), target port,
+  # 2 pad bytes.
   local hex want
   hex=$(sed -n 's/^[[:space:]]*0x[0-9a-f]*:[[:space:]]*//p' "$cap_opt" | tr -d ' \n')
-  want="0600${ethertype#0x}00006400ffff0105${pod_hex}${port_hex}0000"
-  [ "${hex:84:64}" = "$want" ] || {
-    echo "FAIL: ${label} forward Geneve header+option on the wire is '${hex:84:64}', expected '${want}' -- the forward option must be 24 bytes and carry the target port so decap needs no front lookup" >&2
+  want="${opt_words}00${ethertype#0x}00006400ffff${type_len}${addr_hex}${port_hex}0000"
+  [ "${hex:84:$((16 + opt_len * 2))}" = "$want" ] || {
+    echo "FAIL: ${label} forward Geneve header+option on the wire is '${hex:84:$((16 + opt_len * 2))}', expected '${want}' -- the forward option must be ${opt_len} bytes and carry the target port so decap needs no front lookup" >&2
     exit 1
   }
   [ -s "$cap_fwd" ] || {
-    echo "FAIL: ${label} no forward-leg Geneve frame of exactly ${FULL_FRAME_BYTES} bytes seen on lo -- a full-size (1500-byte inner) packet with the 24-byte option never crossed" >&2
+    echo "FAIL: ${label} no forward-leg Geneve frame of exactly ${FULL_FRAME_BYTES} bytes seen on lo -- a full-size (1500-byte inner) packet with the ${opt_len}-byte option never crossed" >&2
     exit 1
   }
   [ -s "$cap_ret" ] || {
     echo "FAIL: ${label} no return-leg Geneve frame of exactly ${FULL_FRAME_BYTES} bytes seen on lo" >&2
     exit 1
   }
-  echo "FULL-SIZE ${label}: PASS (forward option on the wire = 24 B carrying port ${port_hex}; ${FULL_FRAME_BYTES}-byte Geneve frames crossed both directions; 256 KiB each way intact)"
+  echo "FULL-SIZE ${label}: PASS (forward option on the wire = ${opt_len} B carrying port ${port_hex}; ${FULL_FRAME_BYTES}-byte Geneve frames crossed both directions; 256 KiB each way intact)"
 }
 
 echo "==> full-size packets: single-segment skbs so TCP emits 1500-byte packets instead of GSO aggregates"

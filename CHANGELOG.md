@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-11
+
+### Changed
+
+- **BREAKING (wire format):** the forward pod-id and return front-echo Geneve
+  options are 12 B (4 B TLV header, 4 B IPv4 address, 2 B port, 2 B pad) for
+  IPv4 pods and fronts, down from 24 B; IPv6 stays 24 B. Same TLV types, told
+  apart by the length word (2 vs 5); decap drops any other combination. Encap
+  overhead for IPv4 traffic is 48 B (v4 underlay) / 68 B (v6); the max pod MTU
+  of an IPv4-only cluster on a 1500 underlay rises from 1440/1420 to
+  1452/1432. Clusters with any IPv6 pod or front keep 60/80 B (1440/1420)
+  (`deploy/README.md` "MTU requirement"). Nodes must run the same version.
+
 ## [0.10.0] - 2026-12-10
 
 ### Changed

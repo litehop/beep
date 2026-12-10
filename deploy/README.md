@@ -490,17 +490,20 @@ does not set an MTU on `geneve0` and does not clamp TCP MSS, so the pod MTU,
 which your CNI owns, is the only size limit on tunnelled packets.
 
 Overhead = outer IP (20 for v4, 40 for v6) + UDP (8) + Geneve header (8) +
-beep's pod-id option (24): **60 B on a v4 underlay, 80 B on a v6 underlay**
-(`geneve_overhead` in `common/src/lib.rs`). `geneve0` is an L3 device
-(`innerprotoinherit`), so there is no inner Ethernet header. A dual-stack
-cluster whose underlay can carry v6 between nodes needs the 80 B budget.
+beep's address option (12 for an IPv4 pod or front, 24 for an IPv6 one;
+`geneve_overhead` in `common/src/lib.rs`). `geneve0` is an L3 device
+(`innerprotoinherit`), so there is no inner Ethernet header. Size the pod MTU
+for the largest option the node can send: **an IPv4-only cluster needs 48 B on
+a v4 underlay and 68 B on a v6 underlay; a cluster with any IPv6 pod or front
+(including dual-stack) needs 60 B and 80 B.** A cluster whose underlay can
+carry v6 between nodes needs the v6-underlay column.
 
-| Underlay MTU | Max pod MTU, v4 underlay | Max pod MTU, v6 underlay |
-|--------------|--------------------------|--------------------------|
-| 1500         | 1440                     | 1420                     |
-| 1460 (GCP)   | 1400                     | 1380                     |
-| 1280 (Tailscale `tailscale0`) | 1220    | 1200                     |
-| 9000 (jumbo) | 8940                     | 8920                     |
+| Underlay MTU | IPv4-only: v4 / v6 underlay | With IPv6 pods: v4 / v6 underlay |
+|--------------|-----------------------------|----------------------------------|
+| 1500         | 1452 / 1432                 | 1440 / 1420                      |
+| 1460 (GCP)   | 1412 / 1392                 | 1400 / 1380                      |
+| 1280 (Tailscale `tailscale0`) | 1232 / 1212 | 1220 / 1200                     |
+| 9000 (jumbo) | 8952 / 8932                 | 8940 / 8920                      |
 
 **What happens if the pod MTU is larger.** Full-size pod packets then exceed
 the underlay MTU once encapsulated. beep sets no DF bit on the outer packet and
@@ -537,8 +540,8 @@ usually applies only to pods created afterwards; check your CNI's
 documentation and restart pods as needed.
 
 A CNI that sizes pods as `underlay - its own overhead` (for example flannel
-VXLAN, 1460 - 50 = 1410) is too large by 24 B on a v4 underlay and 44 B on a
-v6 underlay; set it explicitly to the value from the table.
+VXLAN, 1460 - 50 = 1410) is too large by 10 B on a v4 underlay with IPv6 pods
+(it fits an IPv4-only cluster); set it explicitly to the value from the table.
 
 ## Tailscale
 

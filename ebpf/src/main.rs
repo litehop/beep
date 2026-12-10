@@ -68,37 +68,29 @@ use aya_ebpf::{
 };
 use beep_common::{
     address_rewrite_checksums, backend_port_resolution, decap_forward_pod_admission,
-    decode_pod_id_option, egress_fragment_verdict, egress_return_admission,
-    egress_return_early_verdict, encode_flow_key, encode_pod_id_option, encode_tcp_flow_key,
-    flow_step, flow_step_flags, forward_admission, front_flow_hash, fwd_pending_affinity_pin,
-    geneve_vni_class, ingress_steer, ipv4_fragment, ipv4_mapped_v6, ipv6_is_real_fragment,
-    is_redirected_return_mark, node_allow_key, occupant_conflicts, peer_node_admission,
-    pending_client_step, pending_return_step, promote_reverse_pair, resolve_backend_src_port,
-    return_authorization, reverse_occupant, source_admitted, source_range_prefix_len,
-    tunnel_remote_addr, unmap_ipv4, AddressRewriteChecksums, BackendPortDecision,
-    BackendPortResolution, Config, DecapForwardPodAdmission, EgressFragmentVerdict,
-    EgressReturnAdmission, FlowDirection, FlowKey, FlowSide, FlowStep, FlowValue, ForwardAdmission,
-    ForwardFlowValue, FrontEndpoint, FrontEndpointKey, FrontMeta, FwdPendingPin, GcParity,
-    GeneveVniClass, IngressSteer, Ipv4Fragment, LbFrontBackend, LbFrontKey, PeerNodeAdmission,
-    PendingForwardValue, PendingReverseValue, PendingStep, PortMemoValue, ReturnAuthorization,
-    RevFlowValue, SourceRangeData, SynAck, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC,
+    decode_addr_option, egress_fragment_verdict, egress_return_admission,
+    egress_return_early_verdict, encode_flow_key, encode_tcp_flow_key, flow_step, flow_step_flags,
+    forward_admission, front_flow_hash, fwd_pending_affinity_pin, geneve_vni_class, ingress_steer,
+    ipv4_fragment, ipv4_mapped_v6, ipv6_is_real_fragment, is_redirected_return_mark,
+    node_allow_key, occupant_conflicts, peer_node_admission, pending_client_step,
+    pending_return_step, promote_reverse_pair, resolve_backend_src_port, return_authorization,
+    reverse_occupant, source_admitted, source_range_prefix_len, tunnel_remote_addr, unmap_ipv4,
+    AddrOption, AddressRewriteChecksums, BackendPortDecision, BackendPortResolution, Config,
+    DecapForwardPodAdmission, EgressFragmentVerdict, EgressReturnAdmission, FlowDirection, FlowKey,
+    FlowSide, FlowStep, FlowValue, ForwardAdmission, ForwardFlowValue, FrontEndpoint,
+    FrontEndpointKey, FrontMeta, FwdPendingPin, GcParity, GeneveVniClass, IngressSteer,
+    Ipv4Fragment, LbFrontBackend, LbFrontKey, PeerNodeAdmission, PendingForwardValue,
+    PendingReverseValue, PendingStep, PortMemoValue, ReturnAuthorization, RevFlowValue,
+    SourceRangeData, SynAck, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC,
     EGRESS_FRAGMENT_DROP_SLOT, FLOW_TABLE_FULL_REFUSED_SLOT, FLOW_TABLE_NEW_FLOW_SLOT,
-    FRONT_MISS_SLOT, FRONT_MISS_SLOTS, GENEVE_OPT_CLASS, IPPROTO_FRAGMENT, IPPROTO_TCP,
-    IPPROTO_UDP, POD_ID_OPT_LEN, REDIRECTED_RETURN_MARK, TCP_FLOW_KEY_LEN, VNI_FWD, VNI_RET,
+    FRONT_MISS_SLOT, FRONT_MISS_SLOTS, GENEVE_OPT_TYPE_FRONT_ECHO, GENEVE_OPT_TYPE_POD_ID,
+    IPPROTO_FRAGMENT, IPPROTO_TCP, IPPROTO_UDP, REDIRECTED_RETURN_MARK, TCP_FLOW_KEY_LEN, VNI_FWD,
+    VNI_RET,
 };
 
 // `VNI_FWD`/`VNI_RET` (beep_common) distinguish the two directions;
 // `geneve_ingress` dispatches on them in one program, one TCX attachment, so
 // two programs never race to terminally-`TC_ACT_OK` the same chain.
-
-/// Return-leg option: `LB_FRONT_IP:LB_FRONT_PORT` echo, captured by the
-/// backend before it DNATs and echoed back so the ingress can un-DNAT
-/// without its own state lookup racing the encap. Widened the same way as
-/// the forward option (`beep_common::GENEVE_OPT_TYPE_POD_ID`): front_ip is
-/// the full 16 bytes (opt[4..20]), plus front_port (2 bytes, opt[20..22]) and
-/// 2 bytes of padding to round the option's data length up to a 4-byte-word
-/// multiple (RFC 8926 SS3.4).
-const GENEVE_OPT_TYPE_FRONT_ECHO: u8 = 0x02;
 
 const ETH_HLEN: usize = 14;
 const ETH_P_IPV4: u16 = 0x0800u16.to_be();
@@ -1041,6 +1033,22 @@ fn redirect_to_geneve<const N: usize>(
     Some(TC_ACT_REDIRECT)
 }
 
+/// `redirect_to_geneve` for an `AddrOption`: one const-sized helper call per
+/// length.
+#[inline(always)]
+fn redirect_to_geneve_addr(
+    ctx: &TcContext,
+    geneve_ifindex: u32,
+    remote: &[u8; 16],
+    vni: u32,
+    opt: AddrOption,
+) -> Option<i32> {
+    match opt {
+        AddrOption::V4(opt) => redirect_to_geneve(ctx, geneve_ifindex, remote, vni, opt),
+        AddrOption::V6(opt) => redirect_to_geneve(ctx, geneve_ifindex, remote, vni, opt),
+    }
+}
+
 /// Hook 1: ingress classifier on the physical uplink, every node (forward
 /// leg). Classifies LB-front-IP:PORT traffic, stamps Geneve metadata, redirects to
 /// `geneve0`. Everything else passes through untouched -- this hook sees
@@ -1146,12 +1154,12 @@ fn uplink_ingress_encap(ctx: &TcContext, ingress_ifindex: u32, flow: IngressFlow
 
     let geneve_ifindex = CONFIG.get(0)?.geneve_ifindex;
 
-    redirect_to_geneve(
+    redirect_to_geneve_addr(
         ctx,
         geneve_ifindex,
         &backend.backend_node_ip,
         VNI_FWD,
-        encode_pod_id_option(&backend.pod_ip, target_port),
+        AddrOption::new(GENEVE_OPT_TYPE_POD_ID, &backend.pod_ip, target_port),
     )
 }
 
@@ -1487,11 +1495,11 @@ fn try_geneve_decap_forward(
     }
 
     // The Geneve option and the POD_TARGETS membership gate it feeds are
-    // both family-agnostic (module doc's option-widening: the pod-id TLV is
-    // always the full dual-stack `[u8; 16]` shape) -- read and check them
-    // once here, before the inner packet's own family is even known, so
-    // `_v4`/`_v6` below don't each need their own copy of this block.
-    let mut opt = [0u8; POD_ID_OPT_LEN];
+    // both family-agnostic (`decode_addr_option` returns an IPv4-mapped
+    // `[u8; 16]` for the 12-byte form) -- read and check them once here,
+    // before the inner packet's own family is even known, so `_v4`/`_v6`
+    // below don't each need their own copy of this block.
+    let mut opt = [0u8; 24];
     // SAFETY: `ctx.as_ptr()` is the live skb; `opt` is a stack array of
     // exactly `opt.len()` bytes.
     let opt_len = unsafe {
@@ -1501,13 +1509,11 @@ fn try_geneve_decap_forward(
             opt.len() as u32,
         )
     };
-    // The helper returns the option's actual length: anything but the exact
-    // forward-option length (e.g. a pre-widening 20-byte option, zero-padded
-    // into `opt`) would yield a bogus target port.
-    if opt_len != POD_ID_OPT_LEN as i64 {
-        return Some(TC_ACT_SHOT);
-    }
-    let Some((pod_ip_v6, target_port)) = decode_pod_id_option(&opt) else {
+    // The helper returns the option's actual length; the decoder accepts
+    // only the 12- and 24-byte forms, so a truncated or unknown option never
+    // yields a bogus pod or target port.
+    let Some((pod_ip_v6, target_port)) = decode_addr_option(GENEVE_OPT_TYPE_POD_ID, &opt, opt_len)
+    else {
         return Some(TC_ACT_SHOT);
     };
 
@@ -1868,27 +1874,24 @@ fn try_geneve_decap_return(ctx: &TcContext, tkey: &bpf_tunnel_key, used_ipv6: bo
         return Some(TC_ACT_SHOT);
     }
 
-    // The Geneve front-echo option is family-agnostic (module doc's option-
-    // widening), same as forward-decap's pod-id option -- read it once here
-    // before the inner packet's own family is known.
+    // The Geneve front-echo option is family-agnostic, same as forward-
+    // decap's pod-id option -- read it once here before the inner packet's
+    // own family is known.
     let mut opt = [0u8; 24];
     // SAFETY: `ctx.as_ptr()` is the live skb; `opt` is a stack array of
     // exactly `opt.len()` bytes.
-    if unsafe {
+    let opt_len = unsafe {
         bpf_skb_get_tunnel_opt(
             ctx.as_ptr().cast(),
             opt.as_mut_ptr().cast(),
             opt.len() as u32,
         )
-    } < 0
-    {
+    };
+    let Some((front_ip_v6, front_port)) =
+        decode_addr_option(GENEVE_OPT_TYPE_FRONT_ECHO, &opt, opt_len)
+    else {
         return Some(TC_ACT_SHOT);
-    }
-    if opt[0..2] != GENEVE_OPT_CLASS.to_ne_bytes() || opt[2] != GENEVE_OPT_TYPE_FRONT_ECHO {
-        return Some(TC_ACT_SHOT);
-    }
-    let front_ip_v6: [u8; 16] = opt[4..20].try_into().ok()?;
-    let front_port = u16::from_ne_bytes(opt[20..22].try_into().ok()?);
+    };
 
     match ctx.load::<u8>(0).ok()? >> 4 {
         4 => try_geneve_decap_return_v4(ctx, front_ip_v6, front_port),
@@ -2359,14 +2362,13 @@ fn try_uplink_egress_return_headers_v4<const L2_HLEN: usize>(ctx: &TcContext) ->
 
     let geneve_ifindex = CONFIG.get(0)?.geneve_ifindex;
 
-    let mut opt = [0u8; 24];
-    opt[0..2].copy_from_slice(&GENEVE_OPT_CLASS.to_ne_bytes());
-    opt[2] = GENEVE_OPT_TYPE_FRONT_ECHO;
-    opt[3] = 5; // opt_data length in 4-byte words (16 + 2 + 2 padding bytes).
-    opt[4..20].copy_from_slice(&rev.front_ip);
-    opt[20..22].copy_from_slice(&rev.front_port.to_ne_bytes());
-
-    redirect_to_geneve(ctx, geneve_ifindex, &rev.ingress_node_ip, VNI_RET, opt)
+    redirect_to_geneve_addr(
+        ctx,
+        geneve_ifindex,
+        &rev.ingress_node_ip,
+        VNI_RET,
+        AddrOption::new(GENEVE_OPT_TYPE_FRONT_ECHO, &rev.front_ip, rev.front_port),
+    )
 }
 
 /// Verdict for a TCP/UDP fragment leaving the uplink, called with a v4
@@ -2490,14 +2492,13 @@ fn try_uplink_egress_return_headers_v6<const L2_HLEN: usize>(ctx: &TcContext) ->
 
     let geneve_ifindex = CONFIG.get(0)?.geneve_ifindex;
 
-    let mut opt = [0u8; 24];
-    opt[0..2].copy_from_slice(&GENEVE_OPT_CLASS.to_ne_bytes());
-    opt[2] = GENEVE_OPT_TYPE_FRONT_ECHO;
-    opt[3] = 5; // opt_data length in 4-byte words (16 + 2 + 2 padding bytes).
-    opt[4..20].copy_from_slice(&rev.front_ip);
-    opt[20..22].copy_from_slice(&rev.front_port.to_ne_bytes());
-
-    redirect_to_geneve(ctx, geneve_ifindex, &rev.ingress_node_ip, VNI_RET, opt)
+    redirect_to_geneve_addr(
+        ctx,
+        geneve_ifindex,
+        &rev.ingress_node_ip,
+        VNI_RET,
+        AddrOption::new(GENEVE_OPT_TYPE_FRONT_ECHO, &rev.front_ip, rev.front_port),
+    )
 }
 
 /// Rewrites one address:port pair in place (dst for forward DNAT, src for

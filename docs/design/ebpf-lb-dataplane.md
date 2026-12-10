@@ -60,8 +60,8 @@ else the ExternalIP. (2)
 Ingress picks a backend (see Backend selection), writes a flow-affinity
 entry keyed on the forward tuple `(CLIENT_IP, SRC_PORT, FRONT_IP,
 FRONT_PORT, proto)`, and (3) stamps Geneve metadata (remote = backend
-node, fixed VNI, a 24-byte pod-identifier option carrying pod IP and
-target port), redirects to `geneve0`; inner packet untouched.
+node, fixed VNI, a pod-identifier option carrying pod IP and
+target port: 12 bytes for a v4 pod, 24 for a v6 pod), redirects to `geneve0`; inner packet untouched.
 (4) Backend decaps, reads `FRONT_IP:FRONT_PORT` off the still-untouched
 inner dst *before* rewriting anything, writes a reverse-flow entry
 storing that front IP plus the ingress node's address, rewrites dst to
@@ -313,12 +313,18 @@ flows pass to the host unbalanced (an absent front is not a front).
   treated as a pod.
 
 - **Geneve option encoding**: raw pod IP plus the wire-order target port
-  for the pod identifier (24 bytes, the same length as the return option, so
-  the forward leg needs no more underlay headroom: inner L3 ≤ underlay MTU −
-  60 on a v4 underlay, − 80 on v6; `geneve0` is an L3 device created with
-  `innerprotoinherit`, so the inner packet has no Ethernet header and the
-  Geneve protocol type is 0x0800/0x86DD); raw `FRONT_IP:FRONT_PORT` for the
-  front-IP echo. Compact alternatives cost a map-ordering/id-collision
+  for the pod identifier, raw `FRONT_IP:FRONT_PORT` for the front-IP echo.
+  Both TLVs have two forms of one type: 12 bytes for an IPv4 address (4 B TLV
+  header, 4 B address, 2 B port, 2 B pad; length word 2) and 24 bytes for
+  IPv6 (16 B address; length word 5). Decap accepts only those two
+  class/type/length combinations, using the option length the kernel
+  reports, and drops anything else. Inner L3 ≤ underlay MTU − overhead, where
+  overhead is outer IP (20/40) + 8 + 8 + option: 48 on a v4 underlay and 68
+  on v6 for IPv4 traffic, 60 and 80 for IPv6 traffic. The pod MTU is one
+  value per node, so it is sized for the 24-byte option whenever any pod or
+  front is IPv6. `geneve0` is an L3 device created with `innerprotoinherit`,
+  so the inner packet has no Ethernet header and the Geneve protocol type is
+  0x0800/0x86DD. Compact alternatives cost a map-ordering/id-collision
   surface for little savings — the echo is load-bearing (see Conntrack), not
   cosmetic. The backend's decap reads the target port from the option and
   never looks the front up.
