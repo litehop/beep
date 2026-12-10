@@ -480,7 +480,8 @@ Rationale: `docs/decisions/geneve-underlay-trust-model.md`.
 
 ## MTU requirement
 
-**Risk: if the pod MTU is too large, large transfers can stall silently.**
+**Risk: if the pod MTU is too large, the Geneve outer packets are fragmented,
+and large transfers can stall silently where the underlay drops fragments.**
 Configure the pod MTU in your CNI as described below; do not rely on the
 underlay or on path MTU discovery to compensate.
 
@@ -503,16 +504,18 @@ cluster whose underlay can carry v6 between nodes needs the 94 B budget.
 **What happens if the pod MTU is larger.** Full-size pod packets then exceed
 the underlay MTU once encapsulated. beep sets no DF bit on the outer packet and
 does not ensure a Packet Too Big reaches the pod, so don't rely on path MTU
-discovery to fix an oversized pod MTU. The only thing that lets such packets
-through is the underlay delivering outer IP fragments. Wherever fragments are
-dropped or policed (cloud firewalls and security groups, some load balancers,
-NAT devices, hardware filters), large transfers stall or fail silently while
-small requests keep working, which is easy to misread as an application bug.
-It also affects UDP (including QUIC), where an MSS clamp would not help. An
-oversized pod MTU can appear to work on a lenient underlay; verify your
-underlay rather than relying on it. beep's Geneve decap also drops fragments,
-so on a 1280-byte mesh a pod MTU above 1206 (v4) or 1186 (v6) stalls the flow
-silently.
+discovery to fix an oversized pod MTU. The kernel IP-fragments the outer
+packet in both directions and the receiving node reassembles it before
+`geneve0`; beep's decap sees only whole packets, so it does not stall the flow.
+The cost is fragmentation overhead, and the flow works only while the underlay
+delivers outer IP fragments. Wherever fragments are dropped or policed (cloud
+firewalls and security groups, some load balancers, NAT devices, hardware
+filters), large transfers stall or fail silently while small requests keep
+working, which is easy to misread as an application bug. It also affects UDP
+(including QUIC), where an MSS clamp would not help. Verify your underlay
+rather than relying on it. Measured on a 1280-byte `tailscale0`: pod MTU 1500
+fragmented the outer packets in both directions and reassembled without
+failures or stalls; pod MTU 1206 produced no fragments.
 
 **Replies must also fit the client path.** beep cannot translate IP fragments,
 so a pod reply larger than the path MTU (for example a large UDP DNS answer)
@@ -535,6 +538,33 @@ documentation and restart pods as needed.
 A CNI that sizes pods as `underlay - its own overhead` (for example flannel
 VXLAN, 1460 - 50 = 1410) is too large by 24 B on a v4 underlay and 44 B on a
 v6 underlay; set it explicitly to the value from the table.
+
+## Tailscale
+
+Supported setup: run `tailscaled --netfilter-mode=nodivert` (live:
+`tailscale set --netfilter-mode=nodivert`) and install an ACCEPT rule for
+decapped client packets ahead of the jump to `ts-input`, on every node.
+
+With stock rules, `ts-input` drops `saddr 100.64.0.0/10 iifname != tailscale0`.
+A client whose source is a tailnet address reaches a front on another node as a
+Geneve packet; the backend node decaps it onto `geneve0` and delivers it
+locally, so `ts-input` drops it and the client times out. Clients outside
+`100.64.0.0/10` are unaffected.
+
+```sh
+iptables -I INPUT 1 -j ts-input
+iptables -I INPUT 1 -i geneve0 -s 100.64.0.0/10 -d <pod-cidr> -j ACCEPT
+iptables -I FORWARD 1 -j ts-forward
+```
+
+`nodivert` makes tailscaled keep its `ts-*` chains but stop jumping to them, so
+the rules above are not removed when tailscaled restarts and `ts-input` and
+`ts-forward` still apply to everything else, keeping the anti-spoof DROP. The
+rules themselves are not persistent across reboot; install them from your
+node's firewall configuration. Two alternatives lose protection and are not
+supported: a bare ACCEPT inserted into `ts-input` is lost when tailscaled
+restarts, and `--netfilter-mode=off` drops Tailscale's `100.64.0.0/10`
+anti-spoof DROP and subnet MASQUERADE.
 
 ## QUIC / HTTP/3
 
