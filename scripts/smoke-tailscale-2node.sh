@@ -269,13 +269,22 @@ extra_cases() {
   fi
   start_backends 2
   i0="$(remote "$VM_A" chain-pkts ts-input)"; f0="$(remote "$VM_A" chain-pkts ts-forward)"; fw0="$(remote "$VM_A" chain-pkts FORWARD)"
+  local ifc
+  for ifc in tailscale0 vpod0 geneve0; do remote "$VM_A" start-tcpdump "$ifc"; done
+  local fwb
+  fwb="$(remote "$VM_A" fw-counters 2>&1)"
   r="$(curl_client "http://${IP_A}:${LOCAL_FRONT_PORT}/" 8)"
+  for ifc in tailscale0 vpod0 geneve0; do remote "$VM_A" stop-tcpdump "$ifc"; done
   i1="$(remote "$VM_A" chain-pkts ts-input)"; f1="$(remote "$VM_A" chain-pkts ts-forward)"; fw1="$(remote "$VM_A" chain-pkts FORWARD)"
   local detail="$VM_A per-rule packet counters before -> after: ts-input [$i0] -> [$i1]; ts-forward [$f0] -> [$f1]; FORWARD [$fw0] -> [$fw1]"
   if [ "$r" = "0 200 2" ]; then
     record "TESTB-SAMENODE-TAILNET-CLIENT-$phase" PASS "tailnet client $IP_C -> front ${IP_A}:${LOCAL_FRONT_PORT} -> veth pod on $VM_A (no Geneve); 200 'OK'; $detail"
   else
     record "TESTB-SAMENODE-TAILNET-CLIENT-$phase" FAIL "curl='$r'; $detail"
+    for ifc in tailscale0 vpod0 geneve0; do echo "--- $VM_A $ifc pcap during the failed curl"; remote "$VM_A" read-pcap "$ifc" || true; done
+    echo "--- $VM_A iptables-save -c / nft ruleset BEFORE the failed curl"; echo "$fwb"
+    echo "--- $VM_A iptables-save -c / nft ruleset AFTER the failed curl"
+    remote "$VM_A" fw-counters || true
     remote "$VM_A" dump-local-pod "$LOCAL_POD_IP"
     remote "$VM_A" dump-evidence | sed -n '/== FRONT_META ==/,$p'
   fi
