@@ -134,6 +134,7 @@ cleanup() {
   for vm in "$VM_A" "$VM_B"; do
     limactl shell "$vm" -- sudo rm -rf "$PIN_DIR" >/dev/null 2>&1 || true
     limactl shell "$vm" -- sudo ip link del geneve0 >/dev/null 2>&1 || true
+    [ -z "${FRAG_ORIG_MTU:-}" ] || limactl shell "$vm" -- sudo ip link set eth0 mtu "$FRAG_ORIG_MTU" >/dev/null 2>&1 || true
     limactl shell "$vm" -- sudo bash -c '
       if [ -f /tmp/beep-k3s-controller-rpfilter-all.saved ]; then
         sysctl -w net.ipv4.conf.all.rp_filter="$(cat /tmp/beep-k3s-controller-rpfilter-all.saved)" >/dev/null 2>&1 || true
@@ -701,6 +702,75 @@ CLOSED_FWD="$(closed_rows "$VM_A" 00)"
 [ "$((FWD_AFTER - FWD_BEFORE))" -le "$((N_COLLIDE + 4))" ] || leg_fail "LEG-I: FAIL ($N_COLLIDE closed connections through $VM_A left $((FWD_AFTER - FWD_BEFORE)) new forward rows)"
 [ "$CLOSED_FWD" -ge "$((N_COLLIDE / 2))" ] || leg_fail "LEG-I: FAIL (only $CLOSED_FWD of $N_COLLIDE closed connections through $VM_A have their forward row marked closed)"
 echo "LEG-I colliding-source-ports: PASS ($((N_COLLIDE * 2)) connections over $N_COLLIDE colliding pairs all answered although closed rows linger; $CLOSED_FWD ingress forward rows marked closed)"
+
+# (k) flannel VXLAN outer fragments: the egress fragment drop must not touch them. With the underlay
+# MTU under the 1500-byte VXLAN outer packets, a pod-to-pod download from node-b to node-a leaves
+# node-b as IP fragments sourced from node-b's own address (a node address, so never beep's reply to
+# drop). A dropped fragment would stall the transfer and move FRONT_MISSES slot 3 (the fragment-drop
+# counter). The fragment counters prove the outer packets really fragmented; without that the leg
+# would pass on an unfragmented path.
+FRAG_MTU=1300
+FRAG_BYTES=8388608
+FRAG_MIN=1000
+FRAG_ORIG_MTU="$(limactl shell "$VM_A" -- cat /sys/class/net/eth0/mtu)"
+front_misses_slot() { # front_misses_slot <vm> <slot> -- one slot of the per-CPU FRONT_MISSES array, summed over CPUs ("" if unreadable)
+  limactl shell "$1" -- sudo bpftool map dump pinned "$PIN_DIR/FRONT_MISSES" --json 2>/dev/null | jq --argjson slot "$2" '
+    def hexb: ascii_downcase | ltrimstr("0x") | explode | map(if . >= 97 then . - 87 else . - 48 end) | .[0] * 16 + .[1];
+    [ .[] | select((.key | if type == "array" then (map(hexb) | .[0]) else . end) == $slot)
+      | .values[].value
+      | if type == "array" then (map(hexb) | to_entries | map(.value * pow(256; .key)) | add) else . end
+    ] | add // 0' 2>/dev/null || echo ""
+}
+snmp_counter() { limactl shell "$1" -- nstat -az "$2" | awk -v k="$2" '$1==k{print $2}'; } # snmp_counter <vm> <Ip counter>
+echo "==> [12k] flannel VXLAN fragment control: 8 MiB pod-to-pod download $NODE_B_K8S -> $NODE_A_K8S with the underlay MTU at $FRAG_MTU"
+cat <<EOF | kube apply -f - >/dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: fragsrv, namespace: $NAMESPACE, labels: {app: fragsrv}}
+spec:
+  nodeName: $NODE_B_K8S
+  containers:
+    - {name: whoami, image: "docker.io/traefik/whoami:latest", ports: [{containerPort: 80}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: fragcli, namespace: $NAMESPACE}
+spec:
+  nodeName: $NODE_A_K8S
+  containers:
+    - {name: curl, image: "docker.io/curlimages/curl:latest", command: ["sleep", "600"]}
+EOF
+kube -n "$NAMESPACE" wait --for=condition=Ready pod/fragsrv pod/fragcli --timeout=180s >/dev/null || leg_fail "LEG-K: FAIL (fragment pods never became Ready)"
+FRAG_SRV_IP="$(kube -n "$NAMESPACE" get pod fragsrv -o jsonpath='{.status.podIP}')"
+for vm in "$VM_A" "$VM_B"; do limactl shell "$vm" -- sudo ip link set eth0 mtu "$FRAG_MTU"; done
+DROPS_A0="$(front_misses_slot "$VM_A" 3)"
+DROPS_B0="$(front_misses_slot "$VM_B" 3)"
+[ -n "$DROPS_A0" ] && [ -n "$DROPS_B0" ] || leg_fail "LEG-K: FAIL (cannot read FRONT_MISSES slot 3 (a='$DROPS_A0' b='$DROPS_B0'); the leg cannot observe a drop)"
+CREATES0="$(snmp_counter "$VM_B" IpFragCreates)"
+REASM0="$(snmp_counter "$VM_A" IpReasmOKs)"
+limactl shell "$VM_B" -- sudo bash -c "rm -f /tmp/beep-frag.pcap; timeout 90 tcpdump -nn -i eth0 -w /tmp/beep-frag.pcap 'ip[6:2] & 0x3fff != 0 and src host $IP_B and dst host $IP_A' >/dev/null 2>&1" &
+TCPDUMP_PID=$!
+sleep 2
+FRAG_OUT="$(kube -n "$NAMESPACE" exec fragcli -- curl -sS -m 60 -o /dev/null -w '%{http_code} %{size_download}' "http://$FRAG_SRV_IP/data?size=8&unit=MB" 2>&1 || true)"
+sleep 1
+limactl shell "$VM_B" -- sudo pkill -x tcpdump || true
+wait "$TCPDUMP_PID" || true
+DROPS_A1="$(front_misses_slot "$VM_A" 3)"
+DROPS_B1="$(front_misses_slot "$VM_B" 3)"
+CREATES1="$(snmp_counter "$VM_B" IpFragCreates)"
+REASM1="$(snmp_counter "$VM_A" IpReasmOKs)"
+PCAP_STATS="$(limactl shell "$VM_B" -- sudo tcpdump -nnvr /tmp/beep-frag.pcap 2>/dev/null | awk '/^[0-9][0-9]:/{n++; if (match($0, /, length [0-9]+\)/)) {l = substr($0, RSTART + 9, RLENGTH - 10) + 0; if (l > m) m = l}} END{print n + 0, m + 0}')"
+for vm in "$VM_A" "$VM_B"; do limactl shell "$vm" -- sudo ip link set eth0 mtu "$FRAG_ORIG_MTU"; done
+limactl shell "$VM_B" -- sudo rm -f /tmp/beep-frag.pcap
+read -r PCAP_FRAGS PCAP_MAXLEN <<<"$PCAP_STATS"
+FRAG_EVIDENCE="download='$FRAG_OUT'; $VM_B IpFragCreates +$((CREATES1 - CREATES0)), $VM_A IpReasmOKs +$((REASM1 - REASM0)), tcpdump on $VM_B eth0: $PCAP_FRAGS outer fragments $IP_B -> $IP_A (largest ${PCAP_MAXLEN} B); FRONT_MISSES slot 3: $VM_A $DROPS_A0 -> $DROPS_A1, $VM_B $DROPS_B0 -> $DROPS_B1"
+echo "LEG-K $FRAG_EVIDENCE"
+[ "$FRAG_OUT" = "200 $FRAG_BYTES" ] || leg_fail "LEG-K: FAIL (the pod-to-pod download must arrive whole under VXLAN fragmentation, want '200 $FRAG_BYTES': $FRAG_EVIDENCE)"
+[ $((CREATES1 - CREATES0)) -ge "$FRAG_MIN" ] && [ "$PCAP_FRAGS" -ge "$FRAG_MIN" ] && [ "$PCAP_MAXLEN" -le "$FRAG_MTU" ] || \
+  leg_fail "LEG-K: FAIL (the VXLAN outer packets did not fragment, so the leg proves nothing: $FRAG_EVIDENCE)"
+[ "$DROPS_A1" = "$DROPS_A0" ] && [ "$DROPS_B1" = "$DROPS_B0" ] || \
+  leg_fail "LEG-K: FAIL (the egress fragment drop caught flannel's node-sourced outer fragments: $FRAG_EVIDENCE)"
+echo "LEG-K vxlan-fragments: PASS ($FRAG_EVIDENCE)"
 
 # (j) SIGTERM withdraw: a node whose beep pod is removed gracefully publishes an empty address set in
 # its Lease on SIGTERM, so its Lease annotation empties within seconds and peers drop its address from

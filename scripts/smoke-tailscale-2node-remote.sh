@@ -508,6 +508,11 @@ ts_chain_state() {
     "$(iptables -S ts-input 2>/dev/null | grep -c -- '^-A' || true)" "$(iptables -S ts-forward 2>/dev/null | grep -c -- '^-A' || true)"
 }
 
+fw_counters() {
+  iptables-save -c 2>&1 | grep -vE '^#|^COMMIT' || true
+  nft list ruleset 2>&1 || true
+}
+
 fw_snapshot() {
   iptables-save 2>/dev/null | grep -vE '^#|^:|^COMMIT' | sed -E 's/ -m comment --comment beep-ts2node[a-z-]*//' || true
   if command -v nft >/dev/null 2>&1; then nft list ruleset 2>/dev/null | grep -E 'chain|ts-|tailscale|drop|accept|masquerade' || true; fi
@@ -650,6 +655,7 @@ case "$cmd" in
   ts-flag-help) ts_flag_help ;;
   ts-chain-state) ts_chain_state ;;
   fw-snapshot) fw_snapshot ;;
+  fw-counters) fw_counters ;;
   operator-rules) operator_rules "$@" ;;
   operator-rules-count) operator_rules_count ;;
   operator-rules-remove) operator_rules_remove ;;

@@ -9,13 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
-- `deploy/README.md` "MTU requirement": correct the 0.9.0 claim that beep's
-  decap drops outer fragments and stalls the flow. The kernel reassembles the
-  outer packet before `geneve0`, so an oversized pod MTU costs fragmentation in
-  both directions, and stalls only where the underlay drops fragments.
-- `deploy/README.md` "Tailscale": tailnet-sourced clients are dropped by
-  `ts-input` after decap on `geneve0`; the supported setup is
-  `--netfilter-mode=nodivert` plus an operator ACCEPT rule ahead of `ts-input`.
+- `deploy/README.md` "MTU requirement": correct the 0.9.0 outer-fragment claim.
+- `deploy/README.md` "Tailscale": document the `nodivert` setup for tailnet clients.
 
 ## [0.9.0] - 2026-12-10
 
