@@ -35,9 +35,17 @@
 #                          new-flow, egress-frag-drop)
 #   geneve0-delta.json     written by `after`
 #   nstat-delta.json       written by `after`: {<counter>: {before, after, delta}},
-#                          null where the kernel does not expose the counter
+#                          null where the kernel does not expose the counter or its
+#                          value is not numeric; absent when before/ or after/ has
+#                          no nstat.txt
+#   before/nstat-skipped.txt, after/nstat-skipped.txt   written instead of nstat.txt
+#                          when nstat is not installed
+#   before/front_misses-skipped.txt, after/front_misses-skipped.txt   written instead
+#                          of front_misses.json when FRONT_MISSES is not pinned
 #   geneve.pcap, <wg>.pcap, <nic>-underlay.pcap, cni0.pcap   written by pcap-start/stop
 #   cni0-skipped.txt       written by pcap-start when cni0 does not exist
+# The IPv6 fragment filter (ip6[6] == 44) only matches a Fragment header directly
+# after the base header; fragments behind other extension headers are not captured.
 #   pod/                   written by pod-probe: nstat.txt (TcpRetransSegs), ss.txt
 #                          (ss -ti), route-get.txt (ip route get <client-ip>),
 #                          link-stats.txt (ip -s link)
@@ -46,7 +54,8 @@
 # Env: BEEP_PIN_DIR (default /sys/fs/bpf/beep), BEEP_EVIDENCE_PCAP_SECS (pcap
 # time bound, default 300), BEEP_EVIDENCE_WG_IFACE (wg iface; default: first of
 # `wg show interfaces`, none if wg is not installed). Requires ip, jq, bpftool,
-# sysctl, nstat, tcpdump, timeout (and wg for WireGuard evidence; ss and, for a
+# sysctl, tcpdump, timeout (nstat for snapshots is optional, see the skip notes;
+# required for pod-probe) (and wg for WireGuard evidence; ss and, for a
 # pid, nsenter for pod-probe).
 set -euo pipefail
 
@@ -92,13 +101,12 @@ NSTAT_NAMES="IpFragCreates IpFragOKs IpFragFails IpReasmReqds IpReasmOKs IpReasm
 
 nstat_json() { # nstat_json <file>: {counter: value} from nstat's "name value rate" lines
   jq -R -n '[inputs | select(startswith("#") | not) | split(" +"; null) | select(length >= 2)
-    | {key: .[0], value: (.[1] | tonumber)}] | from_entries' "$1"
+    | {key: .[0], value: (.[1] | tonumber? // null)}] | from_entries' "$1"
 }
 
 snapshot() { # snapshot <subdir>
   local out="$dir/$1" iface wg
-  need ip jq bpftool sysctl uname nstat
-  [ -e "$PIN_DIR/FRONT_MISSES" ] || die "$PIN_DIR/FRONT_MISSES is not pinned"
+  need ip jq bpftool sysctl uname
   ip link show geneve0 >/dev/null 2>&1 || die "geneve0 does not exist (beep not running on this node?)"
   [ -e "$PIN_DIR/FLOW_TABLE" ] || die "$PIN_DIR/FLOW_TABLE is not pinned"
   iface="$(default_iface)" || die "no default-route interface (v4 or v6)"
@@ -112,12 +120,20 @@ snapshot() { # snapshot <subdir>
   ip -s -j link show geneve0 >"$out/geneve0.json"
   bpftool map dump pinned "$PIN_DIR/FLOW_TABLE" --json >"$out/flow_table.json"
   jq -e . "$out/flow_table.json" >/dev/null || die "FLOW_TABLE dump is not valid JSON"
-  bpftool map dump pinned "$PIN_DIR/FRONT_MISSES" --json >"$out/front_misses.json"
-  jq -e . "$out/front_misses.json" >/dev/null || die "FRONT_MISSES dump is not valid JSON"
-  # -a absolute counters, -s leaves the nstat history file untouched so
-  # successive snapshots (and other nstat users) cannot skew each other.
-  # shellcheck disable=SC2086
-  nstat -asz $NSTAT_NAMES >"$out/nstat.txt"
+  if [ -e "$PIN_DIR/FRONT_MISSES" ]; then
+    bpftool map dump pinned "$PIN_DIR/FRONT_MISSES" --json >"$out/front_misses.json"
+    jq -e . "$out/front_misses.json" >/dev/null || die "FRONT_MISSES dump is not valid JSON"
+  else
+    echo "$PIN_DIR/FRONT_MISSES is not pinned; no front_misses.json" >"$out/front_misses-skipped.txt"
+  fi
+  if command -v nstat >/dev/null 2>&1; then
+    # -a absolute counters, -s leaves the nstat history file untouched so
+    # successive snapshots (and other nstat users) cannot skew each other.
+    # shellcheck disable=SC2086
+    nstat -asz $NSTAT_NAMES >"$out/nstat.txt"
+  else
+    echo "nstat is not installed; no nstat.txt" >"$out/nstat-skipped.txt"
+  fi
   sysctl "net.ipv4.conf.all.rp_filter" "net.ipv4.conf.default.rp_filter" \
     "net.ipv4.conf.$iface.rp_filter" >"$out/rp_filter.txt"
   uname -r >"$out/kernel.txt"
@@ -132,11 +148,13 @@ case "$cmd" in
       | {rx_packets: {before: $x.rx.packets, after: $y.rx.packets, delta: ($y.rx.packets - $x.rx.packets)},
          tx_packets: {before: $x.tx.packets, after: $y.tx.packets, delta: ($y.tx.packets - $x.tx.packets)}}
     ' >"$dir/geneve0-delta.json"
-    jq -n --arg names "$NSTAT_NAMES" --argjson b "$(nstat_json "$dir/before/nstat.txt")" \
-      --argjson a "$(nstat_json "$dir/after/nstat.txt")" '
-      $names | split(" ") | map({key: ., value: {before: $b[.], after: $a[.],
-        delta: (if $b[.] != null and $a[.] != null then $a[.] - $b[.] else null end)}})
-      | from_entries' >"$dir/nstat-delta.json"
+    if [ -e "$dir/before/nstat.txt" ] && [ -e "$dir/after/nstat.txt" ]; then
+      jq -n --arg names "$NSTAT_NAMES" --argjson b "$(nstat_json "$dir/before/nstat.txt")" \
+        --argjson a "$(nstat_json "$dir/after/nstat.txt")" '
+        $names | split(" ") | map({key: ., value: {before: $b[.], after: $a[.],
+          delta: (if $b[.] != null and $a[.] != null then $a[.] - $b[.] else null end)}})
+        | from_entries' >"$dir/nstat-delta.json"
+    fi
     cat "$dir/geneve0-delta.json"
     jq -e '.rx_packets.delta > 0 and .tx_packets.delta > 0' "$dir/geneve0-delta.json" >/dev/null ||
       die "geneve0 rx and tx packets did not both grow; the request did not traverse Geneve on this node"

@@ -224,10 +224,44 @@ run_case "after with a missing counter" 0 "" -- after "$WORK/n2"
 expect_true "missing counter has null delta, not 0" jq -e '.Icmp6InPktTooBigs.delta == null and .IpFragOKs.delta == 0' "$WORK/n2/nstat-delta.json"
 reset_env
 
-# Without the pinned map the FRONT_MISSES evidence would be silently absent.
+# A node where FRONT_MISSES is not pinned (older beep) must still yield the
+# geneve0/flow evidence and the exit-1 traversal verdict, with the gap recorded.
 mv "$WORK/pin/FRONT_MISSES" "$WORK/pin/FM.bak"
-run_case "before dies when FRONT_MISSES is not pinned" 1 "FRONT_MISSES is not pinned" -- before "$WORK/n3"
+export STUB_PKTS=1
+run_case "before continues when FRONT_MISSES is not pinned" 0 "" -- before "$WORK/n3"
+export STUB_PKTS=3
+run_case "after continues when FRONT_MISSES is not pinned" 0 "" -- after "$WORK/n3"
 mv "$WORK/pin/FM.bak" "$WORK/pin/FRONT_MISSES"
+expect_true "unpinned FRONT_MISSES is recorded in front_misses-skipped.txt, not silently absent" \
+  grep -q 'FRONT_MISSES is not pinned' "$WORK/n3/before/front_misses-skipped.txt" "$WORK/n3/after/front_misses-skipped.txt"
+expect_true "no front_misses.json is fabricated when the map is unpinned" test ! -e "$WORK/n3/before/front_misses.json"
+expect_true "other evidence is still collected without FRONT_MISSES" test -e "$WORK/n3/after/flow_table.json" -a -e "$WORK/n3/geneve0-delta.json"
+reset_env
+
+# A node without the nstat binary must not lose the rest of the snapshot, and
+# a half-present nstat pair must not produce a bogus delta.
+BASH_ENV="$WORK/hide-nstat.sh"
+printf '%s\n' 'command() { if [ "${1-}" = -v ] && [ "${2-}" = nstat ]; then return 1; fi; builtin command "$@"; }' >"$BASH_ENV"
+export BASH_ENV STUB_PKTS=1
+run_case "before continues without the nstat binary" 0 "" -- before "$WORK/n4"
+export STUB_PKTS=3
+run_case "after continues without the nstat binary" 0 "" -- after "$WORK/n4"
+unset BASH_ENV
+expect_true "missing nstat is recorded in nstat-skipped.txt" test -s "$WORK/n4/before/nstat-skipped.txt" -a -s "$WORK/n4/after/nstat-skipped.txt"
+expect_true "no nstat.txt is fabricated without nstat" test ! -e "$WORK/n4/before/nstat.txt"
+expect_true "no nstat-delta.json is written when nstat evidence is absent" test ! -e "$WORK/n4/nstat-delta.json"
+expect_true "geneve0 evidence still collected without nstat" test -e "$WORK/n4/geneve0-delta.json"
+reset_env
+
+# A garbled nstat value must not abort `after` (set -e) and lose the
+# geneve0 verdict; it becomes null rather than a fake number.
+export STUB_NSTAT_VAL=5 STUB_PKTS=1
+run_case "before snapshot for garbled value" 0 "" -- before "$WORK/n5"
+export STUB_NSTAT_VAL=garbage STUB_PKTS=3
+run_case "after survives a non-numeric nstat value" 0 "" -- after "$WORK/n5"
+expect_true "non-numeric nstat value yields null after/delta, numeric before kept" \
+  jq -e '.IpReasmFails == {before: 5, after: null, delta: null}' "$WORK/n5/nstat-delta.json"
+reset_env
 
 # pod-probe.
 run_case "pod-probe by netns name" 0 "" -- pod-probe "$WORK/p1" podns 198.51.100.7
