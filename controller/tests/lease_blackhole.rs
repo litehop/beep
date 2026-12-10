@@ -148,11 +148,18 @@ async fn watch_traffic_beyond_the_shared_window_does_not_delay_lease_renewal() {
     tokio::spawn({
         let (client, events) = (client.clone(), events.clone());
         async move {
-            let _ = client
-                .watch_stream("/api/v1/nodes?watch=true", |_| {
-                    events.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                })
-                .await;
+            use std::future::Future;
+            let mut fut = Box::pin(client.watch_stream("/api/v1/nodes?watch=true", |_| {
+                events.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+            let seen = events.clone();
+            std::future::poll_fn(|cx| {
+                if seen.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+                    return std::task::Poll::<()>::Pending;
+                }
+                fut.as_mut().poll(cx).map(|_| ())
+            })
+            .await;
         }
     });
     let renewals = tokio::spawn(renew_forever(client));
