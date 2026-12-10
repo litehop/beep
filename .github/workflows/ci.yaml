@@ -406,7 +406,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/apt-archives
-          key: kernel-smoke-apt-${{ runner.os }}-${{ runner.arch }}-qemu-system-x86-virtme-ng-netcat-openbsd-tcpdump
+          key: kernel-smoke-apt-${{ runner.os }}-${{ runner.arch }}-qemu-system-x86-virtme-ng-netcat-openbsd-socat-tcpdump
 
       - name: Install QEMU, virtme-ng, netcat and bpftool
         timeout-minutes: 8
@@ -415,13 +415,14 @@ jobs:
           mkdir -p ~/apt-archives/partial
           apt_opts=(-o Dir::Cache::archives="$HOME/apt-archives" -o Acquire::http::Timeout=30 -o Acquire::Retries=3)
           for attempt in 1 2 3; do
-            if sudo timeout 120 apt-get "${apt_opts[@]}" update -qq \
+            if sudo timeout 120 apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update -qq \
               && sudo timeout 180 apt-get "${apt_opts[@]}" install -y qemu-system-x86 virtme-ng netcat-openbsd socat tcpdump; then
               break
             fi
             [ "$attempt" -lt 3 ] || { echo "FAIL: apt install did not complete in 3 attempts" >&2; exit 1; }
             echo "apt attempt $attempt stalled or failed; retrying" >&2
             sudo dpkg --configure -a
+            sleep $((attempt * 30 - 15))
           done
           sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
           vng --version
