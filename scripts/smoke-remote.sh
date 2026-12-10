@@ -935,6 +935,11 @@ poll_until 2 remap_srv_stopped || {
   exit 1
 }
 pkill -f "^nc -p ${REMAP_CLIENT_PORT} ${FRONT_IP} ${REMAP_FRONT_PORT_A}" 2>/dev/null || true
+remap_cli_a_exited() { case "$(ps -o stat= -p "$remap_cli_a" 2>/dev/null)" in "" | Z*) return 0 ;; *) return 1 ;; esac; }
+poll_until 5 remap_cli_a_exited || {
+  echo "FAIL: flow A's client nc (pid $remap_cli_a) survived pkill -- harness problem, not a datapath result" >&2
+  exit 1
+}
 wait "$remap_cli_a" || true
 # `ss -K` on a socket whose FIN is not yet ACKed sends an RST, which would
 # mark flow A closed; once the frozen pod's kernel ACKs the FIN the socket is a
@@ -967,9 +972,11 @@ rm -f "$remap_rc_file"
     "http://${FRONT_IP}:${REMAP_FRONT_PORT_B}/" > /tmp/beep-smoke-remap-body-B 2> /tmp/beep-smoke-remap-err-B || rc=$?
   echo "$rc" > "$remap_rc_file" ) &
 remap_pid=$!
-remap_memo_rows() { map_json "$PIN_DIR/FLOW_TABLE" | jq -e 'any(.[]; .key[37] == "0x02")' >/dev/null; }
+remap_memo_filter='[.[] | select(.key[37] == "0x02" and .key[32] == $hi and .key[33] == $lo)]'
+remap_memo_jq_args=(--arg hi "$(printf '0x%02x' $((REMAP_CLIENT_PORT >> 8)))" --arg lo "$(printf '0x%02x' $((REMAP_CLIENT_PORT & 255)))")
+remap_memo_rows() { map_json "$PIN_DIR/FLOW_TABLE" | jq -e "${remap_memo_jq_args[@]}" "$remap_memo_filter | length > 0" >/dev/null; }
 poll_until 5 remap_memo_rows || true
-remap_memos=$(map_json "$PIN_DIR/FLOW_TABLE" | jq -c '[.[] | select(.key[37] == "0x02")]')
+remap_memos=$(map_json "$PIN_DIR/FLOW_TABLE" | jq -c "${remap_memo_jq_args[@]}" "$remap_memo_filter")
 # Flow B stays live until the memo has been read.
 touch "$remap_release_file"
 echo "port_memo entries while flow B is live (key tag 02): $remap_memos"
@@ -1244,6 +1251,7 @@ done
 echo "TABLE-CAPACITY: PASS (3 held TCP connections and 1 held UDP flow kept their Forward+Reverse rows and still received pod replies after $CAP_TCP_CONNECTIONS never-completed TCP connections and $CAP_UDP_DATAGRAMS UDP datagrams hit a ${CAP_TABLE_ENTRIES}-entry FLOW_TABLE; FWD_PENDING $cap_pending_before -> $cap_pending_after)"
 
 echo "==> table full: ordinary completed connections fill the ${CAP_TABLE_ENTRIES}-entry FLOW_TABLE; a further new flow is refused, established ones keep working, closed ones free their slots"
+full_started=$SECONDS
 # One slot of the per-CPU FRONT_MISSES array, summed over CPUs. Values dump as
 # 8 little-endian "0xXX" byte tokens.
 front_misses_slot() { # <slot>
@@ -1385,7 +1393,7 @@ grep -q FULLLEG-banner "$full_after_out" 2>/dev/null || {
   echo "FAIL: a new connection was still refused after the closed rows were swept (${full_rows_after}/${CAP_TABLE_ENTRIES} rows)" >&2
   exit 1
 }
-echo "TABLE-FULL: PASS ($full_ok completed connections filled the ${CAP_TABLE_ENTRIES}-entry table to ${full_rows}; connection $full_refused_conn was refused (flow_table_full_refused $full_refused_before -> $full_refused_tcp), a replying UDP pod's flows were refused too (-> $full_refused_udp), the 3 held TCP connections and the held UDP flow kept their rows and replies; closed connections freed the table to $full_rows_after rows and a new connection then completed)"
+echo "TABLE-FULL: PASS in $((SECONDS - full_started))s ($full_ok completed connections filled the ${CAP_TABLE_ENTRIES}-entry table to ${full_rows}; connection $full_refused_conn was refused (flow_table_full_refused $full_refused_before -> $full_refused_tcp), a replying UDP pod's flows were refused too (-> $full_refused_udp), the 3 held TCP connections and the held UDP flow kept their rows and replies; closed connections freed the table to $full_rows_after rows and a new connection then completed)"
 pkill -f "FULLLEG" 2>/dev/null || true
 
 pkill -f "nc ${FRONT_IP} ${FRONT_PORT}" 2>/dev/null || true
@@ -2213,7 +2221,7 @@ if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reac
   [ -n "$drops_before" ] || { echo "FAIL: could not read the egress-fragment-drop counter (FRONT_MISSES slot 3)" >&2; exit 1; }
   start_client_capture leak4
   send_small v4 "$POD_IP" "$CLIENT_IP"
-  printf 'ask' | ip netns exec smoke-client nc -u -q0 "$FRONT_IP" "$FRAGREPLY_FRONT_PORT" >/dev/null 2>&1 || true
+  printf 'ask' | ip netns exec smoke-client nc -u -q1 "$FRONT_IP" "$FRAGREPLY_FRONT_PORT" >/dev/null 2>&1 || true
   stop_client_capture fragreply_drop_counted v4 "$POD_IP"
   pod_pkts=$(cap_from v4 "$POD_IP")
   drops_after=$(front_misses_slot 3)
