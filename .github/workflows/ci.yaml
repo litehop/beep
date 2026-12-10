@@ -260,6 +260,7 @@ jobs:
 
       - name: Install netcat and tcpdump (round-trip responder, wire assertions)
         run: |
+          sudo scripts/ensure-ubuntu-apt-sources.sh
           sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=3 install -y netcat-openbsd socat tcpdump
 
@@ -414,6 +415,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ~/apt-archives/partial
+          sudo scripts/ensure-ubuntu-apt-sources.sh
           apt_opts=(-o Dir::Cache::archives="$HOME/apt-archives" -o Acquire::http::Timeout=30 -o Acquire::Retries=3)
           pkgs=(qemu-system-x86 virtme-ng netcat-openbsd socat tcpdump)
           # `apt-get update` can exit 0 and print nothing while the index is
