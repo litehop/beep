@@ -549,7 +549,8 @@ With stock rules, `ts-input` drops `saddr 100.64.0.0/10 iifname != tailscale0`.
 A client whose source is a tailnet address reaches a front on another node as a
 Geneve packet; the backend node decaps it onto `geneve0` and delivers it
 locally, so `ts-input` drops it and the client times out. Clients outside
-`100.64.0.0/10` are unaffected.
+`100.64.0.0/10` are unaffected. The rules below are IPv4 (`iptables`) only;
+no `ip6tables` equivalent is documented or tested.
 
 ```sh
 iptables -I INPUT 1 -j ts-input
@@ -560,8 +561,8 @@ iptables -I FORWARD 1 -j ts-forward
 `nodivert` makes tailscaled keep its `ts-*` chains but stop jumping to them, so
 the rules above are not removed when tailscaled restarts and `ts-input` and
 `ts-forward` still apply to everything else, keeping the anti-spoof DROP. The
-rules themselves are not persistent across reboot; install them from your
-node's firewall configuration. Two alternatives lose protection and are not
+rules themselves are plain iptables rules and do not survive a reboot unless
+your firewall configuration restores them. Two alternatives lose protection and are not
 supported: a bare ACCEPT inserted into `ts-input` is lost when tailscaled
 restarts, and `--netfilter-mode=off` drops Tailscale's `100.64.0.0/10`
 anti-spoof DROP and subnet MASQUERADE.
