@@ -1049,29 +1049,26 @@ pub fn egress_return_admission(is_backend_pod: bool) -> EgressReturnAdmission {
     }
 }
 
-/// Outcome of the FLOW_TABLE lookup for a packet already confirmed
-/// `EgressReturnAdmission::BackendTraffic`. Only a Reverse hit positively
-/// identifies a reply to a beep flow; a miss is indistinguishable between a
-/// fresh outbound connection from an address in `POD_TARGETS` (a hostNetwork
-/// backend's pod IP IS the node's own address, so all of the node's own
-/// egress lands here) and a reply whose entry was evicted. beep acts only on
-/// packets it positively identifies, so a miss passes untouched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EgressReturnOutcome {
-    /// No live FLOW_TABLE entry -- not provably a beep reply, leave it alone.
-    PassThrough,
-    /// A live FLOW_TABLE entry exists -- proceed with the un-DNAT + re-encap.
-    Forward,
-}
+/// `TC_ACT_OK` / `TC_ACT_SHOT` (kernel uapi, stable), so the early verdict of
+/// hook 3's reverse lookup is testable on the host.
+pub const TC_ACT_OK_VERDICT: i32 = 0;
+pub const TC_ACT_SHOT_VERDICT: i32 = 2;
 
-/// `has_rev_flow_entry`: result of a `FLOW_TABLE.get(key)` lookup, for a
-/// packet the caller has already gated through
-/// `EgressReturnAdmission::BackendTraffic`.
-pub fn egress_return_outcome(has_rev_flow_entry: bool) -> EgressReturnOutcome {
-    if has_rev_flow_entry {
-        EgressReturnOutcome::Forward
-    } else {
-        EgressReturnOutcome::PassThrough
+/// Hook 3's verdict after the FLOW_TABLE reverse lookup for a packet already
+/// confirmed `EgressReturnAdmission::BackendTraffic`, or `None` to proceed
+/// with the un-DNAT + re-encap. Only a Reverse hit positively identifies a
+/// reply to a beep flow; a miss is indistinguishable between a fresh outbound
+/// connection from an address in `POD_TARGETS` (a hostNetwork backend's pod IP
+/// IS the node's own address, so all of the node's own egress lands here) and
+/// a reply whose entry was evicted. beep acts only on packets it positively
+/// identifies, so a miss passes untouched. `Err` means the full `FLOW_TABLE`
+/// refused the row's promotion: drop, since passing would leak the pod's
+/// address as the source.
+pub fn egress_return_early_verdict<T>(lookup: &Result<Option<T>, ()>) -> Option<i32> {
+    match lookup {
+        Err(()) => Some(TC_ACT_SHOT_VERDICT),
+        Ok(None) => Some(TC_ACT_OK_VERDICT),
+        Ok(Some(_)) => None,
     }
 }
 
@@ -1079,15 +1076,16 @@ pub fn egress_return_outcome(has_rev_flow_entry: bool) -> EgressReturnOutcome {
 /// already-un-DNAT'd, client-bound packet just before its `bpf_redirect`
 /// back onto the physical uplink. That redirect re-enters the SAME uplink's
 /// egress pipeline, so `try_uplink_egress_return` (hook 3) sees this packet
-/// a second time with `src == front_ip`; when a Service's front address equals a
-/// hostNetwork backend Pod's own IP (same-node ingress+backend), that
-/// second pass also matches `POD_TARGETS.get(ip_src)` and hook 3
-/// misinterprets the client-bound packet as the pod's own raw reply,
-/// building a wrong FLOW_TABLE key and dropping it. This mark lets hook 3
-/// recognize and skip its own redirected-back packet before that admission
-/// check ever runs. Arbitrary 32-bit value -- no other `skb->mark` use
-/// exists anywhere in this datapath to collide with.
-pub const REDIRECTED_RETURN_MARK: u32 = 0xbeeb_0001;
+/// a second time with `src == front_ip`. When a Service's front address and
+/// port equal a hostNetwork backend Pod's own address and target port
+/// (same-node ingress+backend), that second pass passes the `POD_TARGETS`
+/// gate AND builds exactly the live flow's Reverse key, so it hits the row and
+/// is re-encapsulated again instead of leaving the node. This mark lets hook 3
+/// skip its own redirected-back packet before that admission check ever runs.
+/// Kept clear of the mark bits owned by kube-proxy (`0x0000c000`), Cilium
+/// (`0x00000f00`), Tailscale (`0x00ff0000`) and Calico (`0xffff0000`): a mark
+/// overlapping them could match or be rewritten by their rules.
+pub const REDIRECTED_RETURN_MARK: u32 = 0x0000_3000;
 
 /// Hook 3's very first gate, run before `egress_return_admission`: is this
 /// packet the one `try_geneve_decap_return` already fully processed and
@@ -3417,28 +3415,72 @@ mod tests {
     }
 
     #[test]
-    fn egress_return_outcome_passes_a_miss_so_a_hostnetwork_backend_nodes_own_egress_survives() {
-        // Only pins the decision; the call sites' wiring is guarded by the
-        // smoke NODE-EGRESS phase.
+    fn egress_return_early_verdict_passes_a_miss_so_a_hostnetwork_backend_nodes_own_egress_survives(
+    ) {
         // A hostNetwork backend's pod IP is the node's own address, so it is
         // in POD_TARGETS and every fresh connection the node originates
         // (SSH replies, kubelet, apiserver) passes admission yet has no
         // FLOW_TABLE reverse entry. Dropping on that miss kills all of the
-        // node's own egress.
+        // node's own egress. Hook 3's v4 and v6 paths return this value
+        // verbatim, so reverting either call site to a drop trips this.
         assert_eq!(
-            egress_return_outcome(false),
-            EgressReturnOutcome::PassThrough,
+            egress_return_early_verdict::<()>(&Ok(None)),
+            Some(TC_ACT_OK_VERDICT),
             "a FLOW_TABLE miss must pass the packet: dropping it kills the node's own \
              SSH/kubelet egress on any node hosting a hostNetwork backend"
         );
     }
 
     #[test]
-    fn egress_return_outcome_forwards_a_live_flow() {
-        // The happy path this bead must not regress: a genuinely live flow
-        // (REV_FLOW hit) still gets un-DNAT'd and re-encapsulated, not
-        // dropped just because it's now backend-identified traffic.
-        assert_eq!(egress_return_outcome(true), EgressReturnOutcome::Forward);
+    fn egress_return_early_verdict_forwards_a_live_flow() {
+        // A genuinely live flow (REV_FLOW hit) still gets un-DNAT'd and
+        // re-encapsulated, not dropped or passed raw with the pod's address.
+        assert_eq!(egress_return_early_verdict(&Ok(Some(()))), None);
+    }
+
+    #[test]
+    fn egress_return_early_verdict_drops_a_refused_promotion_rather_than_leak_the_pod_address() {
+        assert_eq!(
+            egress_return_early_verdict::<()>(&Err(())),
+            Some(TC_ACT_SHOT_VERDICT),
+            "a reply whose FLOW_TABLE promotion was refused must be dropped; passing it would \
+             send the pod's own address to the client as the source"
+        );
+    }
+
+    #[test]
+    fn hook_3_v4_and_v6_return_the_early_verdict_instead_of_an_inline_drop() {
+        // The wiring is only checkable in the ebpf source on the host: the
+        // pure verdict above proves nothing if a call site stops delegating to
+        // it and drops a miss itself, killing a hostNetwork node's own egress.
+        let src = include_str!("../../ebpf/src/main.rs");
+        assert_eq!(
+            src.matches("if let Some(verdict) = egress_return_early_verdict(&rev_lookup) {")
+                .count(),
+            2,
+            "both the v4 and v6 hook-3 paths must delegate to egress_return_early_verdict"
+        );
+    }
+
+    #[test]
+    fn tc_act_verdicts_match_the_kernel_uapi_values() {
+        // The ebpf program returns these as raw tc verdicts; a drift from
+        // include/uapi/linux/pkt_cls.h would turn a pass into a different action.
+        assert_eq!(TC_ACT_OK_VERDICT, 0);
+        assert_eq!(TC_ACT_SHOT_VERDICT, 2);
+    }
+
+    #[test]
+    fn redirected_return_mark_leaves_other_fwmark_users_bits_clear_so_they_coexist() {
+        // A beep mark overlapping bits owned by another mark user could match
+        // or be rewritten by that user's rules on a node running both.
+        assert_eq!(
+            REDIRECTED_RETURN_MARK & (0x0000_c000 | 0x0000_0f00 | 0xffff_0000),
+            0,
+            "REDIRECTED_RETURN_MARK must not set bits in kube-proxy's 0x0000c000 \
+             (KUBE-MARK-DROP/MASQ), Cilium's 0x00000f00, or the Tailscale 0x00ff0000 / \
+             Calico 0xffff0000 ranges"
+        );
     }
 
     #[test]
