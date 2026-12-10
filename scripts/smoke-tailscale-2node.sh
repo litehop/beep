@@ -36,20 +36,24 @@
 # ts-* chains), installed binaries and headscale are removed from all three
 # VMs, so scripts/smoke-wg-2node.sh runs afterwards unchanged.
 #
-# Usage: scripts/smoke-tailscale-2node.sh [--vm-a <ingress-vm>] [--vm-b <backend-vm>] [--vm-client <client-vm>] [--keep]
-# --keep skips the teardown trap (debugging only).
+# Usage: scripts/smoke-tailscale-2node.sh [--vm-a <ingress-vm>] [--vm-b <backend-vm>] [--vm-client <client-vm>] [--keep] [--capture]
+# --keep skips the teardown trap (debugging only). --capture arms pcaps and
+# firewall counters around the same-node curl (adds ~2 s; off by default so the
+# default timing matches the uncaptured flake window).
 set -euo pipefail
 
 VM_A="beep-node-a"
 VM_B="beep-node-b"
 VM_CLIENT="beep-client"
 KEEP=0
+CAPTURE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --vm-a) VM_A="$2"; shift 2 ;;
     --vm-b) VM_B="$2"; shift 2 ;;
     --vm-client) VM_CLIENT="$2"; shift 2 ;;
     --keep) KEEP=1; shift ;;
+    --capture) CAPTURE=1; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
@@ -269,22 +273,34 @@ extra_cases() {
   fi
   start_backends 2
   i0="$(remote "$VM_A" chain-pkts ts-input)"; f0="$(remote "$VM_A" chain-pkts ts-forward)"; fw0="$(remote "$VM_A" chain-pkts FORWARD)"
-  local ifc
-  for ifc in tailscale0 vpod0 geneve0; do remote "$VM_A" start-tcpdump "$ifc"; done
-  local fwb
-  fwb="$(remote "$VM_A" fw-counters 2>&1)"
+  local ifc fwb="" cap_err=""
+  if [ "$CAPTURE" = 1 ]; then
+    for ifc in tailscale0 vpod0 geneve0; do
+      remote "$VM_A" start-tcpdump "$ifc" || cap_err+="start-tcpdump $ifc failed; "
+    done
+    fwb="$(remote "$VM_A" fw-counters 2>&1)" || cap_err+="fw-counters (before) failed; "
+  fi
   r="$(curl_client "http://${IP_A}:${LOCAL_FRONT_PORT}/" 8)"
-  for ifc in tailscale0 vpod0 geneve0; do remote "$VM_A" stop-tcpdump "$ifc"; done
+  if [ "$CAPTURE" = 1 ]; then
+    for ifc in tailscale0 vpod0 geneve0; do
+      remote "$VM_A" stop-tcpdump "$ifc" || cap_err+="stop-tcpdump $ifc failed; "
+    done
+  fi
   i1="$(remote "$VM_A" chain-pkts ts-input)"; f1="$(remote "$VM_A" chain-pkts ts-forward)"; fw1="$(remote "$VM_A" chain-pkts FORWARD)"
   local detail="$VM_A per-rule packet counters before -> after: ts-input [$i0] -> [$i1]; ts-forward [$f0] -> [$f1]; FORWARD [$fw0] -> [$fw1]"
   if [ "$r" = "0 200 2" ]; then
     record "TESTB-SAMENODE-TAILNET-CLIENT-$phase" PASS "tailnet client $IP_C -> front ${IP_A}:${LOCAL_FRONT_PORT} -> veth pod on $VM_A (no Geneve); 200 'OK'; $detail"
   else
     record "TESTB-SAMENODE-TAILNET-CLIENT-$phase" FAIL "curl='$r'; $detail"
-    for ifc in tailscale0 vpod0 geneve0; do echo "--- $VM_A $ifc pcap during the failed curl"; remote "$VM_A" read-pcap "$ifc" || true; done
-    echo "--- $VM_A iptables-save -c / nft ruleset BEFORE the failed curl"; echo "$fwb"
-    echo "--- $VM_A iptables-save -c / nft ruleset AFTER the failed curl"
-    remote "$VM_A" fw-counters || true
+    if [ "$CAPTURE" = 1 ]; then
+      [ -z "$cap_err" ] || echo "capture errors: $cap_err"
+      for ifc in tailscale0 vpod0 geneve0; do echo "--- $VM_A $ifc pcap during the failed curl"; remote "$VM_A" read-pcap "$ifc" || true; done
+      echo "--- $VM_A iptables-save -c / nft ruleset BEFORE the failed curl"; echo "$fwb"
+      echo "--- $VM_A iptables-save -c / nft ruleset AFTER the failed curl"
+      remote "$VM_A" fw-counters || true
+    else
+      echo "rerun with --capture for pcaps and firewall counters"
+    fi
     remote "$VM_A" dump-local-pod "$LOCAL_POD_IP"
     remote "$VM_A" dump-evidence | sed -n '/== FRONT_META ==/,$p'
   fi
