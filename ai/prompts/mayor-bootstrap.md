@@ -196,8 +196,10 @@ a redundant CI cycle per PR.
      entry, investigate the queue file — either a broken/missing
      `queued_at` or an unrecognized `deliverable_type`, both of which
      never auto-drain until fixed or removed by hand.
-   - **30** — `worktree_anomalies` lists a worker branch with no PR at
-     all; investigate whether that dispatch stalled or crashed.
+   - **30** — `worktree_anomalies` is non-empty: a worker branch with no PR
+     at all (investigate whether that dispatch stalled or crashed), or a
+     failed cleanup step (`worktree-remove-failed`, `branch-delete-failed`,
+     `main-sync-failed`) to inspect by hand.
    - **40** — the mayor checkout is detached or off `main`
      (`mayor_checkout_anomaly`); the tick skipped its pull/cleanup. Do NOT
      pull. Confirm nothing is lost, restore with `git checkout main`, then
