@@ -516,7 +516,7 @@ working, which is easy to misread as an application bug. It also affects UDP
 (including QUIC), where an MSS clamp would not help. Verify your underlay
 rather than relying on it. Measured on a 1280-byte `tailscale0`: pod MTU 1500
 fragmented the outer packets in both directions and reassembled without
-failures or stalls; pod MTU 1206 (before the L3 Geneve change) produced no fragments.
+failures or stalls.
 
 **Replies must also fit the client path.** beep cannot translate IP fragments,
 so a pod reply larger than the path MTU (for example a large UDP DNS answer)
