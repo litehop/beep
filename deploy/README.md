@@ -106,7 +106,8 @@ the first time, then confirm with "Verify your deployment" below.
    the loader refuses to start with none — so a node that also takes
    client traffic over e.g. a WireGuard mesh interface needs a second
    `--uplink-iface=wg0` entry alongside it, added via a local kustomize
-   patch. A flow's reply always egresses the same uplink it arrived on
+   patch. On a mesh, list the mesh interface (`wg0`, `tailscale0`) next to the
+   NIC; node-to-node Geneve follows kernel routing, beep does not steer it. A flow's reply always egresses the same uplink it arrived on
    (symmetric return) — there's no separate egress interface to configure.
    Design rationale: `docs/decisions/servicelb-multi-symmetric-uplink.md`.
 
@@ -496,6 +497,7 @@ cluster whose underlay can carry v6 between nodes needs the 94 B budget.
 |--------------|--------------------------|--------------------------|
 | 1500         | 1426                     | 1406                     |
 | 1460 (GCP)   | 1386                     | 1366                     |
+| 1280 (Tailscale `tailscale0`) | 1206    | 1186                     |
 | 9000 (jumbo) | 8926                     | 8906                     |
 
 **What happens if the pod MTU is larger.** Full-size pod packets then exceed
@@ -508,7 +510,9 @@ NAT devices, hardware filters), large transfers stall or fail silently while
 small requests keep working, which is easy to misread as an application bug.
 It also affects UDP (including QUIC), where an MSS clamp would not help. An
 oversized pod MTU can appear to work on a lenient underlay; verify your
-underlay rather than relying on it.
+underlay rather than relying on it. beep's Geneve decap also drops fragments,
+so on a 1280-byte mesh a pod MTU above 1206 (v4) or 1186 (v6) stalls the flow
+silently.
 
 **Replies must also fit the client path.** beep cannot translate IP fragments,
 so a pod reply larger than the path MTU (for example a large UDP DNS answer)
