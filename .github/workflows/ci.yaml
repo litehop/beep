@@ -1,6 +1,10 @@
 name: CI
 
 on:
+  # The push-to-main run only seeds rust-cache (every rust-cache step saves
+  # only on main; merge_group/PR refs cannot seed each other). Jobs that save
+  # no cache are skipped on push; memory-smoke and container-smoke build and
+  # save the cache but skip their smoke steps.
   push:
     branches: [main]
   pull_request:
@@ -11,6 +15,51 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decides which smokes run. Job-level `if:` (not workflow `paths-ignore`)
+  # keeps every required check reporting: a job skipped via `if:` counts as
+  # success, a job never created leaves its required check pending forever.
+  # docs_only: every changed path is under docs/ or ai/ or is *.md.
+  # queue_smokes: memory-smoke + kernel-smoke run only in merge_group, and not
+  # for a docs-only group. test-gate enforces both ran there.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      docs_only: ${{ steps.detect.outputs.docs_only }}
+      queue_smokes: ${{ steps.detect.outputs.queue_smokes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Classify the change set
+        id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.sha }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          case "$EVENT" in
+            pull_request) base=$PR_BASE head=$PR_HEAD ;;
+            merge_group) base=$MG_BASE head=$MG_HEAD ;;
+            *) base= head= ;;
+          esac
+          docs_only=false
+          if [ -n "$base" ]; then
+            docs_only=$(bash scripts/ci-docs-only.sh "$base" "$head")
+          fi
+          queue_smokes=false
+          if [ "$EVENT" = merge_group ] && [ "$docs_only" = false ]; then
+            queue_smokes=true
+          fi
+          echo "event=$EVENT docs_only=$docs_only queue_smokes=$queue_smokes"
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "queue_smokes=$queue_smokes" >> "$GITHUB_OUTPUT"
+
   test-matrix:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -41,7 +90,7 @@ jobs:
   
   test-gate:
     if: ${{ always() }}
-    needs: [test-matrix, controller-cross-aarch64, kernel-smoke]
+    needs: [changes, test-matrix, controller-cross-aarch64, memory-smoke, kernel-smoke]
     runs-on: ubuntu-latest
     steps:
       - name: Check matrix status
@@ -54,10 +103,24 @@ jobs:
         run: |
           echo "controller-cross-aarch64 did not succeed."
           exit 1
-      - name: Check kernel-smoke status
-        if: ${{ needs.kernel-smoke.result != 'success' }}
+      # memory-smoke and kernel-smoke run only in merge_group (for non-docs
+      # changes), so a skipped result is legitimate everywhere else but a
+      # silent skip in the queue would let an unsmoked change merge. A failed
+      # `changes` job also skips them, hence this check comes first.
+      - name: Check change detection status
+        if: ${{ needs.changes.result != 'success' }}
         run: |
-          echo "kernel-smoke did not succeed on every kernel (6.6 verifier floor, 6.12, latest)."
+          echo "changes job did not succeed; smoke gating cannot be trusted."
+          exit 1
+      - name: Check smokes ran and passed where required (merge_group, non-docs)
+        if: ${{ needs.changes.outputs.queue_smokes == 'true' && (needs.kernel-smoke.result != 'success' || needs.memory-smoke.result != 'success') }}
+        run: |
+          echo "merge_group needs memory-smoke and kernel-smoke (6.6 verifier floor, 6.12, latest) to succeed: memory-smoke=${{ needs.memory-smoke.result }} kernel-smoke=${{ needs.kernel-smoke.result }}"
+          exit 1
+      - name: Check smokes did not fail where optional
+        if: ${{ needs.kernel-smoke.result == 'failure' || needs.kernel-smoke.result == 'cancelled' || needs.memory-smoke.result == 'failure' || needs.memory-smoke.result == 'cancelled' }}
+        run: |
+          echo "a smoke job failed or was cancelled: memory-smoke=${{ needs.memory-smoke.result }} kernel-smoke=${{ needs.kernel-smoke.result }}"
           exit 1
 
   lint-matrix:
@@ -151,6 +214,7 @@ jobs:
   # Loops the glob (not a hardcoded name list) so a future scripts/test-*
   # -logic.sh is picked up automatically.
   shell-logic-tests:
+    if: ${{ github.event_name != 'push' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -226,88 +290,27 @@ jobs:
   # (scripts/memory-smoke-controller.sh) -- the tokio/hyper/rustls/watch-loop
   # weight the eBPF-map-memory check above never measures.
   memory-smoke:
+    needs: changes
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.queue_smokes == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # llvm-tools: build.rs's post-link DWARF strip needs llvm-objcopy.
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup toolchain install --profile minimal
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        with:
-          tool: bpf-linker
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      # ubuntu-latest ships no bpftool; hash-verified prebuilt from libbpf/bpftool's
-      # own GitHub release (same trust pattern as the bpf-linker fetch above).
-      - name: Install bpftool
-        run: |
-          set -euo pipefail
-          cd /tmp
-          curl -sSLO https://github.com/libbpf/bpftool/releases/download/v7.7.0/bpftool-v7.7.0-amd64.tar.gz
-          curl -sSLO https://github.com/libbpf/bpftool/releases/download/v7.7.0/bpftool-v7.7.0-amd64.tar.gz.sha256sum
-          sha256sum -c bpftool-v7.7.0-amd64.tar.gz.sha256sum
-          sudo tar -xzf bpftool-v7.7.0-amd64.tar.gz -C /usr/local/bin bpftool
-          sudo chmod +x /usr/local/bin/bpftool
-          bpftool version
-
-      - name: Install netcat and tcpdump (round-trip responder, wire assertions)
-        run: |
-          sudo scripts/ensure-ubuntu-apt-sources.sh
-          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=3 update -qq
-          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=3 install -y netcat-openbsd socat tcpdump
-
-      - name: Build beep-ebpf + beep + beep-controller
-        run: cargo build --release -p beep -p beep-controller
-
-      # Guards build.rs's post-link DWARF strip from a
-      # silent future revert -- a fresh checkout's target/ has exactly one
-      # build.rs invocation, so exactly one OUT_DIR/beep-ebpf to find.
-      - name: Assert the embedded eBPF object stays DWARF-stripped
-        run: |
-          set -euo pipefail
-          objects=$(find target/release/build -path '*/out/beep-ebpf')
-          count=$(printf '%s\n' "$objects" | grep -c .)
-          [ "$count" -eq 1 ] || { echo "FAIL: expected exactly 1 embedded beep-ebpf object, found $count: $objects" >&2; exit 1; }
-          bash scripts/assert-ebpf-object-stripped.sh "$objects"
-
-      - name: Run smoke fixture (loads real programs, drives one round trip, samples eBPF map memory + loader RSS)
-        run: |
-          sudo install -m 0755 target/release/beep /tmp/beep-smoke
-          sudo bash scripts/smoke-remote.sh run
-
-      - name: Sample eBPF map memory into a fresh, single-tick CSV for the CI assertion
-        run: |
-          sudo bash scripts/sample-ebpf-memory.sh once \
-            --pin-dir /sys/fs/bpf/beep-smoke \
-            --out-dir /tmp/beep-ebpf-memory-assert
-
-      - name: Assert the discovered map set is exactly the 10 known maps, within 1.15x of the expected usage and under the gross-regression byte ceiling
-        run: |
-          set -euo pipefail
-          meta_entries=$(sudo bpftool map dump pinned /sys/fs/bpf/beep-smoke/FRONT_META -j | jq length)
-          endpoint_entries=$(sudo bpftool map dump pinned /sys/fs/bpf/beep-smoke/FRONT_ENDPOINTS -j | jq length)
-          bash scripts/assert-ebpf-map-memory.sh /tmp/beep-ebpf-memory-assert/ebpf-map-memory.csv \
-            --front-meta-entries "$meta_entries" \
-            --front-endpoints-entries "$endpoint_entries"
-
-      - name: Assert the per-entry cost of the front maps with 1000 synthetic rows each (removed afterwards)
-        run: sudo bash scripts/assert-populated-front-memory.sh /sys/fs/bpf/beep-smoke
 
       # get.k3s.io's own installer (systemd unit + start), same source ci.yaml
       # already trusts nowhere else -- scripts/k3s-up.sh uses the identical
       # install path for the Lima gate. servicelb/traefik/metrics-server/
       # local-storage disabled: beep replaces servicelb, the rest are unused
       # weight this single-node, no-real-workload cluster doesn't need.
-      - name: Install single-node k3s (for the beep-controller RSS gate)
+      # Runs detached while the toolchain, apt and cargo build proceed; the
+      # "Join" step below fails the job if it failed. Exit status lands in
+      # /tmp/k3s-install.rc.
+      - name: Start single-node k3s install in the background (for the beep-controller RSS gate)
+        if: ${{ github.event_name != 'push' }}
         run: |
+          cat > /tmp/k3s-bg.sh <<'SCRIPT'
           set -euo pipefail
           curl -sfL https://get.k3s.io -o /tmp/k3s-install.sh
           chmod +x /tmp/k3s-install.sh
@@ -329,13 +332,139 @@ jobs:
           echo "FAIL: k3s server/coredns did not settle in time" >&2
           sudo k3s kubectl get pods -A >&2 || true
           exit 1
+          SCRIPT
+          rm -f /tmp/k3s-install.rc
+          setsid nohup bash -c 'bash /tmp/k3s-bg.sh > /tmp/k3s-install.log 2>&1; echo $? > /tmp/k3s-install.rc' > /dev/null 2>&1 < /dev/null &
+
+      # llvm-tools: build.rs's post-link DWARF strip needs llvm-objcopy.
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: bpf-linker
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # ubuntu-latest ships no bpftool; hash-verified prebuilt from libbpf/bpftool's
+      # own GitHub release (same trust pattern as the bpf-linker fetch above).
+      - name: Install bpftool
+        if: ${{ github.event_name != 'push' }}
+        run: |
+          set -euo pipefail
+          cd /tmp
+          curl -sSLO https://github.com/libbpf/bpftool/releases/download/v7.7.0/bpftool-v7.7.0-amd64.tar.gz
+          curl -sSLO https://github.com/libbpf/bpftool/releases/download/v7.7.0/bpftool-v7.7.0-amd64.tar.gz.sha256sum
+          sha256sum -c bpftool-v7.7.0-amd64.tar.gz.sha256sum
+          sudo tar -xzf bpftool-v7.7.0-amd64.tar.gz -C /usr/local/bin bpftool
+          sudo chmod +x /usr/local/bin/bpftool
+          bpftool version
+
+      - name: Install netcat and tcpdump (round-trip responder, wire assertions)
+        if: ${{ github.event_name != 'push' }}
+        # Worst case 3x(30 update + 55 install) + 2x10 dpkg + 3+6 backoff = 284 s < 5 min.
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          sudo scripts/ensure-ubuntu-apt-sources.sh
+          apt_opts=(-o Acquire::http::Timeout=30 -o Acquire::Retries=3)
+          pkgs=(netcat-openbsd socat tcpdump)
+          # `apt-get update` can exit 0 and print nothing while the index is
+          # stale, so check every package resolves rather than trust its status.
+          resolvable() {
+            local ok=0 p policy
+            for p in "${pkgs[@]}"; do
+              policy=$(apt-cache policy "$p")
+              if ! grep -q '^  Candidate: [^(]' <<<"$policy"; then
+                echo "apt: no install candidate for $p" >&2
+                echo "$policy" >&2
+                ok=1
+              fi
+            done
+            return $ok
+          }
+          for attempt in 1 2 3; do
+            if sudo timeout 30 apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update -q \
+              && resolvable \
+              && sudo timeout 55 apt-get "${apt_opts[@]}" install -y "${pkgs[@]}"; then
+              break
+            fi
+            [ "$attempt" -lt 3 ] || { echo "FAIL: apt install did not complete in 3 attempts" >&2; exit 1; }
+            echo "apt attempt $attempt stalled or failed; retrying" >&2
+            sudo timeout 10 dpkg --configure -a || true
+            sleep $((attempt * 3))
+          done
+
+      - name: Build beep-ebpf + beep + beep-controller
+        run: cargo build --release -p beep -p beep-controller
+
+      # Joined before the smoke fixture so k3s's flannel/coredns churn has
+      # settled (and a failed install fails here, not as a confusing RSS-gate
+      # error) before anything touches the host's netlink state.
+      - name: Join the background k3s install
+        if: ${{ github.event_name != 'push' }}
+        run: |
+          for i in $(seq 1 120); do
+            [ -f /tmp/k3s-install.rc ] && break
+            sleep 2
+          done
+          echo "---- k3s install log ----"
+          cat /tmp/k3s-install.log || true
+          [ -f /tmp/k3s-install.rc ] || { echo "FAIL: k3s install still running after join timeout" >&2; exit 1; }
+          rc=$(cat /tmp/k3s-install.rc)
+          [ "$rc" = "0" ] || { echo "FAIL: background k3s install exited $rc" >&2; exit 1; }
+
+      # Guards build.rs's post-link DWARF strip from a
+      # silent future revert -- a fresh checkout's target/ has exactly one
+      # build.rs invocation, so exactly one OUT_DIR/beep-ebpf to find.
+      - name: Assert the embedded eBPF object stays DWARF-stripped
+        run: |
+          set -euo pipefail
+          objects=$(find target/release/build -path '*/out/beep-ebpf')
+          count=$(printf '%s\n' "$objects" | grep -c .)
+          [ "$count" -eq 1 ] || { echo "FAIL: expected exactly 1 embedded beep-ebpf object, found $count: $objects" >&2; exit 1; }
+          bash scripts/assert-ebpf-object-stripped.sh "$objects"
+
+      - name: Run smoke fixture (loads real programs, drives one round trip, samples eBPF map memory + loader RSS)
+        if: ${{ github.event_name != 'push' }}
+        run: |
+          sudo install -m 0755 target/release/beep /tmp/beep-smoke
+          sudo bash scripts/smoke-remote.sh run
+
+      - name: Sample eBPF map memory into a fresh, single-tick CSV for the CI assertion
+        if: ${{ github.event_name != 'push' }}
+        run: |
+          sudo bash scripts/sample-ebpf-memory.sh once \
+            --pin-dir /sys/fs/bpf/beep-smoke \
+            --out-dir /tmp/beep-ebpf-memory-assert
+
+      - name: Assert the discovered map set is exactly the 10 known maps, within 1.15x of the expected usage and under the gross-regression byte ceiling
+        if: ${{ github.event_name != 'push' }}
+        run: |
+          set -euo pipefail
+          meta_entries=$(sudo bpftool map dump pinned /sys/fs/bpf/beep-smoke/FRONT_META -j | jq length)
+          endpoint_entries=$(sudo bpftool map dump pinned /sys/fs/bpf/beep-smoke/FRONT_ENDPOINTS -j | jq length)
+          bash scripts/assert-ebpf-map-memory.sh /tmp/beep-ebpf-memory-assert/ebpf-map-memory.csv \
+            --front-meta-entries "$meta_entries" \
+            --front-endpoints-entries "$endpoint_entries"
+
+      - name: Assert the per-entry cost of the front maps with 1000 synthetic rows each (removed afterwards)
+        if: ${{ github.event_name != 'push' }}
+        run: sudo bash scripts/assert-populated-front-memory.sh /sys/fs/bpf/beep-smoke
 
       - name: Run beep-controller against k3s and gate its userspace RSS
+        if: ${{ github.event_name != 'push' }}
         run: sudo bash scripts/memory-smoke-controller.sh run
 
-  # Same build as memory-smoke's, published on its own so kernel-smoke starts
-  # as soon as a loader exists instead of after memory-smoke's gates.
+  # Loader-only build (kernel-smoke needs no controller), published on its own
+  # so kernel-smoke starts as soon as a loader exists instead of after
+  # memory-smoke's gates.
   build-loader:
+    needs: changes
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.queue_smokes == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -354,8 +483,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build beep-ebpf + beep + beep-controller
-        run: cargo build --release -p beep -p beep-controller
+      - name: Build beep-ebpf + beep
+        run: cargo build --release -p beep
 
       - name: Upload the loader for kernel-smoke
         continue-on-error: true
@@ -375,10 +504,10 @@ jobs:
   # /dev/kvm is only reachable after the chmod below.
   kernel-smoke:
     name: kernel-smoke (${{ matrix.kernel }})
-    needs: build-loader
-    if: ${{ !cancelled() }}
+    needs: [changes, build-loader]
+    if: ${{ !cancelled() && needs.changes.outputs.queue_smokes == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
       contents: read
     strategy:
@@ -410,8 +539,8 @@ jobs:
           key: kernel-smoke-apt-${{ runner.os }}-${{ runner.arch }}-qemu-system-x86-virtme-ng-netcat-openbsd-socat-tcpdump
 
       - name: Install QEMU, virtme-ng, netcat and bpftool
-        # Worst case 3x(60 update + 120 install) + 2x30 dpkg + 15+45 backoff = 660 s (11 min) < 15 min.
-        timeout-minutes: 15
+        # Worst case 3x(30 update + 55 install) + 2x10 dpkg + 3+6 backoff = 284 s < 5 min.
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           mkdir -p ~/apt-archives/partial
@@ -433,15 +562,15 @@ jobs:
             return $ok
           }
           for attempt in 1 2 3; do
-            if sudo timeout 60 apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update -q \
+            if sudo timeout 30 apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update -q \
               && resolvable \
-              && sudo timeout 120 apt-get "${apt_opts[@]}" install -y "${pkgs[@]}"; then
+              && sudo timeout 55 apt-get "${apt_opts[@]}" install -y "${pkgs[@]}"; then
               break
             fi
             [ "$attempt" -lt 3 ] || { echo "FAIL: apt install did not complete in 3 attempts" >&2; exit 1; }
             echo "apt attempt $attempt stalled or failed; retrying" >&2
-            sudo timeout 30 dpkg --configure -a || true
-            sleep $((attempt * 30 - 15))
+            sudo timeout 10 dpkg --configure -a || true
+            sleep $((attempt * 3))
           done
           sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
           vng --version
@@ -471,6 +600,8 @@ jobs:
   # exactly the two node-prep steps deploy/base/daemonset.yaml's hostNetwork pod
   # relies on this image providing.
   container-smoke:
+    needs: changes
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -497,9 +628,11 @@ jobs:
           cp target/release/beep-controller dist/linux/amd64/beep-controller
 
       - name: Build the runtime image
+        if: ${{ github.event_name != 'push' }}
         run: docker build -t beep-controller:ci-smoke .
 
       - name: Assert `ip` (iproute2) is present on PATH inside the built image
+        if: ${{ github.event_name != 'push' }}
         run: docker run --rm --entrypoint sh beep-controller:ci-smoke -c 'command -v ip && ip -V'
 
       # --network host: matches deploy/base/daemonset.yaml's hostNetwork: true,
@@ -527,6 +660,7 @@ jobs:
       # bytes (IFNAMSIZ) or `ip link add` fails the kernel's own netlink
       # attribute validation on IFLA_IFNAME.
       - name: Run beep-controller from the built image and assert node self-prep (geneve0 + rp_filter=0)
+        if: ${{ github.event_name != 'push' }}
         run: |
           set -euo pipefail
           GENEVE=smoke-geneve0
@@ -569,7 +703,7 @@ jobs:
           echo "CONTAINER NODE-PREP SMOKE: PASS"
 
       - name: Cleanup
-        if: always()
+        if: ${{ always() && github.event_name != 'push' }}
         run: |
           docker rm -f beep-node-prep-smoke >/dev/null 2>&1 || true
           sudo ip link del smoke-geneve0 >/dev/null 2>&1 || true

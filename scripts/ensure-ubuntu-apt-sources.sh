@@ -16,9 +16,12 @@ files=("$APT_DIR/sources.list" "$APT_DIR"/sources.list.d/*)
 existing=()
 for f in "${files[@]}"; do [ -f "$f" ] && existing+=("$f"); done
 
+active=""
+[ "${#existing[@]}" -gt 0 ] && active=$(grep -hvE '^[[:space:]]*#' "${existing[@]}" || true)
+
 archive_re='(archive|azure\.archive|security|ports)\.ubuntu\.com'
-if [ "${#existing[@]}" -gt 0 ] && grep -qE "$archive_re" "${existing[@]}"; then
-  if ! grep -qE '(^Components:.*\buniverse\b|^deb .*\buniverse\b)' "${existing[@]}"; then
+if grep -qE "$archive_re" <<<"$active"; then
+  if ! grep -qE '^(Components:.*\buniverse\b|deb .*\buniverse\b)' <<<"$active"; then
     echo "apt sources: Ubuntu archive present but 'universe' component is not enabled" >&2
   fi
   exit 0
