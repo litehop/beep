@@ -54,34 +54,62 @@ pin_direct_path() {
   done
 }
 
+launch_tailscaled() {
+  mkdir -p "$TS_STATE_DIR" "$(dirname "$TS_SOCK")"
+  nohup tailscaled --state="$TS_STATE_DIR/state" --socket="$TS_SOCK" --port="$TS_PORT" \
+    >>/tmp/beep-ts2node-tailscaled.log 2>&1 &
+  disown
+  for _ in $(seq 1 20); do [ -S "$TS_SOCK" ] && break; sleep 0.3; done
+}
+
+# The pre-auth key arrives on stdin and reaches tailscale through a 0600 file
+# (--auth-key=file:), so it never appears in any process's argv.
 start_tailscaled() {
-  local login_server="" authkey="" hostname_="" advertise=""
+  local login_server="" hostname_="" advertise="" authkey_stdin=0
   local accept_routes=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --login-server) login_server="$2"; shift 2 ;;
-      --authkey) authkey="$2"; shift 2 ;;
+      --authkey-stdin) authkey_stdin=1; shift ;;
       --hostname) hostname_="$2"; shift 2 ;;
       --advertise-routes) advertise="$2"; shift 2 ;;
       --accept-routes) accept_routes=(--accept-routes); shift ;;
       *) echo "ts-up: unknown argument: $1" >&2; exit 1 ;;
     esac
   done
-  [ -n "$login_server" ] && [ -n "$authkey" ] && [ -n "$hostname_" ] || {
-    echo "ts-up: --login-server, --authkey, --hostname required" >&2
+  [ -n "$login_server" ] && [ "$authkey_stdin" = 1 ] && [ -n "$hostname_" ] || {
+    echo "ts-up: --login-server, --authkey-stdin, --hostname required" >&2
     exit 1
   }
   pin_direct_path
-  mkdir -p "$TS_STATE_DIR" "$(dirname "$TS_SOCK")"
-  nohup tailscaled --state="$TS_STATE_DIR/state" --socket="$TS_SOCK" --port="$TS_PORT" \
-    >/tmp/beep-ts2node-tailscaled.log 2>&1 &
-  disown
-  for _ in $(seq 1 20); do [ -S "$TS_SOCK" ] && break; sleep 0.3; done
+  mkdir -p "$TS_STATE_DIR"
+  chmod 700 "$TS_STATE_DIR"
+  local keyfile="$TS_STATE_DIR/authkey"
+  install -m 0600 /dev/null "$keyfile"
+  cat > "$keyfile"
+  [ -s "$keyfile" ] || { rm -f "$keyfile"; echo "ts-up: empty auth key on stdin" >&2; exit 1; }
+  launch_tailscaled
   local extra=()
   [ -n "$advertise" ] && extra+=(--advertise-routes="$advertise")
-  ts up --login-server="$login_server" --authkey="$authkey" --hostname="$hostname_" \
-    --accept-dns=false "${accept_routes[@]}" "${extra[@]}" --timeout=60s
+  local rc=0
+  ts up --login-server="$login_server" --auth-key="file:$keyfile" --hostname="$hostname_" \
+    --accept-dns=false "${accept_routes[@]}" "${extra[@]}" --timeout=60s || rc=$?
+  rm -f "$keyfile"
+  [ "$rc" -eq 0 ] || exit "$rc"
   ts ip -4
+}
+
+# Kills and relaunches tailscaled on its persisted state (no `up`), which
+# tears down and recreates tailscale0 and re-runs its netfilter setup.
+restart_tailscaled() {
+  pkill -x tailscaled 2>/dev/null || true
+  for _ in $(seq 1 20); do pgrep -x tailscaled >/dev/null || break; sleep 0.3; done
+  launch_tailscaled
+  for _ in $(seq 1 40); do
+    ts status >/dev/null 2>&1 && ip link show "$TS_IFACE" >/dev/null 2>&1 && break
+    sleep 0.5
+  done
+  ip link show "$TS_IFACE" >/dev/null 2>&1 || { echo "FAIL: tailscale0 did not come back" >&2; exit 1; }
 }
 
 ts_cli() { ts "$@"; }
@@ -218,6 +246,55 @@ setup_backend() {
   sysctl -w "net.ipv4.conf.${GENEVE_IFACE}.rp_filter=0" >/dev/null
 }
 
+POD_NETNS="beep-ts2node-pod"
+POD_HOST_IF="vpod0"
+
+# A veth-attached pod in its own netns on this node (the shape of a real
+# local backend: delivery is forwarded through the FORWARD hook, not INPUT).
+setup_local_pod() {
+  local pod_ip=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --pod-ip) pod_ip="$2"; shift 2 ;;
+      *) echo "setup-local-pod: unknown argument: $1" >&2; exit 1 ;;
+    esac
+  done
+  [ -n "$pod_ip" ] || { echo "setup-local-pod: --pod-ip required" >&2; exit 1; }
+  save_sysctl net.ipv4.conf.all.rp_filter
+  save_sysctl net.ipv4.ip_forward
+  sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
+  sysctl -w net.ipv4.ip_forward=1 >/dev/null
+  ip netns add "$POD_NETNS"
+  ip link add "$POD_HOST_IF" type veth peer name vpod1 netns "$POD_NETNS"
+  sysctl -w "net.ipv4.conf.${POD_HOST_IF}.rp_filter=0" >/dev/null
+  ip link set "$POD_HOST_IF" up
+  ip route replace "${pod_ip}/32" dev "$POD_HOST_IF"
+  local host_mac pod_mac
+  host_mac="$(cat /sys/class/net/$POD_HOST_IF/address)"
+  ip netns exec "$POD_NETNS" bash -c "
+    ip link set lo up; ip link set vpod1 up
+    ip addr add ${pod_ip}/32 dev vpod1
+    ip route add 169.254.1.1 dev vpod1
+    ip route add default via 169.254.1.1 dev vpod1
+    ip neigh replace 169.254.1.1 lladdr ${host_mac} dev vpod1 nud permanent"
+  pod_mac="$(ip netns exec "$POD_NETNS" cat /sys/class/net/vpod1/address)"
+  ip neigh replace "$pod_ip" lladdr "$pod_mac" dev "$POD_HOST_IF" nud permanent
+  echo "LOCAL-POD: ${pod_ip} in netns ${POD_NETNS} behind ${POD_HOST_IF}"
+}
+
+dump_local_pod() {
+  echo "== pod netns listeners =="; ip netns exec "$POD_NETNS" ss -ltnp 2>&1 || true
+  echo "== pod netns addr/route =="; ip netns exec "$POD_NETNS" ip -br addr 2>&1 || true; ip netns exec "$POD_NETNS" ip route 2>&1 || true
+  echo "== host veth =="; ip -s link show "$POD_HOST_IF" 2>&1 || true; ip route get "$LOCAL_POD_IP_DUMP" 2>&1 || true
+  echo "== FORWARD / ts-forward =="; iptables -nvL FORWARD 2>&1 || true; iptables -nvL ts-forward 2>&1 || true
+  echo "== pod backend log =="; cat /tmp/ts2node-backend-*.log 2>&1 || true
+  echo "== sysctl =="; sysctl net.ipv4.ip_forward net.ipv4.conf.all.rp_filter "net.ipv4.conf.${POD_HOST_IF}.rp_filter" "net.ipv4.conf.tailscale0.rp_filter" 2>&1 || true
+}
+
+chain_pkts() { # <chain> -> packet counter of each rule, in order
+  iptables -nvxL "$1" 2>/dev/null | awk 'NR > 2 {printf "%s ", $1} END {print ""}'
+}
+
 start_loader() {
   local pod_cidr="" node_ip=""
   local fixtures=() uplink_ifaces=()
@@ -279,9 +356,10 @@ seed_node_allow() {
 }
 
 start_backend_responder() {
-  local pod_ip="" port="" body_bytes="2"
+  local pod_ip="" port="" body_bytes="2" netns=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --netns) netns=(ip netns exec "$POD_NETNS"); shift ;;
       --pod-ip) pod_ip="$2"; shift 2 ;;
       --port) port="$2"; shift 2 ;;
       --body-bytes) body_bytes="$2"; shift 2 ;;
@@ -296,7 +374,7 @@ start_backend_responder() {
     "${#body}" "$body" > "$response_file"
   pkill -f "nc -4 -v -l -N ${pod_ip} ${port}\$" 2>/dev/null || true
   sleep 0.3
-  nohup nc -4 -v -l -N "$pod_ip" "$port" < "$response_file" > "$backend_log" 2>&1 &
+  nohup "${netns[@]}" nc -4 -v -l -N "$pod_ip" "$port" < "$response_file" > "$backend_log" 2>&1 &
   local nc_pid=$!
   disown
   sleep 0.5
@@ -359,13 +437,13 @@ read_pcap() {
 # Largest IP datagram (header `length`) in a stopped capture.
 pcap_max_ip_len() { # <iface> [bpf filter...]
   local iface="$1"; shift
-  tcpdump -nvr "/tmp/ts2node-${iface}.pcap" "$@" 2>/dev/null | grep -E '^[0-9:.]+ IP \(' | grep -oE 'length [0-9]+\)$' | tr -dc '0-9\n' | sort -n | tail -1
+  { tcpdump -nvr "/tmp/ts2node-${iface}.pcap" "$@" 2>/dev/null | grep -E '^[0-9:.]+ IP \(' | grep -oE 'length [0-9]+\)$' | tr -dc '0-9\n' | sort -n | tail -1; } || true
 }
 
 # Packets tailscaled's ts-input chain has dropped: its trailing
 # `-s 100.64.0.0/10 ! -i tailscale0 -j DROP` rule.
 ts_input_drops() {
-  iptables -nvxL ts-input | awk '$3 == "DROP" {print $1; found = 1} END {if (!found) print 0}'
+  { iptables -nvxL ts-input 2>/dev/null || true; } | awk '$3 == "DROP" {print $1; found = 1} END {if (!found) print 0}'
 }
 
 # Lets the decapped client packet through ts-input. beep delivers it locally
@@ -374,6 +452,108 @@ ts_input_drops() {
 ts_input_accept() { # <pod-cidr>
   iptables -I ts-input 1 -i "$GENEVE_IFACE" -s 100.64.0.0/10 -d "$1" -m comment --comment "$ROUTE_COMMENT" -j ACCEPT
   echo "TS-INPUT-ACCEPT: added (iif $GENEVE_IFACE, src 100.64.0.0/10, dst $1)"
+}
+
+ts_input_rule_count() {
+  iptables -S ts-input 2>/dev/null | grep -c -- "$ROUTE_COMMENT" || true
+}
+
+# Does the rule added by ts-input-accept survive tailscaled reconfiguration
+# (`tailscale set`) and a full tailscaled restart? Destroys tailscale0 (beep's
+# tc filters on it go with it), so run last.
+ts_input_persist_check() {
+  local before after_set after_restart
+  before="$(ts_input_rule_count)"
+  ts set --accept-routes=true >/dev/null
+  sleep 3
+  after_set="$(ts_input_rule_count)"
+  restart_tailscaled
+  sleep 3
+  after_restart="$(ts_input_rule_count)"
+  echo "TS-INPUT-PERSIST: rule_count before=$before after_tailscale_set=$after_set after_tailscaled_restart=$after_restart"
+  iptables -S ts-input
+}
+
+OP_COMMENT="beep-ts2node-op"
+
+ts_input_unaccept() {
+  local line
+  while line="$(iptables -S ts-input 2>/dev/null | grep -m1 -- "$ROUTE_COMMENT")" && [ -n "$line" ]; do
+    # shellcheck disable=SC2086 # comment has no spaces; word-splitting is the point.
+    iptables ${line/-A/-D}
+  done
+  echo "TS-INPUT-UNACCEPT: rule_count=$(ts_input_rule_count)"
+}
+
+# `tailscale set --netfilter-mode`, then report which flag values this
+# tailscaled documents.
+ts_netfilter_mode() { # <on|nodivert|off>
+  ts set --netfilter-mode="$1"
+  sleep 4
+}
+
+ts_flag_help() {
+  echo "== tailscale version =="; ts version | head -2
+  echo "== tailscale up --help (netfilter) =="; ts up --help 2>&1 | grep -iE -A1 'netfilter' || true
+  echo "== tailscale set --help (netfilter) =="; ts set --help 2>&1 | grep -iE -A1 'netfilter' || true
+}
+
+ts_chain_state() {
+  local c
+  for c in ts-input ts-forward; do
+    if iptables -nL "$c" >/dev/null 2>&1; then printf '%s=exists ' "$c"; else printf '%s=absent ' "$c"; fi
+  done
+  printf 'INPUT_jumps_to_ts=%s FORWARD_jumps_to_ts=%s ts_input_rules=%s ts_forward_rules=%s\n' \
+    "$(iptables -S INPUT | grep -c -- '-j ts-' || true)" "$(iptables -S FORWARD | grep -c -- '-j ts-' || true)" \
+    "$(iptables -S ts-input 2>/dev/null | grep -c -- '^-A' || true)" "$(iptables -S ts-forward 2>/dev/null | grep -c -- '^-A' || true)"
+}
+
+fw_snapshot() {
+  iptables-save 2>/dev/null | grep -vE '^#|^:|^COMMIT' | sed -E 's/ -m comment --comment beep-ts2node[a-z-]*//' || true
+  if command -v nft >/dev/null 2>&1; then nft list ruleset 2>/dev/null | grep -E 'chain|ts-|tailscale|drop|accept|masquerade' || true; fi
+}
+
+# Operator ruleset for --netfilter-mode=nodivert: the geneve0 ACCEPT first,
+# then tailscale's chains jumped to explicitly.
+operator_rules() { # <pod-cidr>
+  iptables -I INPUT 1 -j ts-input -m comment --comment "$OP_COMMENT"
+  iptables -I INPUT 1 -i "$GENEVE_IFACE" -s 100.64.0.0/10 -d "$1" -m comment --comment "$OP_COMMENT" -j ACCEPT
+  iptables -I FORWARD 1 -j ts-forward -m comment --comment "$OP_COMMENT"
+  echo "OPERATOR-RULES:"; iptables -S INPUT | head -4; iptables -S FORWARD | head -3
+}
+
+operator_rules_count() {
+  { iptables -S INPUT; iptables -S FORWARD; } | grep -c -- "$OP_COMMENT" || true
+}
+
+operator_rules_remove() {
+  local chain line
+  for chain in INPUT FORWARD; do
+    while line="$(iptables -S "$chain" | grep -m1 -- "$OP_COMMENT")" && [ -n "$line" ]; do
+      # shellcheck disable=SC2086 # comment has no spaces; word-splitting is the point.
+      iptables ${line/-A/-D}
+    done
+  done
+}
+
+make_upload() { # <bytes>
+  head -c "$1" /dev/zero | tr '\0' 'u' > /tmp/ts2node-upload.bin
+}
+
+# ss-sample-start <ss filter...>: samples `ss -tin` every 20 ms for up to 15 s,
+# keeping the mss/advmss/pmtu fields of matching sockets.
+ss_sample_start() {
+  rm -f /tmp/ts2node-ss.txt
+  nohup timeout 15 bash -c 'while :; do ss -tin state connected "$@" | grep -owE "(pmtu|mss|advmss):[0-9]+" | sort | tr "\n" " "; echo; sleep 0.02; done' ts2node-ss-sampler "$@" \
+    >/tmp/ts2node-ss.txt 2>&1 &
+  disown
+  sleep 0.3
+}
+
+ss_sample_stop() {
+  pkill -f ts2node-ss-sampler 2>/dev/null || true
+  sleep 0.3
+  grep -v '^ *$' /tmp/ts2node-ss.txt | sort | uniq -c | sort -rn | head -5 || true
 }
 
 dump_evidence() {
@@ -399,6 +579,7 @@ dump_evidence() {
 # pre-run state: beep, geneve0, pins, tailscale0 + its ip rules/table 52 and
 # ts-* chains, the installed binaries and headscale.
 cleanup() {
+  operator_rules_remove 2>/dev/null || true
   pkill -f "$BIN --uplink-iface" 2>/dev/null || true
   pkill -f "nc -4 -v -l -N" 2>/dev/null || true
   pkill -f "tcpdump -ni" 2>/dev/null || true
@@ -414,6 +595,8 @@ cleanup() {
   fi
   ip link del "$TS_IFACE" 2>/dev/null || true
   ip link del "$GENEVE_IFACE" 2>/dev/null || true
+  ip link del "$POD_HOST_IF" 2>/dev/null || true
+  ip netns del "$POD_NETNS" 2>/dev/null || true
   while iptables -D OUTPUT -o flannel.1 -p udp --dport "$TS_PORT" -m comment --comment "$ROUTE_COMMENT" -j DROP 2>/dev/null; do :; done
   while iptables -D OUTPUT -o cni0 -p udp --dport "$TS_PORT" -m comment --comment "$ROUTE_COMMENT" -j DROP 2>/dev/null; do :; done
   ip addr del 198.51.100.60/32 dev lo 2>/dev/null || true
@@ -429,7 +612,8 @@ cleanup() {
   fi
   rm -rf "$PIN_DIR" "$TS_STATE_DIR" /run/beep-ts "$TS_DL_DIR" "$HS_DIR"
   rm -f /usr/local/bin/tailscale /usr/local/bin/tailscaled
-  rm -f /tmp/ts2node-*.pcap /tmp/ts2node-tcpdump-*.log /tmp/ts2node-response*.http /tmp/ts2node-backend*.log \
+  pkill -f ts2node-ss-sampler 2>/dev/null || true
+  rm -f /tmp/ts2node-*.pcap /tmp/ts2node-upload.bin /tmp/ts2node-ss.txt /tmp/ts2node-tcpdump-*.log /tmp/ts2node-response*.http /tmp/ts2node-backend*.log \
     "$LOADER_LOG" /tmp/beep-ts2node-tailscaled.log
 }
 
@@ -444,6 +628,8 @@ case "$cmd" in
   ts-wait-direct) ts_wait_direct "$@" ;;
   setup-geneve) setup_geneve ;;
   setup-backend) setup_backend "$@" ;;
+  setup-local-pod) setup_local_pod "$@" ;;
+  chain-pkts) chain_pkts "$@" ;;
   start-loader) start_loader "$@" ;;
   start-backend-responder) start_backend_responder "$@" ;;
   dump-node-allow-key) dump_node_allow_key ;;
@@ -456,10 +642,24 @@ case "$cmd" in
   stop-tcpdump) stop_tcpdump "$@" ;;
   read-pcap) read_pcap "$@" ;;
   pcap-max-ip-len) pcap_max_ip_len "$@" ;;
+  restart-tailscaled) restart_tailscaled ;;
+  ts-input-persist-check) ts_input_persist_check ;;
+  make-upload) make_upload "$@" ;;
+  ts-input-unaccept) ts_input_unaccept ;;
+  ts-netfilter-mode) ts_netfilter_mode "$@" ;;
+  ts-flag-help) ts_flag_help ;;
+  ts-chain-state) ts_chain_state ;;
+  fw-snapshot) fw_snapshot ;;
+  operator-rules) operator_rules "$@" ;;
+  operator-rules-count) operator_rules_count ;;
+  operator-rules-remove) operator_rules_remove ;;
+  ss-sample-start) ss_sample_start "$@" ;;
+  ss-sample-stop) ss_sample_stop ;;
   dump-evidence) dump_evidence ;;
+  dump-local-pod) LOCAL_POD_IP_DUMP="$1" dump_local_pod ;;
   cleanup) cleanup ;;
   *)
-    echo "usage: $0 {install-tailscale|install-headscale|headscale-start|headscale-authkey|headscale-approve-routes|ts-up|ts|ts-wait-direct|setup-geneve|setup-backend|start-loader|start-backend-responder|dump-node-allow-key|seed-node-allow|route-attrs|ts-input-drops|ts-input-accept|snap-counters|start-tcpdump|stop-tcpdump|read-pcap|pcap-max-ip-len|dump-evidence|cleanup} [args...]" >&2
+    echo "usage: $0 {install-tailscale|install-headscale|headscale-start|headscale-authkey|headscale-approve-routes|ts-up|ts|ts-wait-direct|setup-geneve|setup-backend|setup-local-pod|chain-pkts|start-loader|start-backend-responder|dump-node-allow-key|seed-node-allow|route-attrs|ts-input-drops|ts-input-accept|snap-counters|start-tcpdump|stop-tcpdump|read-pcap|pcap-max-ip-len|restart-tailscaled|ts-input-persist-check|make-upload|ts-input-unaccept|ts-netfilter-mode|ts-flag-help|ts-chain-state|fw-snapshot|operator-rules|operator-rules-count|operator-rules-remove|ss-sample-start|ss-sample-stop|dump-evidence|cleanup} [args...]" >&2
     exit 1
     ;;
 esac
