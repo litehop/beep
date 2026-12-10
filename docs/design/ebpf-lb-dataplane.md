@@ -281,7 +281,8 @@ flows pass to the host unbalanced (an absent front is not a front).
   payload bytes, so no front can be identified) and drops a first fragment
   that hits a front; egress passes or drops a fragment per the next
   item, never translating it; Geneve decap
-  drops any fragment. Clients to a front must avoid fragmentation (PMTU
+  drops a fragmented inner IPv4 TCP/UDP packet (the kernel reassembles a
+  fragmented outer Geneve packet before decap). Clients to a front must avoid fragmentation (PMTU
   discovery, MSS clamping, or a smaller UDP payload). IPv6 fragments carry
   an extension header and are already not parsed as L4.
 
