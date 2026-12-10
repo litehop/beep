@@ -163,7 +163,7 @@ echo "CLUSTER-UP: PASS (dual-stack; $VM_A=$IP_A/$ULA_A ingress, $VM_B=$IP_B/$ULA
 echo "==> [2/13] creating geneve0 on both nodes (external mode -- beep sets the tunnel key itself)"
 for vm in "$VM_A" "$VM_B"; do
   limactl shell "$vm" -- sudo bash -c '
-    ip link show geneve0 >/dev/null 2>&1 || ip link add geneve0 type geneve external
+    ip link show geneve0 >/dev/null 2>&1 || ip link add geneve0 type geneve external innerprotoinherit
     ip link set geneve0 up
     if [ ! -f /tmp/beep-k3s-controller-dualstack-rpfilter-all.saved ]; then
       sysctl -n net.ipv4.conf.all.rp_filter > /tmp/beep-k3s-controller-dualstack-rpfilter-all.saved

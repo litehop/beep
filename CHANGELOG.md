@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-10
+
+### Changed
+
+- **BREAKING (wire format, kernel):** Geneve is now L3. `geneve0` is created
+  with `innerprotoinherit` (Linux >= 5.18), the inner Ethernet header is gone
+  and the Geneve protocol type is 0x0800/0x86DD. Encap overhead drops 14 B to
+  60 B (v4 underlay) / 80 B (v6); the max pod MTU on a 1500 underlay rises from
+  1426/1406 to 1440/1420 (`deploy/README.md` "MTU requirement"). Nodes must run
+  the same version: a 0.9.x peer cannot decapsulate 0.10.0 traffic. The loader
+  deletes and recreates an existing `geneve0` that lacks `innerprotoinherit`.
+
 ### Documentation
 
 - `deploy/README.md` "MTU requirement": correct the 0.9.0 outer-fragment claim.

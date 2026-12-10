@@ -325,7 +325,7 @@ command -v bpftool >/dev/null || {
 cleanup >/dev/null 2>&1 || true
 
 echo "==> creating geneve0 external (collect-metadata) device"
-ip link add geneve0 type geneve external
+ip link add geneve0 type geneve external innerprotoinherit
 ip link set geneve0 up
 
 echo "==> creating smoke-veth0/smoke-veth1 + smoke-client netns (stands in for a real client machine)"
@@ -661,12 +661,12 @@ FULL_PAYLOAD="/tmp/beep-smoke-full-payload.bin"
 FULL_REPLY="/tmp/beep-smoke-full-reply.bin"
 FULL_REQUEST_SEEN="/tmp/beep-smoke-full-request.bin"
 FULL_GOT="/tmp/beep-smoke-full-got.bin"
-FULL_FRAME_BYTES=1588 # 14 outer eth + 20 IP + 8 UDP + 8 Geneve + 24 option + 14 inner eth + 1500 inner IP
+FULL_FRAME_BYTES=1574 # 14 outer eth + 20 IP + 8 UDP + 8 Geneve + 24 option + 1500 inner IP
 full_size_leg() {
   local label="$1" ncflag="$2" pod="$3" port="$4" url="$5" pod_hex="$6" port_hex="$7"
   local cap_opt=/tmp/beep-smoke-cap-opt.txt cap_fwd=/tmp/beep-smoke-cap-fwd.txt cap_ret=/tmp/beep-smoke-cap-ret.txt
   # Captures select this leg's frames by pod IP (option data, udp offset 20) and
-  # inner ethertype (udp offset 52), so a late frame from the previous leg
+  # Geneve protocol type (udp offset 10), so a late frame from the previous leg
   # cannot satisfy them.
   local ethertype=0x0800
   [ "$ncflag" = "-6" ] && ethertype=0x86dd
@@ -681,9 +681,9 @@ full_size_leg() {
     rm -f "$cap_opt.err" "$cap_fwd.err" "$cap_ret.err"
     timeout 30 tcpdump -nn -l -U -i lo -c 1 -xx "udp dst port 6081 and udp[14:1] = 100 and ${pod_match}" >"$cap_opt" 2>"$cap_opt.err" &
     local opt_pid=$!
-    timeout 30 tcpdump -nn -l -U -i lo -c 1 "udp dst port 6081 and udp[14:1] = 100 and udp[52:2] = ${ethertype} and len = ${FULL_FRAME_BYTES}" >"$cap_fwd" 2>"$cap_fwd.err" &
+    timeout 30 tcpdump -nn -l -U -i lo -c 1 "udp dst port 6081 and udp[14:1] = 100 and udp[10:2] = ${ethertype} and len = ${FULL_FRAME_BYTES}" >"$cap_fwd" 2>"$cap_fwd.err" &
     local fwd_pid=$!
-    timeout 30 tcpdump -nn -l -U -i lo -c 1 "udp dst port 6081 and udp[14:1] = 200 and udp[52:2] = ${ethertype} and len = ${FULL_FRAME_BYTES}" >"$cap_ret" 2>"$cap_ret.err" &
+    timeout 30 tcpdump -nn -l -U -i lo -c 1 "udp dst port 6081 and udp[14:1] = 200 and udp[10:2] = ${ethertype} and len = ${FULL_FRAME_BYTES}" >"$cap_ret" 2>"$cap_ret.err" &
     local ret_pid=$!
     wait_tcpdump_listening "$cap_opt.err" "$cap_fwd.err" "$cap_ret.err"
   fi
@@ -704,12 +704,12 @@ full_size_leg() {
     echo "FULL-SIZE ${label}: PARTIAL (BEEP_SMOKE_ALLOW_NO_TCPDUMP=1: wire-option/frame-size assertions SKIPPED; payload integrity PASS, 256 KiB each way)"
     return 0
   fi
-  # Geneve header (8 bytes at frame offset 42: opt-len 6 words, Transparent
-  # Ethernet Bridging, VNI 100) then the option: class ffff, type 01, 5 data
+  # Geneve header (8 bytes at frame offset 42: opt-len 6 words, inner
+  # protocol type 0x0800/0x86dd, VNI 100) then the option: class ffff, type 01, 5 data
   # words, pod ip, target port, 2 pad bytes.
   local hex want
   hex=$(sed -n 's/^[[:space:]]*0x[0-9a-f]*:[[:space:]]*//p' "$cap_opt" | tr -d ' \n')
-  want="0600655800006400ffff0105${pod_hex}${port_hex}0000"
+  want="0600${ethertype#0x}00006400ffff0105${pod_hex}${port_hex}0000"
   [ "${hex:84:64}" = "$want" ] || {
     echo "FAIL: ${label} forward Geneve header+option on the wire is '${hex:84:64}', expected '${want}' -- the forward option must be 24 bytes and carry the target port so decap needs no front lookup" >&2
     exit 1
@@ -2098,11 +2098,9 @@ VNI_PROBE_RX="/tmp/beep-smoke-vni-probe-rx.txt"
 VNI_PROBE_PKT="/tmp/beep-smoke-vni-probe.bin"
 : >"$VNI_PROBE_RX"
 host_listener udp 4 "$FRONT_IP" "$VNI_PROBE_PORT" "$VNI_PROBE_RX"
-geneve0_mac=$(cat /sys/class/net/geneve0/address)
 vni_ip_csum=$(ipv4_csum 0x4500 0x0024 0 0 0x4011 0 0xc612 0x0009 0xcb00 0x7101)
 {
-  hex_bytes "00006558""000003""00"
-  hex_bytes "${geneve0_mac//:/}""020000000099""0800"
+  hex_bytes "00000800""000003""00"
   hex_bytes "45000024""00000000""4011""${vni_ip_csum}""c6120009""cb007101"
   hex_bytes "9c40$(printf '%04x' "$VNI_PROBE_PORT")""00100000"
   printf 'VNIPROBE'
@@ -2326,7 +2324,7 @@ echo "ANTI-SPOOF: PASS (round trip through front ${FRONT_IP}:${FRONT_PORT} corre
 echo "==> geneve0 re-creation: a loader restart must replace the severed pinned links, not crash-loop"
 stop_loader
 ip link del geneve0
-ip link add geneve0 type geneve external
+ip link add geneve0 type geneve external innerprotoinherit
 ip link set geneve0 up
 # udev's per-interface sysctl rule re-applies the distro default rp_filter to a
 # new device asynchronously and would clobber the 0 set below.

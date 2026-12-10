@@ -95,7 +95,7 @@ ip_link_add_retry() { # ip_link_add_retry <ip link add args...> -- retries on a 
 echo "==> [1/6] creating a dedicated dummy uplink + geneve device for beep-controller's own tc-bpf attach"
 ip_link_add_retry "$UPLINK_IFACE" type dummy
 ip link set "$UPLINK_IFACE" up
-ip_link_add_retry "$GENEVE_IFACE" type geneve external dstport 6082
+ip_link_add_retry "$GENEVE_IFACE" type geneve external innerprotoinherit dstport 6082
 ip link set "$GENEVE_IFACE" up
 
 echo "==> [2/6] resolving this single node's identity from the live k3s apiserver"

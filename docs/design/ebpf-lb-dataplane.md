@@ -315,7 +315,9 @@ flows pass to the host unbalanced (an absent front is not a front).
 - **Geneve option encoding**: raw pod IP plus the wire-order target port
   for the pod identifier (24 bytes, the same length as the return option, so
   the forward leg needs no more underlay headroom: inner L3 ≤ underlay MTU −
-  74 on a v4 underlay, − 94 on v6); raw `FRONT_IP:FRONT_PORT` for the
+  60 on a v4 underlay, − 80 on v6; `geneve0` is an L3 device created with
+  `innerprotoinherit`, so the inner packet has no Ethernet header and the
+  Geneve protocol type is 0x0800/0x86DD); raw `FRONT_IP:FRONT_PORT` for the
   front-IP echo. Compact alternatives cost a map-ordering/id-collision
   surface for little savings — the echo is load-bearing (see Conntrack), not
   cosmetic. The backend's decap reads the target port from the option and

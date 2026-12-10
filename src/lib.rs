@@ -1191,12 +1191,15 @@ fn parse_ifindex(raw: &str) -> anyhow::Result<u32> {
     }
 }
 
-/// Creates `iface` as an external-mode ("collect metadata") Geneve device
-/// and brings it up, if it doesn't already exist -- idempotent so a restart
-/// against a node that already has it (or a test fixture that pre-creates
-/// it) is a no-op. The shipped DaemonSet has no other node-prep step, and a
-/// missing `geneve0` used to crash-loop it at `populate_config`'s ifindex
-/// resolution ("resolving ifindex for geneve0 / No such device").
+/// Creates `iface` as an external-mode ("collect metadata") L3 Geneve device
+/// (`innerprotoinherit`: no inner Ethernet header, Linux >= 5.18) and brings
+/// it up -- idempotent so a restart against a node that already has it is a
+/// no-op. An existing `iface` that lacks `innerprotoinherit` (an
+/// Ethernet-framed device from an older release) is deleted and recreated: the
+/// dataplane parses L3 at offset 0 and would drop every packet on it. The
+/// shipped DaemonSet has no other node-prep step, and a missing `geneve0`
+/// used to crash-loop it at `populate_config`'s ifindex resolution ("resolving
+/// ifindex for geneve0 / No such device").
 ///
 /// Shells out to `ip` (iproute2, added to the runtime image in `Dockerfile`)
 /// rather than emitting a raw `RTM_NEWLINK` netlink message directly: this
@@ -1204,14 +1207,50 @@ fn parse_ifindex(raw: &str) -> anyhow::Result<u32> {
 /// hand-rolling the GENEVE collect-metadata link-info attributes over a raw
 /// `AF_NETLINK` socket is a lot of unsafe FFI for a one-shot node-prep step.
 pub fn ensure_geneve_iface(iface: &str) -> anyhow::Result<()> {
-    if iface_index(iface).is_err() {
+    if iface_index(iface).is_ok() {
         let out = std::process::Command::new("ip")
-            .args(["link", "add", iface, "type", "geneve", "external"])
+            .args(["-d", "link", "show", iface])
             .output()
-            .with_context(|| format!("running `ip link add {iface} type geneve external`"))?;
+            .with_context(|| format!("running `ip -d link show {iface}`"))?;
         if !out.status.success() {
             return Err(anyhow!(
-                "`ip link add {iface} type geneve external` exited with {}: {}",
+                "`ip -d link show {iface}` exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        if !has_inner_proto_inherit(&String::from_utf8_lossy(&out.stdout)) {
+            let out = std::process::Command::new("ip")
+                .args(["link", "del", iface])
+                .output()
+                .with_context(|| format!("running `ip link del {iface}`"))?;
+            if !out.status.success() {
+                return Err(anyhow!(
+                    "`ip link del {iface}` exited with {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+        }
+    }
+    if iface_index(iface).is_err() {
+        let args = [
+            "link",
+            "add",
+            iface,
+            "type",
+            "geneve",
+            "external",
+            "innerprotoinherit",
+        ];
+        let out = std::process::Command::new("ip")
+            .args(args)
+            .output()
+            .with_context(|| format!("running `ip {}`", args.join(" ")))?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "`ip {}` exited with {}: {}",
+                args.join(" "),
                 out.status,
                 String::from_utf8_lossy(&out.stderr)
             ));
@@ -1229,6 +1268,14 @@ pub fn ensure_geneve_iface(iface: &str) -> anyhow::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Whether `ip -d link show` output describes a Geneve device with
+/// `innerprotoinherit`.
+fn has_inner_proto_inherit(ip_details: &str) -> bool {
+    ip_details
+        .split_whitespace()
+        .any(|word| word == "innerprotoinherit")
 }
 
 /// Fixed drop-in path, independent of the iface name: the DaemonSet bind-mounts
@@ -1756,6 +1803,16 @@ mod tests {
             format!("{err:#}").contains("beep-nonexistent0"),
             "operators need the interface name in the failure: {err:#}"
         );
+    }
+
+    #[test]
+    fn a_geneve0_without_innerprotoinherit_is_detected_so_it_gets_recreated() {
+        // An old Ethernet-framed geneve0 left in place would feed the
+        // L3-at-offset-0 dataplane inner Ethernet headers and drop all traffic.
+        let l3 = "geneve external id 0 ttl auto dstport 6081 udp6zerocsumrx innerprotoinherit addrgenmode eui64";
+        let l2 = "geneve external id 0 ttl auto dstport 6081 udp6zerocsumrx addrgenmode eui64";
+        assert!(has_inner_proto_inherit(l3));
+        assert!(!has_inner_proto_inherit(l2));
     }
 
     const _: () = assert!(

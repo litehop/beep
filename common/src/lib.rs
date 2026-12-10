@@ -448,14 +448,14 @@ pub fn decode_pod_id_option(opt: &[u8; POD_ID_OPT_LEN]) -> Option<([u8; 16], u16
 }
 
 /// Bytes a Geneve-encapsulated inner L3 packet grows by on the underlay: the
-/// inner Ethernet header (geneve0 frames are always Ethernet), outer IP, UDP,
-/// the 8-byte Geneve header, and the options. The kernel's tunnel PMTU check
+/// outer IP, UDP, the 8-byte Geneve header, and the options (geneve0 is an L3
+/// device: no inner Ethernet header). The kernel's tunnel PMTU check
 /// admits inner L3 packets up to `underlay_mtu - geneve_overhead(..)`; the
 /// loader sets no `geneve0` MTU (an external device defaults to ~64 KiB), so
 /// this is the only size budget.
 pub const fn geneve_overhead(outer_ipv6: bool, opt_len: usize) -> usize {
     let outer_ip = if outer_ipv6 { 40 } else { 20 };
-    14 + outer_ip + 8 + 8 + opt_len
+    outer_ip + 8 + 8 + opt_len
 }
 
 /// The only slot a front has until multi-endpoint selection exists.
@@ -2542,16 +2542,17 @@ mod tests {
         // The return leg already carries a 24-byte option, so a path that
         // carries replies carries requests: growing the forward option to the
         // same length lowers no path's usable MTU. Worst case is a v6
-        // underlay: 14 + 40 + 8 + 8 + 24 = 94.
+        // underlay: 40 + 8 + 8 + 24 = 80 (no inner Ethernet header: geneve0
+        // is an L3 device, so a pod's 1440-byte packet still fits a 1500
+        // underlay over IPv4).
         const RETURN_ECHO_OPT_LEN: usize = 24;
         assert_eq!(POD_ID_OPT_LEN, RETURN_ECHO_OPT_LEN);
-        assert_eq!(geneve_overhead(true, POD_ID_OPT_LEN), 94);
-        assert_eq!(geneve_overhead(false, POD_ID_OPT_LEN), 74);
-        // Largest inner L3 packet on a 1500-byte underlay, v4 / v6: 1426 /
-        // 1406, i.e. 4 bytes below the old forward leg and equal to the
-        // return leg's existing limit.
-        assert_eq!(1500 - geneve_overhead(false, POD_ID_OPT_LEN), 1426);
-        assert_eq!(1500 - geneve_overhead(true, POD_ID_OPT_LEN), 1406);
+        assert_eq!(geneve_overhead(true, POD_ID_OPT_LEN), 80);
+        assert_eq!(geneve_overhead(false, POD_ID_OPT_LEN), 60);
+        // Largest inner L3 packet on a 1500-byte underlay, v4 / v6: 1440 /
+        // 1420, i.e. 14 bytes more than with an inner Ethernet header.
+        assert_eq!(1500 - geneve_overhead(false, POD_ID_OPT_LEN), 1440);
+        assert_eq!(1500 - geneve_overhead(true, POD_ID_OPT_LEN), 1420);
         assert_eq!(
             geneve_overhead(true, POD_ID_OPT_LEN) - geneve_overhead(true, 20),
             4
