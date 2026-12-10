@@ -941,6 +941,7 @@ for hold in "${POD_IP}:${TARGET_PORT}:smoke-client:${FRONT_IP}:${FRONT_PORT}" \
             "${POD_IP}:${TARGET_PORT2}:smoke-client:${FRONT_IP}:${FRONT_PORT2}" \
             "${POD_IP}:${UPLINK2_TARGET_PORT}:${UPLINK2_NETNS}:${UPLINK2_FRONT_IP}:${UPLINK2_FRONT_PORT}"; do
   IFS=: read -r hold_pod hold_target hold_ns hold_front hold_front_port <<<"$hold"
+  wait_for_port_free "$hold_target" 5 "$hold_pod"
   nohup bash -c "sleep 40 | nc -l -N ${hold_pod} ${hold_target} >/dev/null 2>&1" >/dev/null 2>&1 &
   disown
   wait_for_listener "$hold_target" 5 "$hold_pod"
