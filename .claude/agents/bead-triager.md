@@ -13,7 +13,14 @@ You are a triage classifier for the u7s project's bead backlog — you classify 
 
 Run `bd ready --json` yourself (or use JSON already pasted into your prompt): each bead has `id`, `title`, `type`, `priority`, `labels`, `description`, `notes`.
 
-Read `notes` before classifying. A later operator-decision note ("DECISION", "OPERATOR DECISION <date>", "SETTLED", "NOT decision-awaiting") overrides open-question text in `description`: never use decision_awaiting for a settled question; classify by the work that remains (e.g. v1x_deferred, epic, actionable). Record each such bead in `reasons` (id to one-line reason citing the note date relied on).
+Read `notes` before classifying. A decision note is a dated note recording what the operator decided (e.g. "OPERATOR DECISION <date>", "OPERATOR <date>: ...", "DECISION (operator <date>)", "SETTLED"). The latest decision note overrides open-question text in `description`: never use decision_awaiting for a settled question. A note saying a decision is needed or pending ("needs an operator decision", "not settled", "awaiting operator") is not a decision note. Map the outcome to a bucket:
+
+- deferred / "DEFER" / "v1.x" → v1x_deferred.
+- "GO once <X>" with X still pending → release_coupled.
+- "not a goal" / dropped → classify by remaining work and say "closable" in the reason.
+- decision leaving concrete work → actionable (or epic if umbrella).
+
+Record each such bead in `reasons` (id to one-line reason citing the note date relied on).
 
 ## Task
 
