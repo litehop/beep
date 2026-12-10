@@ -480,7 +480,8 @@ Rationale: `docs/decisions/geneve-underlay-trust-model.md`.
 
 ## MTU requirement
 
-**Risk: if the pod MTU is too large, large transfers can stall silently.**
+**Risk: if the pod MTU is too large, the Geneve outer packets are fragmented,
+and large transfers can stall silently where the underlay drops fragments.**
 Configure the pod MTU in your CNI as described below; do not rely on the
 underlay or on path MTU discovery to compensate.
 
@@ -503,16 +504,18 @@ cluster whose underlay can carry v6 between nodes needs the 94 B budget.
 **What happens if the pod MTU is larger.** Full-size pod packets then exceed
 the underlay MTU once encapsulated. beep sets no DF bit on the outer packet and
 does not ensure a Packet Too Big reaches the pod, so don't rely on path MTU
-discovery to fix an oversized pod MTU. The only thing that lets such packets
-through is the underlay delivering outer IP fragments. Wherever fragments are
-dropped or policed (cloud firewalls and security groups, some load balancers,
-NAT devices, hardware filters), large transfers stall or fail silently while
-small requests keep working, which is easy to misread as an application bug.
-It also affects UDP (including QUIC), where an MSS clamp would not help. An
-oversized pod MTU can appear to work on a lenient underlay; verify your
-underlay rather than relying on it. beep's Geneve decap also drops fragments,
-so on a 1280-byte mesh a pod MTU above 1206 (v4) or 1186 (v6) stalls the flow
-silently.
+discovery to fix an oversized pod MTU. The kernel IP-fragments the outer
+packet in both directions and the receiving node reassembles it before
+`geneve0`; beep's decap sees only whole packets, so it does not stall the flow.
+The cost is fragmentation overhead, and the flow works only while the underlay
+delivers outer IP fragments. Wherever fragments are dropped or policed (cloud
+firewalls and security groups, some load balancers, NAT devices, hardware
+filters), large transfers stall or fail silently while small requests keep
+working, which is easy to misread as an application bug. It also affects UDP
+(including QUIC), where an MSS clamp would not help. Verify your underlay
+rather than relying on it. Measured on a 1280-byte `tailscale0`: pod MTU 1500
+fragmented the outer packets in both directions and reassembled without
+failures or stalls; pod MTU 1206 produced no fragments.
 
 **Replies must also fit the client path.** beep cannot translate IP fragments,
 so a pod reply larger than the path MTU (for example a large UDP DNS answer)
