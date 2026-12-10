@@ -494,10 +494,17 @@ pub struct Config {
     pub udp_parity: u8,
     /// Same as `udp_parity`, for the TCP backstop sweep.
     pub tcp_parity: u8,
-    pub _pad: [u8; 2],
+    /// Nonzero once `NODE_ALLOW` holds the cluster's node addresses; until
+    /// then the egress fragment drop passes everything.
+    pub node_allow_ready: u8,
+    pub _pad: [u8; 1],
     /// Cluster-wide secret keying `flow_hash`; every node must hold the same
     /// value or backend selection disagrees across ingress nodes. Never log.
     pub flow_hash_seed: u64,
+    /// Cluster pod CIDR per family; unset (`PodCidr::default()`) when the
+    /// operator configured none for that family.
+    pub pod_cidr_v4: PodCidr,
+    pub pod_cidr_v6: PodCidr,
 }
 
 /// `UPLINK_CONFIG`'s value, keyed by ifindex: a hit is simultaneously
@@ -794,8 +801,17 @@ impl_pod!(Config {
     geneve_ifindex: u32,
     udp_parity: u8,
     tcp_parity: u8,
-    _pad: [u8; 2],
-    flow_hash_seed: u64
+    node_allow_ready: u8,
+    _pad: [u8; 1],
+    flow_hash_seed: u64,
+    pod_cidr_v4: PodCidr,
+    pod_cidr_v6: PodCidr
+});
+impl_pod!(PodCidr {
+    addr: [u8; 16],
+    mask: [u8; 16],
+    set: u8,
+    _pad: [u8; 7]
 });
 impl_pod!(UplinkConfig { l2_hlen: u32 });
 impl_pod!(RevFlowValue {
@@ -1175,6 +1191,119 @@ pub fn ipv4_fragment(flags_frag_off: u16) -> Ipv4Fragment {
         Ipv4Fragment::First
     } else {
         Ipv4Fragment::Whole
+    }
+}
+
+/// IPv6 next-header value of the Fragment extension header.
+pub const IPPROTO_FRAGMENT: u8 = 44;
+
+/// Whether an IPv6 Fragment header describes a real fragment. `offset_flags`:
+/// the header's 16-bit offset/reserved/M field in HOST order. An "atomic
+/// fragment" (offset 0, M clear) carries a whole datagram.
+pub fn ipv6_is_real_fragment(offset_flags: u16) -> bool {
+    offset_flags & 0xfff9 != 0
+}
+
+/// A pod CIDR in the dual-stack key space (a v4 range is the v4-mapped
+/// `/96+n`), stored as address plus mask so the dataplane tests membership with
+/// two 64-bit compares. `set == 0` means no range for this family: it contains
+/// nothing.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PodCidr {
+    pub addr: [u8; 16],
+    pub mask: [u8; 16],
+    pub set: u8,
+    pub _pad: [u8; 7],
+}
+
+impl PodCidr {
+    /// `addr` in the packet-key space (`ipv4_mapped_v6` of the wire token for a
+    /// v4 range), `bits` the prefix length within that 128-bit space.
+    pub fn new(addr: [u8; 16], bits: u8) -> Self {
+        let mut mask = [0u8; 16];
+        for (i, byte) in mask.iter_mut().enumerate() {
+            let covered = (bits as usize).saturating_sub(i * 8).min(8);
+            *byte = if covered == 0 {
+                0
+            } else {
+                0xffu8 << (8 - covered)
+            };
+        }
+        let mut masked = [0u8; 16];
+        for i in 0..16 {
+            masked[i] = addr[i] & mask[i];
+        }
+        PodCidr {
+            addr: masked,
+            mask,
+            set: 1,
+            _pad: [0; 7],
+        }
+    }
+
+    pub fn contains(&self, ip: &[u8; 16]) -> bool {
+        let halves = |b: &[u8; 16]| {
+            (
+                u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+                u64::from_ne_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+            )
+        };
+        let ((ip_lo, ip_hi), (mask_lo, mask_hi), (addr_lo, addr_hi)) =
+            (halves(ip), halves(&self.mask), halves(&self.addr));
+        self.set != 0 && ip_lo & mask_lo == addr_lo && ip_hi & mask_hi == addr_hi
+    }
+}
+
+/// The `NODE_ALLOW` key of a packet-key-space address. `NODE_ALLOW` keys a v4
+/// node as `ipv4_mapped_v6` of the HOST-order address (matching
+/// `bpf_tunnel_key.remote_ipv4`), while packet addresses hold the raw wire
+/// token; a genuine v6 address is the same in both.
+pub fn node_allow_key(packet_addr: [u8; 16]) -> [u8; 16] {
+    match unmap_ipv4(&packet_addr) {
+        Some(wire) => ipv4_mapped_v6(u32::from_be(wire)),
+        None => packet_addr,
+    }
+}
+
+/// What the uplink egress hook does with a fragment of TCP/UDP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EgressFragmentVerdict {
+    Pass,
+    /// A backend pod's reply fragment about to leave with the pod's own
+    /// address.
+    Drop,
+}
+
+/// Fragments cannot be un-NATed (no L4 ports to key the reverse flow on), so a
+/// backend pod's fragmented reply would leave the node with the raw pod source
+/// address. Drop it only when beep is plainly responsible: the source is one
+/// of this node's backend pods, is not a node address (a hostNetwork backend's
+/// pod IP is its node's IP, and VXLAN/overlay outer packets carry node
+/// addresses), and the destination is neither inside the pod CIDR nor a node
+/// (in-cluster traffic is never beep's reply). Anything else passes, as does
+/// everything while the node-address set is not yet loaded (`node_set_ready`
+/// false: every source would look like a non-node) and any fragment whose
+/// inner protocol is not TCP/UDP (`inner_is_tcp_udp`; ICMPv6 and the like are
+/// never beep's replies).
+pub fn egress_fragment_verdict(
+    inner_is_tcp_udp: bool,
+    node_set_ready: bool,
+    src_is_pod_target: bool,
+    src_is_node: bool,
+    dst_in_pod_cidr: bool,
+    dst_is_node: bool,
+) -> EgressFragmentVerdict {
+    if inner_is_tcp_udp
+        && node_set_ready
+        && src_is_pod_target
+        && !src_is_node
+        && !dst_in_pod_cidr
+        && !dst_is_node
+    {
+        EgressFragmentVerdict::Drop
+    } else {
+        EgressFragmentVerdict::Pass
     }
 }
 
@@ -1759,8 +1888,11 @@ pub const FLOW_TABLE_FULL_REFUSED_SLOT: u32 = 1;
 /// successful forward promotions; can slightly overcount when two CPUs promote
 /// the same flow concurrently.
 pub const FLOW_TABLE_NEW_FLOW_SLOT: u32 = 2;
+/// `FRONT_MISSES` slot counting backend-pod reply fragments dropped at uplink
+/// egress (`egress_fragment_verdict`).
+pub const EGRESS_FRAGMENT_DROP_SLOT: u32 = 3;
 /// `FRONT_MISSES` `max_entries`.
-pub const FRONT_MISS_SLOTS: u32 = 3;
+pub const FRONT_MISS_SLOTS: u32 = 4;
 
 /// Moves a confirmed `Reverse` row, and the `PortMemo` row of a remapped flow,
 /// into the non-evicting `FLOW_TABLE`: both land or neither does. The memo is
@@ -1861,7 +1993,7 @@ mod tests {
         // its size matters for pin reuse -- and a size change is caught by
         // the pinned-map value_size check (an old 4-byte pin is recreated).
         // Implicit padding would be uninitialized bytes in the map value.
-        assert_eq!(core::mem::size_of::<Config>(), 16);
+        assert_eq!(core::mem::size_of::<Config>(), 16 + 2 * 40);
         assert_eq!(core::mem::align_of::<Config>(), 8);
         assert_eq!(core::mem::offset_of!(Config, geneve_ifindex), 0);
         assert_eq!(core::mem::offset_of!(Config, udp_parity), 4);
@@ -3419,6 +3551,134 @@ mod tests {
         assert_eq!(ipv4_fragment(0x00b9), Ipv4Fragment::NonFirst, "last frag");
         assert_eq!(ipv4_fragment(0x2001), Ipv4Fragment::NonFirst, "middle frag");
         assert_eq!(ipv4_fragment(0x1fff), Ipv4Fragment::NonFirst, "max offset");
+    }
+
+    // Each case below is a drop-vs-pass flip of exactly one condition from the
+    // baseline (external client, pod source): the leak the drop closes.
+    fn verdict(pod: bool, src_node: bool, dst_cidr: bool, dst_node: bool) -> EgressFragmentVerdict {
+        egress_fragment_verdict(true, true, pod, src_node, dst_cidr, dst_node)
+    }
+
+    #[test]
+    fn icmpv6_or_other_non_tcp_udp_fragment_passes_so_pod_diagnostics_are_never_damaged() {
+        assert_eq!(
+            egress_fragment_verdict(false, true, true, false, false, false),
+            EgressFragmentVerdict::Pass
+        );
+    }
+
+    #[test]
+    fn unready_node_set_never_drops_so_a_starting_node_passes_hostnetwork_fragments() {
+        assert_eq!(
+            egress_fragment_verdict(true, false, true, false, false, false),
+            EgressFragmentVerdict::Pass,
+            "an empty NODE_ALLOW makes a node-sourced fragment look like a pod's"
+        );
+    }
+
+    #[test]
+    fn pod_reply_fragment_to_an_external_client_is_dropped_so_the_pod_ip_never_leaks() {
+        assert_eq!(
+            verdict(true, false, false, false),
+            EgressFragmentVerdict::Drop
+        );
+    }
+
+    #[test]
+    fn fragment_from_a_non_backend_source_passes_so_unrelated_host_traffic_is_untouched() {
+        assert_eq!(
+            verdict(false, false, false, false),
+            EgressFragmentVerdict::Pass
+        );
+    }
+
+    #[test]
+    fn fragment_from_a_node_address_passes_so_hostnetwork_backends_and_overlay_outers_survive() {
+        assert_eq!(
+            verdict(true, true, false, false),
+            EgressFragmentVerdict::Pass
+        );
+    }
+
+    #[test]
+    fn fragment_to_an_in_cluster_pod_passes_so_east_west_traffic_is_never_damaged() {
+        assert_eq!(
+            verdict(true, false, true, false),
+            EgressFragmentVerdict::Pass
+        );
+    }
+
+    #[test]
+    fn fragment_to_another_node_passes_so_native_pod_to_node_traffic_survives() {
+        assert_eq!(
+            verdict(true, false, false, true),
+            EgressFragmentVerdict::Pass
+        );
+    }
+
+    #[test]
+    fn only_the_all_conditions_row_drops() {
+        for bits in 0u8..64 {
+            let v = egress_fragment_verdict(
+                bits & 16 != 0,
+                bits & 32 != 0,
+                bits & 1 != 0,
+                bits & 2 != 0,
+                bits & 4 != 0,
+                bits & 8 != 0,
+            );
+            let expect = if bits == 1 | 16 | 32 {
+                EgressFragmentVerdict::Drop
+            } else {
+                EgressFragmentVerdict::Pass
+            };
+            assert_eq!(v, expect, "bits {bits:#06b}");
+        }
+    }
+
+    #[test]
+    fn ipv6_atomic_fragment_is_not_a_fragment_so_whole_datagrams_are_not_dropped() {
+        assert!(!ipv6_is_real_fragment(0x0000));
+        assert!(!ipv6_is_real_fragment(0x0002), "reserved bit only");
+        assert!(ipv6_is_real_fragment(0x0001), "M set, offset 0");
+        assert!(ipv6_is_real_fragment(0x00b8), "offset, last fragment");
+    }
+
+    fn v4_key(a: u8, b: u8, c: u8, d: u8) -> [u8; 16] {
+        ipv4_mapped_v6(u32::from_ne_bytes([a, b, c, d]))
+    }
+
+    #[test]
+    fn pod_cidr_contains_only_its_own_range_so_in_cluster_destinations_are_recognised() {
+        let cidr = PodCidr::new(v4_key(10, 244, 0, 0), 96 + 16);
+        assert!(cidr.contains(&v4_key(10, 244, 7, 9)));
+        assert!(!cidr.contains(&v4_key(10, 245, 0, 1)), "adjacent range");
+        assert!(!cidr.contains(&v4_key(203, 0, 113, 5)), "external client");
+        let v6 = PodCidr::new([0xfd, 0, 0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 56);
+        assert!(v6.contains(&[0xfd, 0, 0x42, 0, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0, 5]));
+        assert!(!v6.contains(&[0xfd, 0, 0x42, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 5]));
+        assert!(
+            !v6.contains(&v4_key(10, 244, 7, 9)),
+            "families stay disjoint"
+        );
+    }
+
+    #[test]
+    fn unset_pod_cidr_contains_nothing_so_a_missing_family_never_exempts_traffic() {
+        assert!(!PodCidr::default().contains(&[0u8; 16]));
+        assert!(!PodCidr::default().contains(&v4_key(10, 244, 7, 9)));
+    }
+
+    #[test]
+    fn node_allow_key_matches_the_loader_host_order_key_so_node_destinations_are_recognised() {
+        let wire = v4_key(192, 168, 1, 10);
+        assert_eq!(
+            node_allow_key(wire),
+            ipv4_mapped_v6(u32::from_be_bytes([192, 168, 1, 10])),
+            "NODE_ALLOW is keyed on the host-order address, a raw packet address is not"
+        );
+        let v6 = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert_eq!(node_allow_key(v6), v6);
     }
 
     #[test]

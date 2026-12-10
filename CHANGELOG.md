@@ -15,10 +15,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `new_flows=<total> (<rate>/s)`, and `scripts/sample-ebpf-memory.sh` writes
   `flow-new-rate.csv` (`ts,new_flows_total,new_flows_per_s`).
 
+### Security
+
+- A backend pod's fragmented reply no longer leaves the uplink with the pod's
+  source address. The egress hook drops a TCP/UDP fragment (IPv4, or IPv6 with a
+  Fragment header directly after the base header) when its source is a local
+  backend pod and not a node address, and its destination is outside
+  `--pod-cidr` and not a node address; drops are counted in `FRONT_MISSES`
+  slot 3. Replies must fit the path MTU. A routed, non-masquerading CNI's pod
+  to external fragmented UDP is also dropped. Nothing is dropped until the node
+  addresses are loaded (`CONFIG.node_allow_ready`, set after the controller's
+  first complete Node list or the loader's `--node-ip` seeding). A hostNetwork
+  backend on an address other than its node's underlay InternalIP is treated as
+  a pod. IPv6 coverage needs the Fragment header directly after the base header
+  and an inner protocol of TCP or UDP; ICMPv6 and other fragments pass.
+
 ### Changed (BREAKING)
 
-- `FRONT_MISSES` grew from 2 to 3 slots. The loader recreates the mismatched
+- `FRONT_MISSES` grew from 2 to 4 slots. The loader recreates the mismatched
   pin on start; the counters restart at zero.
+- `CONFIG` carries the cluster pod CIDR per family (value grew from 16 to 96
+  bytes; the mismatched pin is recreated). The loader's `--pod-cidr` is now
+  repeatable, at most one per family, like the controller's.
 
 ## [0.8.0] - 2026-12-04
 

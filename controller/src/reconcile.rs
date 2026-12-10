@@ -164,6 +164,14 @@ impl PodCidrs {
         Ok(out)
     }
 
+    /// `(network, prefix_len)` of each configured family, as the dataplane's
+    /// `CONFIG` pod CIDRs take them.
+    pub fn entries(&self) -> Vec<(IpAddr, u8)> {
+        let v4 = self.v4.map(|c| (IpAddr::V4(c.network), c.prefix_len));
+        let v6 = self.v6.map(|c| (IpAddr::V6(c.network), c.prefix_len));
+        v4.into_iter().chain(v6).collect()
+    }
+
     pub fn contains(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(ip) => self.v4.is_some_and(|c| c.contains(ip)),

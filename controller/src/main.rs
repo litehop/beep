@@ -1450,8 +1450,14 @@ async fn main() -> anyhow::Result<()> {
     let flow_hash_seed = load_or_create_seed(&client, &args.seed_namespace)
         .await
         .context("loading cluster flow-hash seed")?;
-    populate_config(&mut ebpf, &args.geneve_iface, flow_hash_seed)
-        .context("populating CONFIG map")?;
+    let pod_cidr = PodCidrs::new(args.pod_cidr.iter().copied()).map_err(anyhow::Error::msg)?;
+    populate_config(
+        &mut ebpf,
+        &args.geneve_iface,
+        flow_hash_seed,
+        &pod_cidr.entries(),
+    )
+    .context("populating CONFIG map")?;
     populate_uplink_config(&mut ebpf, &args.uplink_ifaces)
         .context("populating UPLINK_CONFIG map")?;
 
@@ -1501,7 +1507,7 @@ async fn main() -> anyhow::Result<()> {
         node_ip: args
             .node_ip
             .expect("clap requires --node-ip unless --node-prep, which already returned above"),
-        pod_cidr: PodCidrs::new(args.pod_cidr).map_err(anyhow::Error::msg)?,
+        pod_cidr,
     };
     let node_name = args
         .node_name

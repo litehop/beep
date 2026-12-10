@@ -154,6 +154,16 @@ PIN6_TARGET_PORT="18087"
 # v4 pod is kept by other fronts), so only the pin decides where a packet lands.
 PIN6_KEEP_FRONT_PORT="19110"
 PIN6_FRONT_POD_IP="$POD6_A"
+# v6 pod CIDR (covers POD6_A/POD6_B) so the loader runs dual-stack, plus one
+# in-cluster destination per family reachable over smoke-veth0: where a pod's
+# fragments must still be delivered.
+POD6_CIDR="2001:db8:6::/64"
+INCLUSTER_IP="198.51.100.77"
+INCLUSTER_IP6="2001:db8:6::77"
+# UDP front whose pod answers with a datagram larger than the path MTU.
+FRAGREPLY_FRONT_PORT="19130"
+FRAGREPLY_TARGET_PORT="18130"
+FRAGREPLY_BIN="/tmp/beep-smoke-fragreply-4000.bin"
 PEND_FRONT_PORT="19109"
 PEND_TARGET_PORT="18088"
 PEND_CLIENT_PORT="41000"
@@ -259,6 +269,9 @@ pkill -f "nc -u -l ${POD_IP} ${CAP_UDP_HELD_TARGET_PORT}" 2>/dev/null || true
   pkill -f "nc -u -l ${POD_IP} ${PEND_TARGET_PORT}" 2>/dev/null || true
   pkill -f "nc ${FRONT_IP} ${FRONT_PORT}" 2>/dev/null || true
   pkill -f "tcpdump -nn -l -vv -i smoke-veth1" 2>/dev/null || true
+  pkill -f "tcpdump -nn -l -U -i smoke-veth1" 2>/dev/null || true
+  pkill -f "nc -u -l ${POD_IP} ${FRAGREPLY_TARGET_PORT}" 2>/dev/null || true
+  rm -f "$FRAGREPLY_BIN" /tmp/beep-smoke-fragreply-*.txt*
   rm -rf "$PIN_DIR"
   rm -f /tmp/beep-smoke-remap-* /tmp/beep-smoke-response-pin6.http
   # Delete the veth (destroys both ends, wherever each lives) BEFORE the
@@ -328,6 +341,15 @@ ip -6 addr add "${POD6_A}/128" dev lo nodad
 ip -6 addr add "${POD6_B}/128" dev lo nodad
 ip addr add "${FRONT_IP6}/64" dev smoke-veth0 nodad
 ip netns exec smoke-client ip addr add "${CLIENT_IP6}/64" dev smoke-veth1 nodad
+ip netns exec smoke-client ip addr add "${INCLUSTER_IP}/32" dev lo
+ip netns exec smoke-client ip addr add "${INCLUSTER_IP6}/128" dev lo nodad
+ip route add "${INCLUSTER_IP}/32" dev smoke-veth0
+ip -6 route add "${INCLUSTER_IP6}/128" dev smoke-veth0
+# Static neighbours: the client would not answer ARP/NDP asked from a source
+# outside its subnet, and the capture needs the frames on the wire.
+client_mac=$(ip netns exec smoke-client cat /sys/class/net/smoke-veth1/address)
+ip neigh replace "${INCLUSTER_IP}" lladdr "$client_mac" dev smoke-veth0 nud permanent
+ip -6 neigh replace "${INCLUSTER_IP6}" lladdr "$client_mac" dev smoke-veth0 nud permanent
 
 echo "==> creating $UPLINK2_IFACE/$UPLINK2_PEER_IFACE + $UPLINK2_NETNS netns (second uplink, stands in for e.g. a WireGuard mesh alongside the public NIC above)"
 ip link add "$UPLINK2_IFACE" type veth peer name "$UPLINK2_PEER_IFACE"
@@ -363,7 +385,8 @@ start_loader() {
   nohup "$BIN" \
     --uplink-iface smoke-veth0 --uplink-iface "$UPLINK2_IFACE" --geneve-iface geneve0 \
     --pin-dir "$PIN_DIR" \
-    --pod-cidr "$POD_CIDR" --node-ip "$FRONT_IP" \
+    --pod-cidr "$POD_CIDR" --pod-cidr "$POD6_CIDR" --node-ip "$FRONT_IP" \
+    --fixture "${FRONT_IP}:${FRAGREPLY_FRONT_PORT}:udp:${FRONT_IP}:${POD_IP}:${FRAGREPLY_TARGET_PORT}" \
     --fixture "${FRONT_IP}:${FRONT_PORT}:tcp:${FRONT_IP}:${POD_IP}:${TARGET_PORT}" \
     --fixture "${FRONT_IP}:${FRONT_PORT2}:tcp:${FRONT_IP}:${POD_IP}:${TARGET_PORT2}" \
     --fixture "${FRONT_IP}:${FRONT_PORT3}:udp:${FLOOD_BACKEND_NODE_IP}:${POD_IP}:${TARGET_PORT3}" \
@@ -1148,16 +1171,18 @@ done
 echo "TABLE-CAPACITY: PASS (3 held TCP connections and 1 held UDP flow kept their Forward+Reverse rows and still received pod replies after $CAP_TCP_CONNECTIONS never-completed TCP connections and $CAP_UDP_DATAGRAMS UDP datagrams hit a ${CAP_TABLE_ENTRIES}-entry FLOW_TABLE; FWD_PENDING $cap_pending_before -> $cap_pending_after)"
 
 echo "==> table full: ordinary completed connections fill the ${CAP_TABLE_ENTRIES}-entry FLOW_TABLE; a further new flow is refused, established ones keep working, closed ones free their slots"
-# `flow_table_full_refused`: slot 1 of the per-CPU FRONT_MISSES array, summed
-# over CPUs. Values dump as 8 little-endian "0xXX" byte tokens.
-flow_table_refused() {
-  bpftool map dump pinned "$PIN_DIR/FRONT_MISSES" --json 2>/dev/null | jq '
+# One slot of the per-CPU FRONT_MISSES array, summed over CPUs. Values dump as
+# 8 little-endian "0xXX" byte tokens.
+front_misses_slot() { # <slot>
+  bpftool map dump pinned "$PIN_DIR/FRONT_MISSES" --json 2>/dev/null | jq --argjson slot "$1" '
     def hexb: ascii_downcase | ltrimstr("0x") | explode | map(if . >= 97 then . - 87 else . - 48 end) | .[0] * 16 + .[1];
-    [ .[] | select((.key | if type == "array" then (map(hexb) | .[0]) else . end) == 1)
+    [ .[] | select((.key | if type == "array" then (map(hexb) | .[0]) else . end) == $slot)
       | .values[].value
       | if type == "array" then (map(hexb) | to_entries | map(.value * pow(256; .key)) | add) else . end
     ] | add // 0' 2>/dev/null || echo ""
 }
+# `flow_table_full_refused`: slot 1.
+flow_table_refused() { front_misses_slot 1; }
 FULL_HOLD_MAX=40
 FULL_UDP_DATAGRAMS=30
 pkill -f "nc -l ${POD_IP} ${CAP_TARGET_PORT}" 2>/dev/null || true
@@ -2020,15 +2045,7 @@ frag_flow_after=$(map_entry_count "$PIN_DIR/FLOW_TABLE")
 }
 echo "FRAGMENT: PASS (fragmented UDP datagram to a front left FWD_PENDING at ${frag_pending_after} and FLOW_TABLE at ${frag_flow_after})"
 
-echo "==> anti-spoof negative test: removing this fixture's own NODE_ALLOW entry and confirming geneve_ingress now DROPS its (unchanged) outer tunnel source"
-# This fixture is a self-loop (FRONT_IP is also this node's own address, and
-# `--node-ip $FRONT_IP` seeded NODE_ALLOW with it), so every Geneve packet
-# geneve_ingress decaps here genuinely arrives with outer source == FRONT_IP.
-# Deleting FRONT_IP's NODE_ALLOW entry directly (bpftool, not a loader
-# restart) changes ONLY the peer-attestation gate under test -- a restart
-# with a different --node-ip would ALSO re-prune POD_TARGETS (scoped to
-# node_ip too), confounding which gate caused a subsequent drop.
-#
+echo "==> backend reply fragments: a pod's fragmented reply to an external client must be dropped (no packet with the pod's source reaches the client), while in-cluster and node-address fragments are delivered"
 # NODE_ALLOW's key is `[u8; 16]` (widened for dual-stack), holding the
 # host-native (`u32::from(Ipv4Addr)`, not `wire_ip` --
 # `beep_common::DesiredEntries::node_allow`'s doc comment) value wrapped in
@@ -2043,6 +2060,153 @@ node_allow_key_bytes() {
   local octets=($1)
   echo "0 0 0 0 0 0 0 0 0 0 255 255 ${octets[3]} ${octets[2]} ${octets[1]} ${octets[0]}"
 }
+# POD_TARGETS keys are the wire-token embedding: the address octets in order.
+pod_targets_key_bytes() {
+  local IFS=.
+  local octets=($1)
+  echo "0 0 0 0 0 0 0 0 0 0 255 255 ${octets[0]} ${octets[1]} ${octets[2]} ${octets[3]}"
+}
+if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reach the client)"; then
+  head -c 4000 /dev/zero >"$FRAGREPLY_BIN"
+  FRAGREPLY_CAP=""
+  FRAGREPLY_CAP_PID=""
+  start_client_capture() { # <name>
+    FRAGREPLY_CAP="/tmp/beep-smoke-fragreply-$1.txt"
+    : >"$FRAGREPLY_CAP"
+    ip netns exec smoke-client tcpdump -nn -l -U -i smoke-veth1 >"$FRAGREPLY_CAP" 2>"$FRAGREPLY_CAP.err" &
+    FRAGREPLY_CAP_PID=$!
+    wait_tcpdump_listening "$FRAGREPLY_CAP.err"
+  }
+  stop_client_capture() {
+    sleep 1
+    kill "$FRAGREPLY_CAP_PID" 2>/dev/null || true
+    wait "$FRAGREPLY_CAP_PID" 2>/dev/null || true
+  }
+  # Packets the client saw sourced from <addr>: an unfragmented or first
+  # fragment prints `<addr>.<port> >`, a v6 first/non-first fragment or a v4
+  # non-first one prints `<addr> >`.
+  cap_from() { # <v4|v6> <addr>
+    local tag="IP"
+    [ "$1" = v6 ] && tag="IP6"
+    echo $(($(grep -cF "$tag $2." "$FRAGREPLY_CAP" || true) + $(grep -cF "$tag $2 >" "$FRAGREPLY_CAP" || true)))
+  }
+  fragreply_fail() {
+    echo "FAIL: $1" >&2
+    cat "$FRAGREPLY_CAP" >&2
+    exit 1
+  }
+  # <label> <v4|v6> <src> <dst>: the pod-side source sends one 4000-byte UDP
+  # datagram (DF clear) over the 1500-MTU veth, i.e. 3 fragments.
+  send_big() {
+    local fam="$2" src="$3" dst="$4"
+    local nc_flag=""
+    [ "$fam" = v6 ] && nc_flag="-6"
+    nc $nc_flag -u -q0 -s "$src" "$dst" 9 <"$FRAGREPLY_BIN" 2>/dev/null || true
+  }
+  send_small() { # <v4|v6> <src> <dst>
+    local nc_flag=""
+    [ "$1" = v6 ] && nc_flag="-6"
+    printf 'small' | nc $nc_flag -u -q0 -s "$2" "$3" 9 2>/dev/null || true
+  }
+
+  # Leak, v4, through a real front: the pod's reply to a small request is far
+  # bigger than the MTU. A small datagram from the same pod first proves the
+  # capture and the egress path are live.
+  nohup nc -u -l "$POD_IP" "$FRAGREPLY_TARGET_PORT" <"$FRAGREPLY_BIN" >/dev/null 2>&1 &
+  disown
+  sleep 1
+  drops_before=$(front_misses_slot 3)
+  [ -n "$drops_before" ] || { echo "FAIL: could not read the egress-fragment-drop counter (FRONT_MISSES slot 3)" >&2; exit 1; }
+  start_client_capture leak4
+  send_small v4 "$POD_IP" "$CLIENT_IP"
+  printf 'ask' | ip netns exec smoke-client nc -u -q1 "$FRONT_IP" "$FRAGREPLY_FRONT_PORT" >/dev/null 2>&1 || true
+  stop_client_capture
+  pod_pkts=$(cap_from v4 "$POD_IP")
+  drops_after=$(front_misses_slot 3)
+  [ "$pod_pkts" = 1 ] || fragreply_fail "the client saw $pod_pkts packets sourced from the pod ${POD_IP} (expected exactly the 1 unfragmented control datagram): a fragmented backend reply left the node with the raw pod source address"
+  [ "$((drops_after - drops_before))" -ge 1 ] || fragreply_fail "no egress-fragment drop was counted (slot 3 $drops_before -> $drops_after): the fragmented pod reply never reached the hook, so the zero above proves nothing"
+  pkill -f "nc -u -l ${POD_IP} ${FRAGREPLY_TARGET_PORT}" 2>/dev/null || true
+  echo "FRAGREPLY-LEAK-V4: PASS (front reply of 4000 B: 0 fragments with src=${POD_IP} reached ${CLIENT_IP}; $((drops_after - drops_before)) counted drop(s))"
+
+  # Leak, v6: same traffic shape, from a v6 pod address (POD6_A is in
+  # POD_TARGETS via the PIN6 fixtures) to an external v6 client.
+  drops_before=$(front_misses_slot 3)
+  start_client_capture leak6
+  send_small v6 "$POD6_A" "$CLIENT_IP6"
+  send_big x v6 "$POD6_A" "$CLIENT_IP6"
+  stop_client_capture
+  pod_pkts=$(cap_from v6 "$POD6_A")
+  drops_after=$(front_misses_slot 3)
+  [ "$pod_pkts" = 1 ] || fragreply_fail "the client saw $pod_pkts v6 packets sourced from the pod ${POD6_A} (expected exactly the 1 unfragmented control datagram): fragmented v6 pod traffic left the node with the raw pod source address"
+  [ "$((drops_after - drops_before))" -ge 1 ] || fragreply_fail "no v6 egress-fragment drop was counted (slot 3 $drops_before -> $drops_after)"
+  echo "FRAGREPLY-LEAK-V6: PASS (4000 B datagram from ${POD6_A}: 0 fragments reached ${CLIENT_IP6}; $((drops_after - drops_before)) counted drop(s))"
+
+  # Controls: each changes exactly one condition of the leak case and must
+  # arrive intact (3 fragments) with no drop counted.
+  expect_delivered() { # <label> <v4|v6> <src>
+    local pkts drops
+    pkts=$(cap_from "$2" "$3")
+    drops=$(($(front_misses_slot 3) - drops_before))
+    [ "$pkts" -ge 3 ] || fragreply_fail "$1: only $pkts fragments sourced from $3 reached the client (expected 3)"
+    [ "$drops" = 0 ] || fragreply_fail "$1: $drops fragment(s) were counted as dropped; this traffic is not a backend reply to an external client"
+    echo "$1: PASS ($pkts fragments from $3 delivered, 0 counted drops)"
+  }
+
+  drops_before=$(front_misses_slot 3)
+  start_client_capture incluster4
+  send_big x v4 "$POD_IP" "$INCLUSTER_IP"
+  stop_client_capture
+  expect_delivered "FRAGREPLY-CONTROL-INCLUSTER-V4" v4 "$POD_IP"
+
+  drops_before=$(front_misses_slot 3)
+  start_client_capture incluster6
+  send_big x v6 "$POD6_A" "$INCLUSTER_IP6"
+  stop_client_capture
+  expect_delivered "FRAGREPLY-CONTROL-INCLUSTER-V6" v6 "$POD6_A"
+
+  # Destination is a node address: same pod and client as the leak case, the
+  # client's address is added to NODE_ALLOW for the duration.
+  client_key=$(node_allow_key_bytes "$CLIENT_IP")
+  bpftool map update pinned "$PIN_DIR/NODE_ALLOW" key $client_key value 0x01
+  drops_before=$(front_misses_slot 3)
+  start_client_capture nodedst
+  send_big x v4 "$POD_IP" "$CLIENT_IP"
+  stop_client_capture
+  bpftool map delete pinned "$PIN_DIR/NODE_ALLOW" key $client_key
+  expect_delivered "FRAGREPLY-CONTROL-NODE-DST" v4 "$POD_IP"
+
+  # Source is a node address that is also in POD_TARGETS: a hostNetwork
+  # backend (pod IP == node IP). FRONT_IP is this node's own --node-ip.
+  node_key=$(pod_targets_key_bytes "$FRONT_IP")
+  bpftool map update pinned "$PIN_DIR/POD_TARGETS" key $node_key value 0x01
+  drops_before=$(front_misses_slot 3)
+  start_client_capture nodesrc
+  send_big x v4 "$FRONT_IP" "$CLIENT_IP"
+  stop_client_capture
+  bpftool map delete pinned "$PIN_DIR/POD_TARGETS" key $node_key
+  expect_delivered "FRAGREPLY-CONTROL-NODE-SRC" v4 "$FRONT_IP"
+
+  # Inner protocol is ICMPv6, not TCP/UDP: same pod and external client as the
+  # v6 leak case, and it must arrive intact.
+  drops_before=$(front_misses_slot 3)
+  start_client_capture icmp6
+  ping -6 -c 1 -W 1 -s 4000 -I "$POD6_A" "$CLIENT_IP6" >/dev/null 2>&1 || true
+  stop_client_capture
+  expect_delivered "FRAGREPLY-CONTROL-ICMPV6" v6 "$POD6_A"
+
+  echo "FRAGREPLY: PASS (pod reply fragments dropped for external clients on v4+v6; in-cluster, node-destined, node-sourced and ICMPv6 fragments delivered)"
+else
+  echo "FRAGREPLY: SKIPPED (BEEP_SMOKE_ALLOW_NO_TCPDUMP=1: no wire capture)"
+fi
+
+echo "==> anti-spoof negative test: removing this fixture's own NODE_ALLOW entry and confirming geneve_ingress now DROPS its (unchanged) outer tunnel source"
+# This fixture is a self-loop (FRONT_IP is also this node's own address, and
+# `--node-ip $FRONT_IP` seeded NODE_ALLOW with it), so every Geneve packet
+# geneve_ingress decaps here genuinely arrives with outer source == FRONT_IP.
+# Deleting FRONT_IP's NODE_ALLOW entry directly (bpftool, not a loader
+# restart) changes ONLY the peer-attestation gate under test -- a restart
+# with a different --node-ip would ALSO re-prune POD_TARGETS (scoped to
+# node_ip too), confounding which gate caused a subsequent drop.
 FRONT_NODE_ALLOW_KEY=$(node_allow_key_bytes "$FRONT_IP")
 bpftool map delete pinned "$PIN_DIR/NODE_ALLOW" key $FRONT_NODE_ALLOW_KEY || {
   echo "FAIL: could not delete FRONT_IP's NODE_ALLOW entry (key bytes: $FRONT_NODE_ALLOW_KEY) -- either bpftool's key syntax is wrong or NODE_ALLOW never contained this fixture's own outer tunnel source in the first place" >&2

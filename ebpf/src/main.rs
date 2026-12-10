@@ -68,22 +68,23 @@ use aya_ebpf::{
 };
 use beep_common::{
     address_rewrite_checksums, backend_port_resolution, decap_forward_pod_admission,
-    decode_pod_id_option, egress_return_admission, egress_return_outcome, encode_flow_key,
-    encode_pod_id_option, encode_tcp_flow_key, flow_step, flow_step_flags, forward_admission,
-    front_flow_hash, fwd_pending_affinity_pin, geneve_vni_class, ingress_steer, ipv4_fragment,
-    ipv4_mapped_v6, is_redirected_return_mark, occupant_conflicts, peer_node_admission,
-    pending_client_step, pending_return_step, promote_reverse_pair, resolve_backend_src_port,
-    return_authorization, reverse_occupant, source_admitted, source_range_prefix_len,
-    tunnel_remote_addr, unmap_ipv4, AddressRewriteChecksums, BackendPortDecision,
-    BackendPortResolution, Config, DecapForwardPodAdmission, EgressReturnAdmission,
-    EgressReturnOutcome, FlowDirection, FlowKey, FlowSide, FlowStep, FlowValue, ForwardAdmission,
-    ForwardFlowValue, FrontEndpoint, FrontEndpointKey, FrontMeta, FwdPendingPin, GcParity,
-    GeneveVniClass, IngressSteer, Ipv4Fragment, LbFrontBackend, LbFrontKey, PeerNodeAdmission,
-    PendingForwardValue, PendingReverseValue, PendingStep, PortMemoValue, ReturnAuthorization,
-    RevFlowValue, SourceRangeData, SynAck, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC,
-    FLOW_TABLE_FULL_REFUSED_SLOT, FLOW_TABLE_NEW_FLOW_SLOT, FRONT_MISS_SLOT, FRONT_MISS_SLOTS,
-    GENEVE_OPT_CLASS, IPPROTO_TCP, IPPROTO_UDP, POD_ID_OPT_LEN, REDIRECTED_RETURN_MARK,
-    TCP_FLOW_KEY_LEN, VNI_FWD, VNI_RET,
+    decode_pod_id_option, egress_fragment_verdict, egress_return_admission, egress_return_outcome,
+    encode_flow_key, encode_pod_id_option, encode_tcp_flow_key, flow_step, flow_step_flags,
+    forward_admission, front_flow_hash, fwd_pending_affinity_pin, geneve_vni_class, ingress_steer,
+    ipv4_fragment, ipv4_mapped_v6, ipv6_is_real_fragment, is_redirected_return_mark,
+    node_allow_key, occupant_conflicts, peer_node_admission, pending_client_step,
+    pending_return_step, promote_reverse_pair, resolve_backend_src_port, return_authorization,
+    reverse_occupant, source_admitted, source_range_prefix_len, tunnel_remote_addr, unmap_ipv4,
+    AddressRewriteChecksums, BackendPortDecision, BackendPortResolution, Config,
+    DecapForwardPodAdmission, EgressFragmentVerdict, EgressReturnAdmission, EgressReturnOutcome,
+    FlowDirection, FlowKey, FlowSide, FlowStep, FlowValue, ForwardAdmission, ForwardFlowValue,
+    FrontEndpoint, FrontEndpointKey, FrontMeta, FwdPendingPin, GcParity, GeneveVniClass,
+    IngressSteer, Ipv4Fragment, LbFrontBackend, LbFrontKey, PeerNodeAdmission, PendingForwardValue,
+    PendingReverseValue, PendingStep, PortMemoValue, ReturnAuthorization, RevFlowValue,
+    SourceRangeData, SynAck, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC,
+    EGRESS_FRAGMENT_DROP_SLOT, FLOW_TABLE_FULL_REFUSED_SLOT, FLOW_TABLE_NEW_FLOW_SLOT,
+    FRONT_MISS_SLOT, FRONT_MISS_SLOTS, GENEVE_OPT_CLASS, IPPROTO_FRAGMENT, IPPROTO_TCP,
+    IPPROTO_UDP, POD_ID_OPT_LEN, REDIRECTED_RETURN_MARK, TCP_FLOW_KEY_LEN, VNI_FWD, VNI_RET,
 };
 
 // `VNI_FWD`/`VNI_RET` (beep_common) distinguish the two directions;
@@ -2359,7 +2360,7 @@ fn try_uplink_egress_return_headers_v4<const L2_HLEN: usize>(ctx: &TcContext) ->
         return Some(TC_ACT_OK);
     }
     if ipv4_fragment(u16::from_be(load_direct(ctx, L2_HLEN + 6)?)) != Ipv4Fragment::Whole {
-        return Some(TC_ACT_OK);
+        return egress_fragment::<L2_HLEN, false>(ctx);
     }
 
     // This is the Pod's own raw reply: src=PodIP:TargetPort, dst=CLIENT_IP:SRC_PORT
@@ -2434,6 +2435,63 @@ fn try_uplink_egress_return_headers_v4<const L2_HLEN: usize>(ctx: &TcContext) ->
     )
 }
 
+/// Verdict for a TCP/UDP fragment leaving the uplink, called with a v4
+/// fragment or an IPv6 Fragment next-header. No L4 ports are read: a
+/// fragment's "L4 header" is payload.
+///
+/// Addresses are read with `ctx.load` (a helper call), not `load_direct`: a
+/// packet pointer live across this path's early returns is merged with the
+/// `Option<i32>` tag by this toolchain and rejected by the verifier. The map
+/// work is a real call taking plain values: a `&TcContext` argument is
+/// promoted to packet pointers, which the verifier rejects.
+#[inline(always)]
+fn egress_fragment<const L2_HLEN: usize, const V6: bool>(ctx: &TcContext) -> Option<i32> {
+    let (src, dst, inner_is_tcp_udp): ([u8; 16], [u8; 16], bool) = if V6 {
+        let inner: u8 = ctx.load(L2_HLEN + IP6_HLEN).ok()?;
+        let offset_flags = u16::from_be(ctx.load::<u16>(L2_HLEN + IP6_HLEN + 2).ok()?);
+        if !ipv6_is_real_fragment(offset_flags) {
+            return Some(TC_ACT_OK);
+        }
+        (
+            ctx.load(L2_HLEN + 8).ok()?,
+            ctx.load(L2_HLEN + 24).ok()?,
+            inner == IPPROTO_TCP || inner == IPPROTO_UDP,
+        )
+    } else {
+        (
+            ipv4_mapped_v6(ctx.load(L2_HLEN + 12).ok()?),
+            ipv4_mapped_v6(ctx.load(L2_HLEN + 16).ok()?),
+            true,
+        )
+    };
+    Some(egress_fragment_action(src, dst, inner_is_tcp_udp))
+}
+
+#[inline(never)]
+fn egress_fragment_action(src: [u8; 16], dst: [u8; 16], inner_is_tcp_udp: bool) -> i32 {
+    if !is_pod_target(src) {
+        return TC_ACT_OK;
+    }
+    let Some(config) = CONFIG.get(0) else {
+        return TC_ACT_OK;
+    };
+    let dst_in_pod_cidr = config.pod_cidr_v4.contains(&dst) || config.pod_cidr_v6.contains(&dst);
+    match egress_fragment_verdict(
+        inner_is_tcp_udp,
+        config.node_allow_ready != 0,
+        true,
+        is_node_allowed(node_allow_key(src)),
+        dst_in_pod_cidr,
+        is_node_allowed(node_allow_key(dst)),
+    ) {
+        EgressFragmentVerdict::Pass => TC_ACT_OK,
+        EgressFragmentVerdict::Drop => {
+            count_slot(EGRESS_FRAGMENT_DROP_SLOT);
+            TC_ACT_SHOT
+        }
+    }
+}
+
 /// IPv6 sibling of `try_uplink_egress_return_headers_v4`.
 #[inline(always)]
 fn try_uplink_egress_return_headers_v6<const L2_HLEN: usize>(ctx: &TcContext) -> Option<i32> {
@@ -2453,6 +2511,11 @@ fn try_uplink_egress_return_headers_v6<const L2_HLEN: usize>(ctx: &TcContext) ->
     let l4_dport = l4_off + 2;
 
     let proto: u8 = load_direct(ctx, ip6_next_hdr)?;
+    if proto == IPPROTO_FRAGMENT {
+        // Only a Fragment header directly after the base header is seen: one
+        // behind other extension headers is out of reach and passes.
+        return egress_fragment::<L2_HLEN, true>(ctx);
+    }
     if proto != IPPROTO_TCP && proto != IPPROTO_UDP {
         return Some(TC_ACT_OK);
     }
