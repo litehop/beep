@@ -539,6 +539,33 @@ A CNI that sizes pods as `underlay - its own overhead` (for example flannel
 VXLAN, 1460 - 50 = 1410) is too large by 24 B on a v4 underlay and 44 B on a
 v6 underlay; set it explicitly to the value from the table.
 
+## Tailscale
+
+Supported setup: run `tailscaled --netfilter-mode=nodivert` (live:
+`tailscale set --netfilter-mode=nodivert`) and install an ACCEPT rule for
+decapped client packets ahead of the jump to `ts-input`, on every node.
+
+With stock rules, `ts-input` drops `saddr 100.64.0.0/10 iifname != tailscale0`.
+A client whose source is a tailnet address reaches a front on another node as a
+Geneve packet; the backend node decaps it onto `geneve0` and delivers it
+locally, so `ts-input` drops it and the client times out. Clients outside
+`100.64.0.0/10` are unaffected.
+
+```sh
+iptables -I INPUT 1 -j ts-input
+iptables -I INPUT 1 -i geneve0 -s 100.64.0.0/10 -d <pod-cidr> -j ACCEPT
+iptables -I FORWARD 1 -j ts-forward
+```
+
+`nodivert` makes tailscaled keep its `ts-*` chains but stop jumping to them, so
+the rules above are not removed when tailscaled restarts and `ts-input` and
+`ts-forward` still apply to everything else, keeping the anti-spoof DROP. The
+rules themselves are not persistent across reboot; install them from your
+node's firewall configuration. Two alternatives lose protection and are not
+supported: a bare ACCEPT inserted into `ts-input` is lost when tailscaled
+restarts, and `--netfilter-mode=off` drops Tailscale's `100.64.0.0/10`
+anti-spoof DROP and subnet MASQUERADE.
+
 ## QUIC / HTTP/3
 
 QUIC (HTTP/3) is balanced as ordinary UDP: each 5-tuple is pinned to one
