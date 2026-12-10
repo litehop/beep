@@ -419,11 +419,12 @@ jobs:
           # `apt-get update` can exit 0 and print nothing while the index is
           # stale, so check every package resolves rather than trust its status.
           resolvable() {
-            local ok=0 p
+            local ok=0 p policy
             for p in "${pkgs[@]}"; do
-              if ! apt-cache policy "$p" | grep -q '^  Candidate: [^(]'; then
+              policy=$(apt-cache policy "$p")
+              if ! grep -q '^  Candidate: [^(]' <<<"$policy"; then
                 echo "apt: no install candidate for $p" >&2
-                apt-cache policy "$p" >&2
+                echo "$policy" >&2
                 ok=1
               fi
             done
