@@ -361,8 +361,9 @@ jobs:
       - name: Run beep-controller against k3s and gate its userspace RSS
         run: sudo bash scripts/memory-smoke-controller.sh run
 
-  # Same build as memory-smoke's, published on its own so kernel-smoke starts
-  # as soon as a loader exists instead of after memory-smoke's gates.
+  # Loader-only build (kernel-smoke needs no controller), published on its own
+  # so kernel-smoke starts as soon as a loader exists instead of after
+  # memory-smoke's gates.
   build-loader:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -382,8 +383,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build beep-ebpf + beep + beep-controller
-        run: cargo build --release -p beep -p beep-controller
+      - name: Build beep-ebpf + beep
+        run: cargo build --release -p beep
 
       - name: Upload the loader for kernel-smoke
         continue-on-error: true
