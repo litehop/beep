@@ -37,34 +37,21 @@ pub async fn advance(d: std::time::Duration) {
     advance_paced(d, std::time::Duration::ZERO).await
 }
 
+/// `advance`, but each 100ms step also takes at least `min_real` of wall time.
+/// Yields are microseconds, so without a floor a 5s request timeout can pass
+/// in ~15ms of wall time, before a busy connection's I/O has been scheduled.
 pub async fn advance_paced(d: std::time::Duration, min_real: std::time::Duration) {
     const STEP: std::time::Duration = std::time::Duration::from_millis(100);
-    let t = std::time::Instant::now();
     for _ in 0..d.as_millis() / STEP.as_millis() {
-        let before = Instant::now();
-        let real = std::time::Instant::now();
+        let started = std::time::Instant::now();
         tokio::time::advance(STEP).await;
-        let after_adv = Instant::now();
         for _ in 0..STEP_YIELDS {
             tokio::task::yield_now().await;
         }
-        while real.elapsed() < min_real {
+        while started.elapsed() < min_real {
             tokio::task::yield_now().await;
         }
-        let after = Instant::now();
-        if after_adv - before != STEP || after != after_adv {
-            eprintln!(
-                "DIAG clock jump: step {:?} adv {:?} after-yields {:?}",
-                STEP,
-                after_adv - before,
-                after - after_adv
-            );
-        }
     }
-    eprintln!(
-        "DIAG advance {d:?} took {:?} real (pace {min_real:?})",
-        t.elapsed()
-    );
 }
 
 const STEP_YIELDS: usize = 100;
@@ -269,16 +256,6 @@ async fn handle(
         .lock()
         .unwrap()
         .push((req.method().clone(), req.uri().path().to_owned()));
-    eprintln!(
-        "DIAG req {} {} virt {:?} real {:?}",
-        req.method(),
-        req.uri().path().rsplit('/').next().unwrap(),
-        Instant::now(),
-        {
-            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            START.get_or_init(std::time::Instant::now).elapsed()
-        }
-    );
     let put = req.method() == hyper::Method::PUT;
     let watch = req.uri().query().is_some_and(|q| q.contains("watch=true"));
     let mut body = req.into_body();

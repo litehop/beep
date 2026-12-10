@@ -135,7 +135,8 @@ async fn lease_renewal_queued_behind_stalled_dials_gives_up_at_the_request_timeo
 // Watch frames are flow-controlled against the connection window that the
 // Lease responses share. Reading them must release that window, or a busy
 // watch would starve Lease renewals.
-async fn flood_body(pace: Duration) {
+#[tokio::test(start_paused = true)]
+async fn watch_traffic_beyond_the_shared_window_does_not_delay_lease_renewal() {
     const FLOOD: usize = 16 << 20;
     let server = support::Server::start().await;
     server
@@ -162,7 +163,7 @@ async fn flood_body(pace: Duration) {
     // hold the clock still until the whole flood is delivered; a leaked window
     // stalls it and trips the deadline.
     let wanted = FLOOD / (64 * 1024);
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while (events.load(std::sync::atomic::Ordering::SeqCst) <= wanted
         || server.st.puts.lock().unwrap().is_empty())
         && std::time::Instant::now() < deadline
@@ -172,7 +173,11 @@ async fn flood_body(pace: Duration) {
     for _ in 0..100_000 {
         tokio::task::yield_now().await;
     }
-    support::advance_paced(Duration::from_secs(60), pace).await;
+    // Unpaced, the 5s Lease request timeout elapses in ~15ms of wall time, and
+    // the renewal at the 30s mark often misses it, costing a 5s timeout plus
+    // the 2s retry pause (a 17s gap). 5ms per 100ms step gives that timeout
+    // 250ms of wall time.
+    support::advance_paced(Duration::from_secs(60), Duration::from_millis(5)).await;
     renewals.abort();
 
     let delivered = events.load(std::sync::atomic::Ordering::SeqCst);
@@ -182,29 +187,8 @@ async fn flood_body(pace: Duration) {
          shared window: the flood was stuck, so this proved nothing about renewal"
     );
     let gap = max_gap(&server.st.puts.lock().unwrap());
-    {
-        let puts = server.st.puts.lock().unwrap();
-        let t0 = puts[0];
-        eprintln!(
-            "DIAG puts {:?}",
-            puts.iter().map(|p| *p - t0).collect::<Vec<_>>()
-        );
-    }
     assert_eq!(
         gap, LEASE_RENEW,
         "a renewal waited behind watch data: the shared connection window was not released"
     );
 }
-
-macro_rules! flood_copies {
-    ($($n:ident $ms:expr),*) => {$(
-        #[tokio::test(start_paused = true)]
-        async fn $n() {
-            flood_body(Duration::from_millis($ms)).await
-        }
-    )*};
-}
-flood_copies!(
-    flood_a 0, flood_b 0, flood_c 0, flood_d 0, flood_e 0, flood_f 0,
-    flood_g 2, flood_h 2, flood_i 2, flood_j 2, flood_k 2, flood_l 2
-);
