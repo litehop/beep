@@ -135,8 +135,7 @@ async fn lease_renewal_queued_behind_stalled_dials_gives_up_at_the_request_timeo
 // Watch frames are flow-controlled against the connection window that the
 // Lease responses share. Reading them must release that window, or a busy
 // watch would starve Lease renewals.
-#[tokio::test(start_paused = true)]
-async fn watch_traffic_beyond_the_shared_window_does_not_delay_lease_renewal() {
+async fn flood_body() {
     const FLOOD: usize = 16 << 20;
     let server = support::Server::start().await;
     server
@@ -196,3 +195,13 @@ async fn watch_traffic_beyond_the_shared_window_does_not_delay_lease_renewal() {
         "a renewal waited behind watch data: the shared connection window was not released"
     );
 }
+
+macro_rules! flood_copies {
+    ($($n:ident),*) => {$(
+        #[tokio::test(start_paused = true)]
+        async fn $n() {
+            flood_body().await
+        }
+    )*};
+}
+flood_copies!(flood_a, flood_b, flood_c, flood_d, flood_e, flood_f);

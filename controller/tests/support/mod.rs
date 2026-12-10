@@ -256,6 +256,13 @@ async fn handle(
         .lock()
         .unwrap()
         .push((req.method().clone(), req.uri().path().to_owned()));
+    eprintln!(
+        "DIAG req {} {} at {:?} flood-conn-watches={}",
+        req.method(),
+        req.uri(),
+        Instant::now(),
+        st.watches.load(Ordering::SeqCst)
+    );
     let put = req.method() == hyper::Method::PUT;
     let watch = req.uri().query().is_some_and(|q| q.contains("watch=true"));
     let mut body = req.into_body();
