@@ -15,6 +15,51 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decides which smokes run. Job-level `if:` (not workflow `paths-ignore`)
+  # keeps every required check reporting: a job skipped via `if:` counts as
+  # success, a job never created leaves its required check pending forever.
+  # docs_only: every changed path is under docs/ or ai/ or is *.md.
+  # queue_smokes: memory-smoke + kernel-smoke run only in merge_group, and not
+  # for a docs-only group. test-gate enforces both ran there.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      docs_only: ${{ steps.detect.outputs.docs_only }}
+      queue_smokes: ${{ steps.detect.outputs.queue_smokes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Classify the change set
+        id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.sha }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          case "$EVENT" in
+            pull_request) base=$PR_BASE head=$PR_HEAD ;;
+            merge_group) base=$MG_BASE head=$MG_HEAD ;;
+            *) base= head= ;;
+          esac
+          docs_only=false
+          if [ -n "$base" ]; then
+            docs_only=$(git diff --name-only "$base" "$head" | bash scripts/ci-docs-only.sh)
+          fi
+          queue_smokes=false
+          if [ "$EVENT" = merge_group ] && [ "$docs_only" = false ]; then
+            queue_smokes=true
+          fi
+          echo "event=$EVENT docs_only=$docs_only queue_smokes=$queue_smokes"
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "queue_smokes=$queue_smokes" >> "$GITHUB_OUTPUT"
+
   test-matrix:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -45,7 +90,7 @@ jobs:
   
   test-gate:
     if: ${{ always() }}
-    needs: [test-matrix, controller-cross-aarch64, kernel-smoke]
+    needs: [changes, test-matrix, controller-cross-aarch64, memory-smoke, kernel-smoke]
     runs-on: ubuntu-latest
     steps:
       - name: Check matrix status
@@ -58,10 +103,24 @@ jobs:
         run: |
           echo "controller-cross-aarch64 did not succeed."
           exit 1
-      - name: Check kernel-smoke status
-        if: ${{ needs.kernel-smoke.result != 'success' && github.event_name != 'push' }}
+      # memory-smoke and kernel-smoke run only in merge_group (for non-docs
+      # changes), so a skipped result is legitimate everywhere else but a
+      # silent skip in the queue would let an unsmoked change merge. A failed
+      # `changes` job also skips them, hence this check comes first.
+      - name: Check change detection status
+        if: ${{ needs.changes.result != 'success' }}
         run: |
-          echo "kernel-smoke did not succeed on every kernel (6.6 verifier floor, 6.12, latest)."
+          echo "changes job did not succeed; smoke gating cannot be trusted."
+          exit 1
+      - name: Check smokes ran and passed where required (merge_group, non-docs)
+        if: ${{ needs.changes.outputs.queue_smokes == 'true' && (needs.kernel-smoke.result != 'success' || needs.memory-smoke.result != 'success') }}
+        run: |
+          echo "merge_group needs memory-smoke and kernel-smoke (6.6 verifier floor, 6.12, latest) to succeed: memory-smoke=${{ needs.memory-smoke.result }} kernel-smoke=${{ needs.kernel-smoke.result }}"
+          exit 1
+      - name: Check smokes did not fail where optional
+        if: ${{ needs.kernel-smoke.result == 'failure' || needs.kernel-smoke.result == 'cancelled' || needs.memory-smoke.result == 'failure' || needs.memory-smoke.result == 'cancelled' }}
+        run: |
+          echo "a smoke job failed or was cancelled: memory-smoke=${{ needs.memory-smoke.result }} kernel-smoke=${{ needs.kernel-smoke.result }}"
           exit 1
 
   lint-matrix:
@@ -231,6 +290,8 @@ jobs:
   # (scripts/memory-smoke-controller.sh) -- the tokio/hyper/rustls/watch-loop
   # weight the eBPF-map-memory check above never measures.
   memory-smoke:
+    needs: changes
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.queue_smokes == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -402,6 +463,8 @@ jobs:
   # so kernel-smoke starts as soon as a loader exists instead of after
   # memory-smoke's gates.
   build-loader:
+    needs: changes
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.queue_smokes == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -441,8 +504,8 @@ jobs:
   # /dev/kvm is only reachable after the chmod below.
   kernel-smoke:
     name: kernel-smoke (${{ matrix.kernel }})
-    needs: build-loader
-    if: ${{ !cancelled() && github.event_name != 'push' }}
+    needs: [changes, build-loader]
+    if: ${{ !cancelled() && needs.changes.outputs.queue_smokes == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -537,6 +600,8 @@ jobs:
   # exactly the two node-prep steps deploy/base/daemonset.yaml's hostNetwork pod
   # relies on this image providing.
   container-smoke:
+    needs: changes
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
