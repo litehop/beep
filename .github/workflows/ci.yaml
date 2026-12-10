@@ -232,6 +232,43 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # get.k3s.io's own installer (systemd unit + start), same source ci.yaml
+      # already trusts nowhere else -- scripts/k3s-up.sh uses the identical
+      # install path for the Lima gate. servicelb/traefik/metrics-server/
+      # local-storage disabled: beep replaces servicelb, the rest are unused
+      # weight this single-node, no-real-workload cluster doesn't need.
+      # Runs detached while the toolchain, apt and cargo build proceed; the
+      # "Join" step below fails the job if it failed. Exit status lands in
+      # /tmp/k3s-install.rc.
+      - name: Start single-node k3s install in the background (for the beep-controller RSS gate)
+        run: |
+          cat > /tmp/k3s-bg.sh <<'SCRIPT'
+          set -euo pipefail
+          curl -sfL https://get.k3s.io -o /tmp/k3s-install.sh
+          chmod +x /tmp/k3s-install.sh
+          sudo INSTALL_K3S_EXEC="server --disable=traefik,servicelb,metrics-server,local-storage" /tmp/k3s-install.sh
+          for i in $(seq 1 30); do
+            sudo k3s kubectl get --raw=/readyz >/dev/null 2>&1 && break
+            sleep 2
+          done
+          # /readyz alone only means the API server answers -- flannel CNI is
+          # still bringing up cni0/flannel.1 and scheduling coredns for a
+          # while after that, and was observed leaving the host's rtnl busy
+          # enough to fail an unrelated `ip link add` moments later. Waiting
+          # for coredns Running is a real signal that this churn has settled.
+          for i in $(seq 1 60); do
+            phase=$(sudo k3s kubectl -n kube-system get pods -l k8s-app=kube-dns -o jsonpath='{.items[0].status.phase}' 2>/dev/null || true)
+            [ "$phase" = "Running" ] && exit 0
+            sleep 2
+          done
+          echo "FAIL: k3s server/coredns did not settle in time" >&2
+          sudo k3s kubectl get pods -A >&2 || true
+          exit 1
+          SCRIPT
+          rm -f /tmp/k3s-install.rc
+          setsid nohup bash -c 'bash /tmp/k3s-bg.sh > /tmp/k3s-install.log 2>&1; echo $? > /tmp/k3s-install.rc' > /dev/null 2>&1 < /dev/null &
+
       # llvm-tools: build.rs's post-link DWARF strip needs llvm-objcopy.
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install --profile minimal
@@ -295,6 +332,21 @@ jobs:
       - name: Build beep-ebpf + beep + beep-controller
         run: cargo build --release -p beep -p beep-controller
 
+      # Joined before the smoke fixture so k3s's flannel/coredns churn has
+      # settled (and a failed install fails here, not as a confusing RSS-gate
+      # error) before anything touches the host's netlink state.
+      - name: Join the background k3s install
+        run: |
+          for i in $(seq 1 120); do
+            [ -f /tmp/k3s-install.rc ] && break
+            sleep 2
+          done
+          echo "---- k3s install log ----"
+          cat /tmp/k3s-install.log || true
+          [ -f /tmp/k3s-install.rc ] || { echo "FAIL: k3s install still running after join timeout" >&2; exit 1; }
+          rc=$(cat /tmp/k3s-install.rc)
+          [ "$rc" = "0" ] || { echo "FAIL: background k3s install exited $rc" >&2; exit 1; }
+
       # Guards build.rs's post-link DWARF strip from a
       # silent future revert -- a fresh checkout's target/ has exactly one
       # build.rs invocation, so exactly one OUT_DIR/beep-ebpf to find.
@@ -328,35 +380,6 @@ jobs:
 
       - name: Assert the per-entry cost of the front maps with 1000 synthetic rows each (removed afterwards)
         run: sudo bash scripts/assert-populated-front-memory.sh /sys/fs/bpf/beep-smoke
-
-      # get.k3s.io's own installer (systemd unit + start), same source ci.yaml
-      # already trusts nowhere else -- scripts/k3s-up.sh uses the identical
-      # install path for the Lima gate. servicelb/traefik/metrics-server/
-      # local-storage disabled: beep replaces servicelb, the rest are unused
-      # weight this single-node, no-real-workload cluster doesn't need.
-      - name: Install single-node k3s (for the beep-controller RSS gate)
-        run: |
-          set -euo pipefail
-          curl -sfL https://get.k3s.io -o /tmp/k3s-install.sh
-          chmod +x /tmp/k3s-install.sh
-          sudo INSTALL_K3S_EXEC="server --disable=traefik,servicelb,metrics-server,local-storage" /tmp/k3s-install.sh
-          for i in $(seq 1 30); do
-            sudo k3s kubectl get --raw=/readyz >/dev/null 2>&1 && break
-            sleep 2
-          done
-          # /readyz alone only means the API server answers -- flannel CNI is
-          # still bringing up cni0/flannel.1 and scheduling coredns for a
-          # while after that, and was observed leaving the host's rtnl busy
-          # enough to fail an unrelated `ip link add` moments later. Waiting
-          # for coredns Running is a real signal that this churn has settled.
-          for i in $(seq 1 60); do
-            phase=$(sudo k3s kubectl -n kube-system get pods -l k8s-app=kube-dns -o jsonpath='{.items[0].status.phase}' 2>/dev/null || true)
-            [ "$phase" = "Running" ] && exit 0
-            sleep 2
-          done
-          echo "FAIL: k3s server/coredns did not settle in time" >&2
-          sudo k3s kubectl get pods -A >&2 || true
-          exit 1
 
       - name: Run beep-controller against k3s and gate its userspace RSS
         run: sudo bash scripts/memory-smoke-controller.sh run
