@@ -116,10 +116,10 @@ trap cleanup EXIT
 
 FAILED=0
 RESULTS=()
-record() { # record <name> <PASS|FAIL> <detail>
+record() { # record <name> <PASS|FAIL|XFAIL> <detail>; XFAIL = the expected failure was observed, so it does not fail the run
   RESULTS+=("$1: $2 ($3)")
   echo "$1: $2 ($3)"
-  [ "$2" = "PASS" ] || FAILED=1
+  [ "$2" = "PASS" ] || [ "$2" = "XFAIL" ] || FAILED=1
 }
 
 eth0_ip() {
@@ -313,11 +313,11 @@ DROPS1="$(remote "$VM_B" ts-input-drops)"
 echo "curl: $R; $VM_B ts-input DROP packets $DROPS0 -> $DROPS1"
 remote "$VM_B" dump-evidence | sed -n '/== ts-input ==/,/== FRONT_META ==/p'
 if [ "$R" = "0 200 2" ]; then
-  record "TEST4A-STOCK-TS-INPUT" PASS "round trip completed with stock ts-input rules"
+  record "TEST4A-STOCK-TS-INPUT" FAIL "round trip completed with stock ts-input rules: the expected ts-input drop did not happen, so the demonstration no longer holds"
 elif [ "$DROPS1" -le "$DROPS0" ]; then
   record "TEST4A-STOCK-TS-INPUT" FAIL "curl='$R' but ts-input dropped nothing: the failure is NOT the netfilter drop under test (inconclusive)"
 else
-  record "TEST4A-STOCK-TS-INPUT" FAIL "curl='$R'; ts-input's '-s 100.64.0.0/10 ! -i tailscale0 -j DROP' dropped the decapped client packet (iif geneve0) on $VM_B: DROP packets $DROPS0 -> $DROPS1"
+  record "TEST4A-STOCK-TS-INPUT" XFAIL "curl='$R'; ts-input's '-s 100.64.0.0/10 ! -i tailscale0 -j DROP' dropped the decapped client packet (iif geneve0) on $VM_B: DROP packets $DROPS0 -> $DROPS1"
 fi
 extra_cases stock
 remote "$VM_B" ts-input-accept "$POD_CIDR"
@@ -503,13 +503,21 @@ reattach_b() { # tailscaled restart recreates tailscale0 and drops beep's tc fil
   remote "$VM_B" seed-node-allow --key-hex "$NODE_A_KEY"
   remote "$VM_B" setup-backend --pod-ip "$POD_IP"
 }
-t4_check() { # t4_check <name> <note>: the cross-node tailnet-client round trip
+t4_check() { # t4_check <name> <note> [xfail]: the cross-node tailnet-client round trip; xfail expects the ts-input drop
   start_backends 2
   local d0 d1 r
   d0="$(remote "$VM_B" ts-input-drops || true)"
   r="$(curl_client "http://${IP_A}:${FRONT_PORT}/" 8)"
   d1="$(remote "$VM_B" ts-input-drops || true)"
-  if [ "$r" = "0 200 2" ]; then
+  if [ "${3:-}" = "xfail" ]; then
+    if [ "$r" = "0 200 2" ]; then
+      record "$1" FAIL "unexpected pass, the expected ts-input drop did not happen; $VM_B ts-input DROP packets $d0 -> $d1. $2"
+    elif [ "${d1:-0}" -gt "${d0:-0}" ]; then
+      record "$1" XFAIL "curl='$r'; $VM_B ts-input DROP packets $d0 -> $d1. $2"
+    else
+      record "$1" FAIL "curl='$r' but ts-input dropped nothing: the failure is NOT the netfilter drop under test (inconclusive); $VM_B ts-input DROP packets $d0 -> $d1. $2"
+    fi
+  elif [ "$r" = "0 200 2" ]; then
     record "$1" PASS "curl 200 'OK'; $VM_B ts-input DROP packets $d0 -> $d1. $2"
   else
     record "$1" FAIL "curl='$r'; $VM_B ts-input DROP packets $d0 -> $d1. $2"
@@ -522,7 +530,7 @@ echo "$PERSIST"
 RESULTS+=("TS-INPUT-PERSIST: INFO ($(echo "$PERSIST" | grep TS-INPUT-PERSIST))")
 reattach_b
 remote "$VM_B" ts-input-unaccept
-t4_check "T4-AFTER-RESTART-STOCK" "tailscaled restarted, ts-input workaround removed: expected to fail again if tailscaled rebuilt its chains"
+t4_check "T4-AFTER-RESTART-STOCK" "tailscaled restarted, ts-input workaround removed: expected to fail again if tailscaled rebuilt its chains" xfail
 
 echo "==> N0: netfilter flags of this tailscaled"
 remote "$VM_B" ts-flag-help
