@@ -413,38 +413,94 @@ pub const GENEVE_OPT_CLASS: u16 = 0xffffu16.to_be();
 /// Forward-leg option type: the pod the backend delivers to plus the port it
 /// DNATs to.
 pub const GENEVE_OPT_TYPE_POD_ID: u8 = 0x01;
-/// Forward-leg option total length: 4-byte TLV header, 16-byte dual-stack
-/// `pod_ip`, 2-byte wire-order `target_port`, 2 bytes of padding (RFC 8926
-/// SS3.4 word multiple). The same length as the return leg's front echo, so
-/// the forward leg never needs more underlay headroom than the return leg.
-pub const POD_ID_OPT_LEN: usize = 24;
+/// Return-leg option type: the `LB_FRONT_IP:LB_FRONT_PORT` the backend
+/// captured before DNAT, echoed so the ingress node can un-DNAT.
+pub const GENEVE_OPT_TYPE_FRONT_ECHO: u8 = 0x02;
+/// IPv6 address-option total length: 4-byte TLV header, 16-byte address,
+/// 2-byte wire-order port, 2 bytes of padding (RFC 8926 SS3.4 word multiple).
+/// Both option types use this shape for IPv6 pods/fronts.
+pub const ADDR_OPT_V6_LEN: usize = 24;
+/// IPv4 address-option total length: 4-byte TLV header, 4-byte address,
+/// 2-byte wire-order port, 2 bytes of padding. The type is shared with the
+/// 24-byte form; the TLV length word (2 vs 5) and the length the kernel
+/// reports for the whole option tell the decoder which one it has.
+pub const ADDR_OPT_V4_LEN: usize = 12;
 
-/// Builds the forward-leg option. `target_port` is wire-order (`wire_port`),
-/// as stored in `FrontEndpoint`.
+const ADDR_OPT_V6_LEN_WORD: u8 = (ADDR_OPT_V6_LEN as u8 - 4) / 4;
+const ADDR_OPT_V4_LEN_WORD: u8 = (ADDR_OPT_V4_LEN as u8 - 4) / 4;
+
+/// Builds an IPv6 address option of type `opt_type`. `port` is wire-order
+/// (`wire_port`).
 #[inline(always)]
-pub fn encode_pod_id_option(pod_ip: &[u8; 16], target_port: u16) -> [u8; POD_ID_OPT_LEN] {
-    let mut opt = [0u8; POD_ID_OPT_LEN];
+pub fn encode_addr_option_v6(opt_type: u8, ip: &[u8; 16], port: u16) -> [u8; ADDR_OPT_V6_LEN] {
+    let mut opt = [0u8; ADDR_OPT_V6_LEN];
     opt[0..2].copy_from_slice(&GENEVE_OPT_CLASS.to_ne_bytes());
-    opt[2] = GENEVE_OPT_TYPE_POD_ID;
-    opt[3] = (POD_ID_OPT_LEN as u8 - 4) / 4;
-    opt[4..20].copy_from_slice(pod_ip);
-    opt[20..22].copy_from_slice(&target_port.to_ne_bytes());
+    opt[2] = opt_type;
+    opt[3] = ADDR_OPT_V6_LEN_WORD;
+    opt[4..20].copy_from_slice(ip);
+    opt[20..22].copy_from_slice(&port.to_ne_bytes());
     opt
 }
 
-/// Reads `(pod_ip, target_port)` back out of a forward-leg option; `None`
-/// unless class, type and length word all match.
+/// Builds an IPv4 address option of type `opt_type`. `wire_ip` is the
+/// wire-token IPv4 address (`ipv4_mapped_v6`'s input), `port` wire-order.
 #[inline(always)]
-pub fn decode_pod_id_option(opt: &[u8; POD_ID_OPT_LEN]) -> Option<([u8; 16], u16)> {
-    if opt[0..2] != GENEVE_OPT_CLASS.to_ne_bytes()
-        || opt[2] != GENEVE_OPT_TYPE_POD_ID
-        || opt[3] != (POD_ID_OPT_LEN as u8 - 4) / 4
-    {
+pub fn encode_addr_option_v4(opt_type: u8, wire_ip: u32, port: u16) -> [u8; ADDR_OPT_V4_LEN] {
+    let mut opt = [0u8; ADDR_OPT_V4_LEN];
+    opt[0..2].copy_from_slice(&GENEVE_OPT_CLASS.to_ne_bytes());
+    opt[2] = opt_type;
+    opt[3] = ADDR_OPT_V4_LEN_WORD;
+    opt[4..8].copy_from_slice(&wire_ip.to_ne_bytes());
+    opt[8..10].copy_from_slice(&port.to_ne_bytes());
+    opt
+}
+
+/// An address option in the shortest form its family allows. An enum rather
+/// than a length-tagged buffer because the BPF option helpers need a
+/// compile-time size per call site.
+pub enum AddrOption {
+    V4([u8; ADDR_OPT_V4_LEN]),
+    V6([u8; ADDR_OPT_V6_LEN]),
+}
+
+impl AddrOption {
+    /// 12 bytes for an IPv4-mapped `ip`, 24 otherwise.
+    #[inline(always)]
+    pub fn new(opt_type: u8, ip: &[u8; 16], port: u16) -> Self {
+        match unmap_ipv4(ip) {
+            Some(wire_ip) => Self::V4(encode_addr_option_v4(opt_type, wire_ip, port)),
+            None => Self::V6(encode_addr_option_v6(opt_type, ip, port)),
+        }
+    }
+}
+
+/// Reads `(address, port)` back out of an address option. `opt_len` is the
+/// option length `bpf_skb_get_tunnel_opt` returned (negative on error);
+/// `opt` is the 24-byte buffer it filled. `None` unless class, type, the
+/// length word and `opt_len` form one of exactly two valid combinations
+/// (24 B with word 5, 12 B with word 2). An IPv4 address comes back
+/// IPv4-mapped, matching every map key.
+#[inline(always)]
+pub fn decode_addr_option(
+    opt_type: u8,
+    opt: &[u8; ADDR_OPT_V6_LEN],
+    opt_len: i64,
+) -> Option<([u8; 16], u16)> {
+    if opt[0..2] != GENEVE_OPT_CLASS.to_ne_bytes() || opt[2] != opt_type {
         return None;
     }
-    let pod_ip: [u8; 16] = opt[4..20].try_into().ok()?;
-    let target_port = u16::from_ne_bytes([opt[20], opt[21]]);
-    Some((pod_ip, target_port))
+    if opt_len == ADDR_OPT_V6_LEN as i64 && opt[3] == ADDR_OPT_V6_LEN_WORD {
+        let ip: [u8; 16] = opt[4..20].try_into().ok()?;
+        Some((ip, u16::from_ne_bytes([opt[20], opt[21]])))
+    } else if opt_len == ADDR_OPT_V4_LEN as i64 && opt[3] == ADDR_OPT_V4_LEN_WORD {
+        let wire_ip = u32::from_ne_bytes([opt[4], opt[5], opt[6], opt[7]]);
+        Some((
+            ipv4_mapped_v6(wire_ip),
+            u16::from_ne_bytes([opt[8], opt[9]]),
+        ))
+    } else {
+        None
+    }
 }
 
 /// Bytes a Geneve-encapsulated inner L3 packet grows by on the underlay: the
@@ -452,7 +508,9 @@ pub fn decode_pod_id_option(opt: &[u8; POD_ID_OPT_LEN]) -> Option<([u8; 16], u16
 /// device: no inner Ethernet header). The kernel's tunnel PMTU check
 /// admits inner L3 packets up to `underlay_mtu - geneve_overhead(..)`; the
 /// loader sets no `geneve0` MTU (an external device defaults to ~64 KiB), so
-/// this is the only size budget.
+/// this is the only size budget. The pod MTU must hold for the largest option
+/// the node can send: `ADDR_OPT_V6_LEN` if any pod or front is IPv6,
+/// `ADDR_OPT_V4_LEN` on an IPv4-only node.
 pub const fn geneve_overhead(outer_ipv6: bool, opt_len: usize) -> usize {
     let outer_ip = if outer_ipv6 { 40 } else { 20 };
     outer_ip + 8 + 8 + opt_len
@@ -2495,26 +2553,86 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pod_id_option_round_trips_pod_ip_and_target_port() {
-        // Decap DNATs to exactly this pod and port with no map lookup, so a
-        // lossy encode/decode misdelivers every flow on the backend node.
-        let v4_pod = ipv4_mapped_v6(wire_ip(u32::from_be_bytes([198, 51, 100, 53])));
-        let v6_pod = [
-            0x20, 0x01, 0x0d, 0xb8, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53,
-        ];
-        for pod in [v4_pod, v6_pod] {
-            let opt = encode_pod_id_option(&pod, wire_port(8443));
-            assert_eq!(decode_pod_id_option(&opt), Some((pod, wire_port(8443))));
+    fn v4_pod() -> [u8; 16] {
+        ipv4_mapped_v6(wire_ip(u32::from_be_bytes([198, 51, 100, 53])))
+    }
+
+    const V6_POD: [u8; 16] = [
+        0x20, 0x01, 0x0d, 0xb8, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53,
+    ];
+
+    /// What the decap side hands `decode_addr_option`: the option copied into
+    /// the 24-byte buffer plus the length `bpf_skb_get_tunnel_opt` returns.
+    fn as_helper_output(opt: &AddrOption) -> ([u8; 24], i64) {
+        let mut buf = [0u8; 24];
+        match opt {
+            AddrOption::V4(o) => {
+                buf[..12].copy_from_slice(o);
+                (buf, 12)
+            }
+            AddrOption::V6(o) => {
+                buf.copy_from_slice(o);
+                (buf, 24)
+            }
         }
     }
 
     #[test]
-    fn pod_id_option_wire_layout_is_24_bytes_with_port_after_the_pod_ip() {
+    fn addr_option_round_trips_both_families_and_both_types() {
+        // Decap DNATs to exactly this pod and port with no map lookup, and
+        // un-DNATs to exactly this front, so a lossy encode/decode
+        // misdelivers every flow.
+        for ty in [GENEVE_OPT_TYPE_POD_ID, GENEVE_OPT_TYPE_FRONT_ECHO] {
+            for ip in [v4_pod(), V6_POD] {
+                let (buf, len) = as_helper_output(&AddrOption::new(ty, &ip, wire_port(8443)));
+                assert_eq!(
+                    decode_addr_option(ty, &buf, len),
+                    Some((ip, wire_port(8443)))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v4_option_is_12_bytes_and_v6_stays_24() {
+        // The point of the short form: a v4 forward option sized as 24 B (or
+        // the v4 case silently falling into the v6 branch) costs 12 B of
+        // every packet's MTU for nothing.
+        assert!(matches!(
+            AddrOption::new(GENEVE_OPT_TYPE_POD_ID, &v4_pod(), 80),
+            AddrOption::V4(o) if o.len() == 12
+        ));
+        assert!(matches!(
+            AddrOption::new(GENEVE_OPT_TYPE_POD_ID, &V6_POD, 80),
+            AddrOption::V6(o) if o.len() == 24
+        ));
+        assert!(matches!(
+            AddrOption::new(GENEVE_OPT_TYPE_FRONT_ECHO, &v4_pod(), 80),
+            AddrOption::V4(_)
+        ));
+    }
+
+    #[test]
+    fn v4_option_wire_layout_has_the_address_and_port_in_the_first_8_data_bytes() {
         // The Geneve length word counts 4-byte words after the 4-byte TLV
         // header; a wrong value makes the kernel mis-frame the option.
-        let opt = encode_pod_id_option(&[7; 16], 0x1234);
-        assert_eq!(POD_ID_OPT_LEN, 24);
+        let opt = encode_addr_option_v4(
+            GENEVE_OPT_TYPE_POD_ID,
+            wire_ip(u32::from_be_bytes([198, 51, 100, 53])),
+            0x1234,
+        );
+        assert_eq!(opt.len(), 12);
+        assert_eq!(opt[0..2], [0xff, 0xff]);
+        assert_eq!(opt[2], 0x01);
+        assert_eq!(opt[3], 2);
+        assert_eq!(opt[4..8], [198, 51, 100, 53]);
+        assert_eq!(opt[8..10], 0x1234u16.to_ne_bytes());
+        assert_eq!(opt[10..12], [0, 0], "padding must stay zero on the wire");
+    }
+
+    #[test]
+    fn v6_option_wire_layout_is_24_bytes_with_port_after_the_address() {
+        let opt = encode_addr_option_v6(GENEVE_OPT_TYPE_POD_ID, &[7; 16], 0x1234);
         assert_eq!(opt.len(), 24);
         assert_eq!(opt[0..2], [0xff, 0xff]);
         assert_eq!(opt[2], 0x01);
@@ -2525,38 +2643,68 @@ mod tests {
     }
 
     #[test]
-    fn pod_id_option_decode_rejects_a_wrong_class_type_or_length_word() {
-        // A pre-widening 20-byte option (length word 4) or the return-leg
-        // echo must not be read as a forward option: its port bytes would be
-        // padding or a front port.
-        let good = encode_pod_id_option(&[1; 16], 80);
-        for (idx, bad) in [(0, 0xfe), (2, 0x02), (3, 4)] {
-            let mut opt = good;
-            opt[idx] = bad;
-            assert_eq!(decode_pod_id_option(&opt), None, "byte {idx} = {bad:#x}");
-        }
+    fn decode_never_reads_a_v4_option_as_v6_or_the_reverse() {
+        // A 12-byte option zero-padded into the 24-byte buffer looks like a
+        // v6 option whose address is `a.b.c.d:port:0:0...`; trusting the
+        // buffer instead of the reported length would DNAT to a bogus pod.
+        let v4 = encode_addr_option_v4(GENEVE_OPT_TYPE_POD_ID, wire_ip(0x0a00_0001), 80);
+        let mut buf = [0u8; 24];
+        buf[..12].copy_from_slice(&v4);
+        let (ip, _) = decode_addr_option(GENEVE_OPT_TYPE_POD_ID, &buf, 12).unwrap();
+        assert_eq!(unmap_ipv4(&ip), Some(wire_ip(0x0a00_0001)));
+        // The same bytes claimed as 24 B: length word 2 contradicts it.
+        assert_eq!(decode_addr_option(GENEVE_OPT_TYPE_POD_ID, &buf, 24), None);
+        // A v6 option claimed as 12 B: length word 5 contradicts it.
+        let v6 = encode_addr_option_v6(GENEVE_OPT_TYPE_POD_ID, &V6_POD, 80);
+        assert_eq!(decode_addr_option(GENEVE_OPT_TYPE_POD_ID, &v6, 12), None);
     }
 
     #[test]
-    fn forward_option_needs_no_more_underlay_headroom_than_the_return_echo() {
-        // The return leg already carries a 24-byte option, so a path that
-        // carries replies carries requests: growing the forward option to the
-        // same length lowers no path's usable MTU. Worst case is a v6
-        // underlay: 40 + 8 + 8 + 24 = 80 (no inner Ethernet header: geneve0
-        // is an L3 device, so a pod's 1440-byte packet still fits a 1500
-        // underlay over IPv4).
-        const RETURN_ECHO_OPT_LEN: usize = 24;
-        assert_eq!(POD_ID_OPT_LEN, RETURN_ECHO_OPT_LEN);
-        assert_eq!(geneve_overhead(true, POD_ID_OPT_LEN), 80);
-        assert_eq!(geneve_overhead(false, POD_ID_OPT_LEN), 60);
-        // Largest inner L3 packet on a 1500-byte underlay, v4 / v6: 1440 /
-        // 1420, i.e. 14 bytes more than with an inner Ethernet header.
-        assert_eq!(1500 - geneve_overhead(false, POD_ID_OPT_LEN), 1440);
-        assert_eq!(1500 - geneve_overhead(true, POD_ID_OPT_LEN), 1420);
+    fn decode_rejects_unknown_class_type_length_word_and_reported_length() {
+        // The return echo must not be read as a forward option (its port is
+        // a front port), and a truncated, oversized or errored option must
+        // never be misread.
+        let (good, len) = as_helper_output(&AddrOption::new(GENEVE_OPT_TYPE_POD_ID, &V6_POD, 80));
+        assert!(decode_addr_option(GENEVE_OPT_TYPE_POD_ID, &good, len).is_some());
+        for (idx, bad) in [(0, 0xfe), (2, GENEVE_OPT_TYPE_FRONT_ECHO), (3, 4), (3, 2)] {
+            let mut opt = good;
+            opt[idx] = bad;
+            assert_eq!(
+                decode_addr_option(GENEVE_OPT_TYPE_POD_ID, &opt, len),
+                None,
+                "byte {idx} = {bad:#x}"
+            );
+        }
+        for bad_len in [-22, 0, 4, 8, 16, 20, 28] {
+            assert_eq!(
+                decode_addr_option(GENEVE_OPT_TYPE_POD_ID, &good, bad_len),
+                None,
+                "reported length {bad_len}"
+            );
+        }
+        let (v4, v4_len) =
+            as_helper_output(&AddrOption::new(GENEVE_OPT_TYPE_POD_ID, &v4_pod(), 80));
         assert_eq!(
-            geneve_overhead(true, POD_ID_OPT_LEN) - geneve_overhead(true, 20),
-            4
+            decode_addr_option(GENEVE_OPT_TYPE_FRONT_ECHO, &v4, v4_len),
+            None
         );
+    }
+
+    #[test]
+    fn pod_mtu_budget_is_set_by_the_largest_option_the_node_can_send() {
+        // v6 pods and fronts still carry 24 B, so a dual-stack node must size
+        // the pod MTU for 24 B; only an IPv4-only node gets the 12 B gain.
+        // Inner L3 limits on a 1500-byte underlay (v4 / v6 outer IP):
+        assert_eq!(geneve_overhead(false, ADDR_OPT_V4_LEN), 48);
+        assert_eq!(geneve_overhead(true, ADDR_OPT_V4_LEN), 68);
+        assert_eq!(1500 - geneve_overhead(false, ADDR_OPT_V4_LEN), 1452);
+        assert_eq!(1500 - geneve_overhead(true, ADDR_OPT_V4_LEN), 1432);
+        assert_eq!(geneve_overhead(false, ADDR_OPT_V6_LEN), 60);
+        assert_eq!(geneve_overhead(true, ADDR_OPT_V6_LEN), 80);
+        assert_eq!(1500 - geneve_overhead(false, ADDR_OPT_V6_LEN), 1440);
+        assert_eq!(1500 - geneve_overhead(true, ADDR_OPT_V6_LEN), 1420);
+        // The 1228 B inner packet that must fit a 1280 v4 underlay.
+        assert_eq!(1280 - geneve_overhead(false, ADDR_OPT_V4_LEN), 1232);
     }
 
     // LbFrontKey/LbFrontBackend/RevFlowValue's address fields widened from
