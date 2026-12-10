@@ -741,9 +741,15 @@ cleanup_merged_worktrees() {
         # updated branch during a multi-PR merge cascade, and a bare pull
         # then tries to fast-forward to all of FETCH_HEAD at once ("Cannot
         # fast-forward to multiple branches", exit 128).
-        run_cmd git -C "$REPO_ROOT" fetch origin main
-        run_cmd git -C "$REPO_ROOT" merge --ff-only origin/main
-        run_cmd git -C "$REPO_ROOT" remote prune origin
+        # A failed sync must not abort the tick under set -e. A stale
+        # origin/main only makes the unpushed-commits guard below keep more.
+        if ! run_cmd git -C "$REPO_ROOT" fetch origin main \
+          || ! run_cmd git -C "$REPO_ROOT" merge --ff-only origin/main \
+          || ! run_cmd git -C "$REPO_ROOT" remote prune origin; then
+          echo "mayor-tick: main-sync-failed: could not fetch/fast-forward/prune $REPO_ROOT -- continuing with possibly stale origin/main" >&2
+          WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$REPO_ROOT" '{path:$path, reason:"main-sync-failed"}')")
+          WORKTREE_STALE_COUNT=$(( WORKTREE_STALE_COUNT + 1 ))
+        fi
         did_pull=1
       fi
       # A merged PR's worktree can still hold a local commit pushed nowhere
@@ -763,15 +769,20 @@ cleanup_merged_worktrees() {
         WORKTREE_STALE_COUNT=$(( WORKTREE_STALE_COUNT + 1 ))
         continue
       fi
-      # A refused remove (untracked or locked content the porcelain check
-      # missed) must not abort the tick under set -e: keep the worktree, flag it.
+      # A refused remove (e.g. a locked worktree) must not abort the tick
+      # under set -e: keep the worktree, flag it.
       if ! run_cmd git worktree remove "$path"; then
-        echo "mayor-tick: dirty-worktree: $path ($branch) could not be removed -- keeping worktree and branch, inspect by hand" >&2
-        WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$path" --arg branch "$branch" '{path:$path, branch:$branch, reason:"dirty-worktree"}')")
+        echo "mayor-tick: worktree-remove-failed: $path ($branch) could not be removed -- keeping worktree and branch, inspect by hand" >&2
+        WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$path" --arg branch "$branch" '{path:$path, branch:$branch, reason:"worktree-remove-failed"}')")
         WORKTREE_STALE_COUNT=$(( WORKTREE_STALE_COUNT + 1 ))
         continue
       fi
-      run_cmd git branch -D "$branch"
+      if ! run_cmd git branch -D "$branch"; then
+        echo "mayor-tick: branch-delete-failed: $branch could not be deleted after removing $path -- inspect by hand" >&2
+        WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$path" --arg branch "$branch" '{path:$path, branch:$branch, reason:"branch-delete-failed"}')")
+        WORKTREE_STALE_COUNT=$(( WORKTREE_STALE_COUNT + 1 ))
+        continue
+      fi
       MERGED_PRS+=("$num")
     fi
   done < <(git -C "$REPO_ROOT" worktree list --porcelain | awk '/^worktree / {print $2}')
