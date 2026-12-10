@@ -372,8 +372,8 @@ start_backend_responder() {
   if [ "$body_bytes" = "2" ]; then body="OK"; else body="$(head -c "$body_bytes" /dev/zero | tr '\0' 'x')"; fi
   printf 'HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' \
     "${#body}" "$body" > "$response_file"
-  local ss_cmd=("${netns[@]}" ss -H -ltnp "sport = :${port}")
-  local pat="nc -4 -v -l -N ${pod_ip} ${port}\$" i
+  local ss_cmd=("${netns[@]}" ss -H -4 -ltnp src "$pod_ip" sport = ":${port}")
+  local pat="^nc -4 -v -l -N ${pod_ip} ${port}\$" i
   pkill -f "$pat" 2>/dev/null || true
   for i in $(seq 50); do
     [ -z "$("${ss_cmd[@]}")" ] && ! pgrep -f "$pat" >/dev/null && break

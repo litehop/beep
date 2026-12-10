@@ -1830,6 +1830,16 @@ mod tests {
     }
 
     #[test]
+    fn a_headerless_geneve0_is_l3_even_when_iproute2_omits_innerprotoinherit() {
+        // Older iproute2 does not print `inner_proto_inherit`; the kernel's
+        // `link_type":"none"` is then the only L3 signal, and missing it would
+        // recreate geneve0 on every start. Constructed from the l3 capture
+        // above with the `inner_proto_inherit` key removed, not captured.
+        let l3_no_key = r#"[{"ifindex":394,"ifname":"gtest0","flags":["POINTOPOINT","NOARP"],"mtu":65465,"link_type":"none","linkinfo":{"info_kind":"geneve","info_data":{"external":true,"id":0,"ttl":0,"df":"unset","port":6081,"udp_zero_csum6_rx":true}}}]"#;
+        assert!(geneve_is_l3(l3_no_key).unwrap());
+    }
+
+    #[test]
     fn undeterminable_geneve_state_errors_instead_of_recreating_every_start() {
         // A non-Geneve or unparseable `ip` reply must not read as "L2", or
         // every start would delete and recreate geneve0, churning its ifindex
