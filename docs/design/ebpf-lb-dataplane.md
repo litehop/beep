@@ -279,10 +279,33 @@ flows pass to the host unbalanced (an absent front is not a front).
   unsupported. No hook reads ports from a fragment or creates or looks up a
   flow row for one. Ingress passes a non-first fragment (its ports are
   payload bytes, so no front can be identified) and drops a first fragment
-  that hits a front; egress passes any fragment untouched; Geneve decap
+  that hits a front; egress passes or drops a fragment per the next
+  item, never translating it; Geneve decap
   drops any fragment. Clients to a front must avoid fragmentation (PMTU
   discovery, MSS clamping, or a smaller UDP payload). IPv6 fragments carry
   an extension header and are already not parsed as L4.
+
+- **Backend replies must fit the path MTU.** A fragment has no L4 ports to
+  key the reverse flow on, so beep cannot un-NAT it, and a pod's fragmented
+  reply (for example a large UDP DNS answer) would leave the uplink with the
+  pod's own source address: the client discards it and the pod IP leaks.
+  Fragment translation (IP-ID tracking) is rejected for now. The egress hook
+  instead drops a TCP/UDP fragment, IPv4 or IPv6 with the Fragment header
+  directly after the base header, only when all of these hold: the source is
+  one of this node's backend pods (`POD_TARGETS`); the source is not a node
+  address (`NODE_ALLOW`: a hostNetwork backend's pod IP is its node IP, and
+  overlay outer packets carry node addresses); and the destination is neither
+  inside `--pod-cidr` (`CONFIG`, per family) nor a node address. Everything
+  else passes, so in-cluster traffic is never touched. Drops are counted in
+  `FRONT_MISSES` slot 3. Services must therefore keep replies within the path
+  MTU: clamp TCP MSS, or size UDP payloads to the pod MTU (for DNS, a smaller
+  EDNS buffer so large answers truncate to TCP). A fragment behind other IPv6
+  extension headers is not recognised and passes. Residual: on a routed CNI
+  that does not masquerade, a pod's own fragmented UDP to an external host
+  matches the same conditions and is also dropped. Node-address coverage is
+  `NODE_ALLOW`, one underlay address per node and family, so a hostNetwork
+  backend on an address that is not its node's recorded underlay address is
+  treated as a pod.
 
 - **Geneve option encoding**: raw pod IP plus the wire-order target port
   for the pod identifier (24 bytes, the same length as the return option, so

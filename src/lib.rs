@@ -32,8 +32,9 @@ use aya::{
 use beep_common::{
     decode_tcp_flow_key, encode_flow_key, ipv4_mapped_v6, parity_sweep_deletes, parse_source_cidr,
     port_memo_wanted, sweep_class, wire_ip, Config, FlowDirection, FlowKey, FlowValue,
-    ForwardFlowValue, GcParity, PendingForwardValue, PendingReverseValue, SourceCidr, TcpFlowKey,
-    UplinkConfig, BPF_F_NO_PREALLOC, FLOW_FLAG_CLOSED, IPPROTO_TCP, IPPROTO_UDP, TCP_FLOW_KEY_LEN,
+    ForwardFlowValue, GcParity, PendingForwardValue, PendingReverseValue, PodCidr, SourceCidr,
+    TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC, FLOW_FLAG_CLOSED, IPPROTO_TCP, IPPROTO_UDP,
+    TCP_FLOW_KEY_LEN,
 };
 use clap::ValueEnum;
 use pin_migrate::{
@@ -1287,9 +1288,11 @@ pub fn populate_config(
     ebpf: &mut Ebpf,
     geneve_iface: &str,
     flow_hash_seed: u64,
+    pod_cidrs: &[(IpAddr, u8)],
 ) -> anyhow::Result<()> {
     let geneve_ifindex = iface_index(geneve_iface)
         .with_context(|| format!("resolving ifindex for {geneve_iface}"))?;
+    let (pod_cidr_v4, pod_cidr_v6) = pod_cidr_pair(pod_cidrs)?;
     let mut config: AyaArray<_, Config> = AyaArray::try_from(
         ebpf.map_mut("CONFIG")
             .ok_or_else(|| anyhow!("no map named `CONFIG` in the eBPF object"))?,
@@ -1297,16 +1300,37 @@ pub fn populate_config(
     let existing = config.get(&0, 0)?;
     config.set(
         0,
-        &config_keeping_parity(existing, geneve_ifindex, flow_hash_seed),
+        &Config {
+            pod_cidr_v4,
+            pod_cidr_v6,
+            ..config_keeping_parity(existing, geneve_ifindex, flow_hash_seed)
+        },
         0,
     )?;
     Ok(())
 }
 
+/// The dataplane's per-family pod CIDRs from `(network, prefix_len)` pairs, at
+/// most one per family; a family with none stays unset and so contains nothing.
+fn pod_cidr_pair(cidrs: &[(IpAddr, u8)]) -> anyhow::Result<(PodCidr, PodCidr)> {
+    let (mut v4, mut v6) = (PodCidr::default(), PodCidr::default());
+    for &(network, prefix_len) in cidrs {
+        let (slot, bits) = match network {
+            IpAddr::V4(_) => (&mut v4, 96 + prefix_len),
+            IpAddr::V6(_) => (&mut v6, prefix_len),
+        };
+        if slot.set != 0 {
+            bail!("more than one pod CIDR for the family of {network}/{prefix_len}");
+        }
+        *slot = PodCidr::new(wire_ip_v6(network), bits);
+    }
+    Ok((v4, v6))
+}
+
 /// The `CONFIG` row a (re)start writes: fresh ifindex and seed, but the idle-GC
 /// parities of the pinned row. Resetting them would leave rows carrying the
 /// old parity looking idle (or live) a flip early, and a restart must not
-/// count as a sweep interval.
+/// count as a sweep interval. The pod CIDRs are left unset for the caller.
 fn config_keeping_parity(existing: Config, geneve_ifindex: u32, flow_hash_seed: u64) -> Config {
     Config {
         geneve_ifindex,
@@ -1314,6 +1338,8 @@ fn config_keeping_parity(existing: Config, geneve_ifindex: u32, flow_hash_seed: 
         tcp_parity: existing.tcp_parity,
         _pad: [0; 2],
         flow_hash_seed,
+        pod_cidr_v4: PodCidr::default(),
+        pod_cidr_v6: PodCidr::default(),
     }
 }
 
@@ -2650,10 +2676,28 @@ mod tests {
             tcp_parity: 1,
             _pad: [0; 2],
             flow_hash_seed: 1,
+            pod_cidr_v4: PodCidr::default(),
+            pod_cidr_v6: PodCidr::default(),
         };
         let restarted = config_keeping_parity(pinned, 7, 9);
         assert_eq!((restarted.udp_parity, restarted.tcp_parity), (1, 1));
         assert_eq!((restarted.geneve_ifindex, restarted.flow_hash_seed), (7, 9));
+    }
+
+    // A dual-stack cluster's v6 pod traffic would be dropped as "external" if
+    // the v6 CIDR never reached the dataplane, and two ranges per family are
+    // ambiguous.
+    #[test]
+    fn pod_cidrs_land_in_their_own_family_slot_and_reject_a_second_per_family() {
+        let v4 = (IpAddr::V4(Ipv4Addr::new(10, 42, 0, 0)), 16u8);
+        let v6 = ("fd00:42::".parse::<IpAddr>().unwrap(), 56u8);
+        let (c4, c6) = pod_cidr_pair(&[v4, v6]).unwrap();
+        assert!(c4.contains(&wire_ip_v6(IpAddr::V4(Ipv4Addr::new(10, 42, 9, 9)))));
+        assert!(!c4.contains(&wire_ip_v6(IpAddr::V4(Ipv4Addr::new(10, 43, 0, 1)))));
+        assert!(c6.contains(&wire_ip_v6("fd00:42:0:0::7".parse().unwrap())));
+        assert!(pod_cidr_pair(&[v4, (IpAddr::V4(Ipv4Addr::new(10, 43, 0, 0)), 16)]).is_err());
+        let (none4, _) = pod_cidr_pair(&[v6]).unwrap();
+        assert_eq!(none4, PodCidr::default());
     }
 
     // The snapshot is taken before the deletes; on a full table the scan takes

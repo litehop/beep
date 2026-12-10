@@ -218,9 +218,12 @@ struct Args {
     /// `ebpf-lb-dataplane.md` disjointness correction). A cross-family front
     /// can never collide this way -- `beep_common::ipv4_mapped_v6`'s
     /// embedding keeps a v4-mapped and a genuine v6 address structurally
-    /// disjoint -- so this check is a no-op across families.
-    #[arg(long = "pod-cidr", value_parser = parse_ip_cidr)]
-    pod_cidr: IpCidr,
+    /// disjoint -- so this check is a no-op across families. Repeat once per
+    /// family on a dual-stack cluster. Also loaded into the dataplane, which
+    /// uses it to tell in-cluster destinations from external ones when it
+    /// drops a backend pod's fragmented reply.
+    #[arg(long = "pod-cidr", value_parser = parse_ip_cidr, required = true)]
+    pod_cidr: Vec<IpCidr>,
 
     /// Cluster Service CIDR / ClusterIP range (e.g. `10.96.0.0/12` or a v6
     /// range). Optional: only enforced when given. Every `--fixture` front_ip
@@ -522,7 +525,9 @@ fn main() -> anyhow::Result<()> {
     let pin_dir = require_explicit_pin_dir(pin_dir).map_err(|e| anyhow!(e))?;
 
     for fixture in &fixtures {
-        front_outside_pod_cidr(fixture.front_ip, pod_cidr).map_err(|e| anyhow!(e))?;
+        for cidr in &pod_cidr {
+            front_outside_pod_cidr(fixture.front_ip, *cidr).map_err(|e| anyhow!(e))?;
+        }
         if let Some(service_cidr) = service_cidr {
             front_outside_service_cidr(fixture.front_ip, service_cidr).map_err(|e| anyhow!(e))?;
         }
@@ -550,7 +555,15 @@ fn main() -> anyhow::Result<()> {
         Some(seed) => seed,
         None => random_seed()?,
     };
-    populate_config(&mut ebpf, &geneve_iface, flow_hash_seed).context("populating CONFIG map")?;
+    let pod_cidrs: Vec<(IpAddr, u8)> = pod_cidr
+        .iter()
+        .map(|c| match c {
+            IpCidr::V4(c) => (IpAddr::V4(c.network), c.prefix_len),
+            IpCidr::V6(c) => (IpAddr::V6(c.network), c.prefix_len),
+        })
+        .collect();
+    populate_config(&mut ebpf, &geneve_iface, flow_hash_seed, &pod_cidrs)
+        .context("populating CONFIG map")?;
     populate_uplink_config(&mut ebpf, &uplink_ifaces).context("populating UPLINK_CONFIG map")?;
     if !fixtures.is_empty() {
         populate_fixtures(&mut ebpf, &fixtures, node_ip, &pin_dir)
