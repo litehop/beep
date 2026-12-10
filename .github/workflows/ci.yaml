@@ -409,19 +409,35 @@ jobs:
           key: kernel-smoke-apt-${{ runner.os }}-${{ runner.arch }}-qemu-system-x86-virtme-ng-netcat-openbsd-socat-tcpdump
 
       - name: Install QEMU, virtme-ng, netcat and bpftool
-        timeout-minutes: 8
+        # Worst case 3x(60 update + 120 install) + 2x30 dpkg + 15+45 backoff = 660 s (11 min) < 15 min.
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           mkdir -p ~/apt-archives/partial
           apt_opts=(-o Dir::Cache::archives="$HOME/apt-archives" -o Acquire::http::Timeout=30 -o Acquire::Retries=3)
+          pkgs=(qemu-system-x86 virtme-ng netcat-openbsd socat tcpdump)
+          # `apt-get update` can exit 0 and print nothing while the index is
+          # stale, so check every package resolves rather than trust its status.
+          resolvable() {
+            local ok=0 p
+            for p in "${pkgs[@]}"; do
+              if ! apt-cache policy "$p" | grep -q '^  Candidate: [^(]'; then
+                echo "apt: no install candidate for $p" >&2
+                apt-cache policy "$p" >&2
+                ok=1
+              fi
+            done
+            return $ok
+          }
           for attempt in 1 2 3; do
-            if sudo timeout 120 apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update -qq \
-              && sudo timeout 180 apt-get "${apt_opts[@]}" install -y qemu-system-x86 virtme-ng netcat-openbsd socat tcpdump; then
+            if sudo timeout 60 apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update -q \
+              && resolvable \
+              && sudo timeout 120 apt-get "${apt_opts[@]}" install -y "${pkgs[@]}"; then
               break
             fi
             [ "$attempt" -lt 3 ] || { echo "FAIL: apt install did not complete in 3 attempts" >&2; exit 1; }
             echo "apt attempt $attempt stalled or failed; retrying" >&2
-            sudo dpkg --configure -a
+            sudo timeout 30 dpkg --configure -a || true
             sleep $((attempt * 30 - 15))
           done
           sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
