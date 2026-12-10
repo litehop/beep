@@ -1,0 +1,24 @@
+[package]
+name = "z0jp-loader"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+aya = "0.16"
+libc = "0.2"
+anyhow = "1"
+
+[patch.crates-io]
+aya = { path = "vendor/aya-0.16.0" }
+aya-obj = { path = "vendor/aya-obj-0.6.0" }
+
+[[bin]]
+name = "btfpatch"
+path = "src/bin/btfpatch.rs"
+
+[[bin]]
+name = "z0jp-loader"
+path = "src/main.rs"
