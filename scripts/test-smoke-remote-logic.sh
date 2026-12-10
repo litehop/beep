@@ -51,4 +51,41 @@ expect "an ICMP port unreachable is an answer" nonempty \
 expect "an ICMPv6 unreachable is an answer" nonempty \
   "IP6 2001:db8:5::1 > 2001:db8:5::2: ICMP6, destination unreachable, unreachable port, 2001:db8:5::1 udp port 19303, length 69"
 
+# A failing `ss` (e.g. a missing netns) must abort instead of reading as "port
+# free": otherwise a harness error lets a relaunch race a live listener.
+eval "$(sed -n '/^wait_for_port_free() {/,/^}/p;/^listener_bound() {/,/^}/p' "$SCRIPT_DIR/smoke-remote.sh")"
+mkdir "$TMP/bin"
+ss_stub() { printf '#!/bin/sh\n%s\n' "$1" >"$TMP/bin/ss"; chmod +x "$TMP/bin/ss"; }
+PATH="$TMP/bin:$PATH"
+
+ss_stub 'exit 1'
+if out=$( (wait_for_port_free 18080 1 10.0.0.1) 2>&1 ); then
+  echo "FAIL: wait_for_port_free treated an ss failure as 'port free'" >&2
+  fail=1
+elif [[ "$out" == *"failed -- cannot tell"* ]]; then
+  echo "PASS: ss failure aborts wait_for_port_free loudly"
+else
+  echo "FAIL: ss failure aborted without the ss-failure message: $out" >&2
+  fail=1
+fi
+
+ss_stub 'exit 0'
+if (wait_for_port_free 18080 1 10.0.0.1) >/dev/null 2>&1; then
+  echo "PASS: empty ss output means the port is free"
+else
+  echo "FAIL: empty ss output was not treated as port free" >&2
+  fail=1
+fi
+
+ss_stub 'echo "tcp LISTEN 0 1 10.0.0.1:18080 0.0.0.0:*"'
+if out=$( (wait_for_port_free 18080 1 10.0.0.1) 2>&1 ); then
+  echo "FAIL: a live listener was treated as 'port free'" >&2
+  fail=1
+elif [[ "$out" == *"still bound"* ]]; then
+  echo "PASS: a live listener makes wait_for_port_free time out"
+else
+  echo "FAIL: live listener aborted with the wrong message: $out" >&2
+  fail=1
+fi
+
 exit "$fail"

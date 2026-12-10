@@ -455,7 +455,12 @@ listener_bound() { # <port> [addr] [netns]
     *) filter=(src "$addr") ;;
   esac
   filter+=(sport = ":${port}")
-  "${ss_cmd[@]}" "${filter[@]}" | grep -q .
+  local out
+  out=$("${ss_cmd[@]}" "${filter[@]}") || {
+    echo "FAIL: '${ss_cmd[*]} ${filter[*]}' failed -- cannot tell whether port ${port} is bound; test harness problem (missing netns?), not a datapath failure" >&2
+    exit 1
+  }
+  [ -n "$out" ]
 }
 
 # Stops the running loader and waits for it to actually exit before a
@@ -936,6 +941,7 @@ for hold in "${POD_IP}:${TARGET_PORT}:smoke-client:${FRONT_IP}:${FRONT_PORT}" \
             "${POD_IP}:${TARGET_PORT2}:smoke-client:${FRONT_IP}:${FRONT_PORT2}" \
             "${POD_IP}:${UPLINK2_TARGET_PORT}:${UPLINK2_NETNS}:${UPLINK2_FRONT_IP}:${UPLINK2_FRONT_PORT}"; do
   IFS=: read -r hold_pod hold_target hold_ns hold_front hold_front_port <<<"$hold"
+  wait_for_port_free "$hold_target" 5 "$hold_pod"
   nohup bash -c "sleep 40 | nc -l -N ${hold_pod} ${hold_target} >/dev/null 2>&1" >/dev/null 2>&1 &
   disown
   wait_for_listener "$hold_target" 5 "$hold_pod"
@@ -981,7 +987,6 @@ pkill -f "nc -l -N ${POD_IP} ${UPLINK2_TARGET_PORT}" 2>/dev/null || true
 wait_for_port_free "$TARGET_PORT" 5 "$POD_IP"
 wait_for_port_free "$TARGET_PORT2" 5 "$POD_IP"
 wait_for_port_free "$UPLINK2_TARGET_PORT" 5 "$POD_IP"
-sleep 1
 
 echo "==> table capacity: new connections that never complete must not push established flows out of a full FLOW_TABLE (--flow-table-max-entries ${CAP_TABLE_ENTRIES})"
 # Established flows are held idle on a FLOW_TABLE far smaller than the burst, then
@@ -1397,6 +1402,7 @@ CAPCHG_BACKEND_LOG="/tmp/beep-smoke-capchg-backend.log"
 CAPCHG_LOADER_LOG="/tmp/beep-smoke-loader-capchg.log"
 rm -f "$CAPCHG_CLIENT_FIFO" "$CAPCHG_BACKEND_LOG"
 mkfifo "$CAPCHG_CLIENT_FIFO"
+wait_for_port_free "$TARGET_PORT" 5 "$POD_IP"
 nohup nc -l -N "$POD_IP" "$TARGET_PORT" < <(sleep 40) >"$CAPCHG_BACKEND_LOG" 2>&1 &
 disown
 wait_for_listener "$TARGET_PORT" 5 "$POD_IP"
@@ -1563,6 +1569,7 @@ start_loader "$EVICT_LOADER_LOG_REUSE"
 wait_for_attach "$EVICT_LOADER_LOG_REUSE"
 # A cleanly closed connection's rows are marked closed, so the row is checked
 # while the response is still pending.
+wait_for_port_free "$EVICT_TARGET_PORT" 5 "$POD_IP"
 { printf 'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n'; sleep 4; printf 'REUSE'; } \
   | nohup nc -l -N "$POD_IP" "$EVICT_TARGET_PORT" >"$REUSE_BACKEND_LOG" 2>&1 &
 disown
@@ -1593,6 +1600,7 @@ PIN_DRAIN2_MSG="PINSWAP2"
 rm -f "$PIN_STEER_FIFO" "$PIN_DRAIN_FIFO" "$PIN_DRAIN2_FIFO" "$PIN_STEER_BACKEND_IN"
 mkfifo "$PIN_STEER_FIFO" "$PIN_DRAIN_FIFO" "$PIN_DRAIN2_FIFO"
 pin_flows_before=$(map_entry_count "$PIN_DIR/FLOW_TABLE")
+wait_for_port_free "$EVICT_TARGET_PORT" 5 "$POD_IP"
 nohup bash -c "sleep 60 | nc -l -N ${POD_IP} ${EVICT_TARGET_PORT} >${PIN_STEER_BACKEND_IN} 2>&1" >/dev/null 2>&1 &
 disown
 wait_for_listener "$EVICT_TARGET_PORT" 5 "$POD_IP"
@@ -1677,6 +1685,7 @@ grep -q "$PIN_STEER_MSG" "$PIN_STEER_BACKEND_IN" 2>/dev/null || {
 }
 echo "PIN-STEERING (established): PASS (flow kept pod ${POD_IP} after its front was re-pointed at ${REPLACEMENT_POD_IP})"
 printf 'HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nREPLACEMENT' > "$REPLACEMENT_RESPONSE_FILE"
+wait_for_port_free "$EVICT_TARGET_PORT" 5 "$REPLACEMENT_POD_IP"
 nohup nc -l -N "$REPLACEMENT_POD_IP" "$EVICT_TARGET_PORT" < "$REPLACEMENT_RESPONSE_FILE" >"$REPLACEMENT_BACKEND_LOG" 2>&1 &
 disown
 wait_for_listener "$EVICT_TARGET_PORT" 5 "$REPLACEMENT_POD_IP"
