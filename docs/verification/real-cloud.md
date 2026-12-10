@@ -41,7 +41,19 @@ and (g) also requires: `ip -s -j link show geneve0` rx+tx packet counts on
 both nodes grow across the request, and the ingress node's FLOW_TABLE holds
 the flow (`sudo bpftool map dump pinned /sys/fs/bpf/beep/FLOW_TABLE --json`,
 as `scripts/smoke-k3s-controller-v6only.sh` steps 9 and 12 do).
-`scripts/real-cloud-evidence.sh` collects it per node (see its header).
+`scripts/real-cloud-evidence.sh` collects it per node (see its header). For
+fragment/PTB/pod-MTU runs it also records `nstat` IP fragmentation, reassembly
+and ICMP counters with a before/after delta (`nstat-delta.json`), the
+`FRONT_MISSES` dump (`front_misses.json`), fragment-inclusive pcaps, a `cni0`
+ICMP pcap, and `pod-probe <dir> <netns|pid> <client-ip>` pod-netns state
+(TcpRetransSegs, `ss -ti`, route to the client, link stats).
+Missing optional inputs degrade to skip notes instead of failing the snapshot:
+`nstat-skipped.txt` (no `nstat` binary; `nstat-delta.json` is then absent) and
+`front_misses-skipped.txt` (`FRONT_MISSES` not pinned), each in `before/` and
+`after/`, plus `cni0-skipped.txt`. A non-numeric `nstat` value is a null in
+`nstat-delta.json`. The IPv6 fragment capture filter (`ip6[6] == 44`) only
+matches a Fragment header directly after the base header; fragments behind
+other extension headers are not captured.
 
 **(a) Disjoint subnets (required).**
 Topology: two or more nodes in different subnets; ingress on node A, backend
