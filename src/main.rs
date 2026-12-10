@@ -40,11 +40,11 @@ use aya::{
 use beep::{
     attach_and_pin, capacity_hint, evict_pod_flows, front_map_max_entries,
     front_swap::{plan_front_writes, run_front_plan, DesiredFront, FrontPlan, FrontWrite},
-    load_ebpf, local_pod_ips, parse_fixture, parse_iface_name, populate_config,
-    populate_uplink_config, random_seed, require_supported_kernel, stale_pod_targets,
-    sweep_closed_flows, tunnel_remote_v6, wire_ip_v6, Fixture, CLOSED_TCP_TIMEOUT,
-    DEFAULT_ENDPOINTS_PER_FRONT, DEFAULT_MAX_FRONTS, DEFAULT_NODE_ALLOW_MAX_ENTRIES,
-    DEFAULT_POD_TARGETS_MAX_ENTRIES, MAP_NAMES,
+    load_ebpf, local_pod_ips, mark_node_allow_ready, parse_fixture, parse_iface_name,
+    populate_config, populate_uplink_config, random_seed, require_supported_kernel,
+    stale_pod_targets, sweep_closed_flows, tunnel_remote_v6, wire_ip_v6, Fixture,
+    CLOSED_TCP_TIMEOUT, DEFAULT_ENDPOINTS_PER_FRONT, DEFAULT_MAX_FRONTS,
+    DEFAULT_NODE_ALLOW_MAX_ENTRIES, DEFAULT_POD_TARGETS_MAX_ENTRIES, MAP_NAMES,
 };
 use beep_common::{
     wire_port, FlowKey, FlowValue, FrontEndpoint, FrontEndpointKey, FrontMeta, LbFrontBackend,
@@ -568,6 +568,7 @@ fn main() -> anyhow::Result<()> {
     if !fixtures.is_empty() {
         populate_fixtures(&mut ebpf, &fixtures, node_ip, &pin_dir)
             .context("populating FRONT_META/FRONT_ENDPOINTS/POD_TARGETS/NODE_ALLOW fixture")?;
+        mark_node_allow_ready(&mut ebpf).context("marking NODE_ALLOW ready in CONFIG")?;
     }
 
     let uplink_iface_refs: Vec<&str> = uplink_ifaces.iter().map(String::as_str).collect();

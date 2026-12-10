@@ -23,7 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backend pod and not a node address, and its destination is outside
   `--pod-cidr` and not a node address; drops are counted in `FRONT_MISSES`
   slot 3. Replies must fit the path MTU. A routed, non-masquerading CNI's pod
-  to external fragmented UDP is also dropped.
+  to external fragmented UDP is also dropped. Nothing is dropped until the node
+  addresses are loaded (`CONFIG.node_allow_ready`, set after the controller's
+  first complete Node list or the loader's `--node-ip` seeding). A hostNetwork
+  backend on an address other than its node's underlay InternalIP is treated as
+  a pod. IPv6 coverage needs the Fragment header directly after the base header
+  and an inner protocol of TCP or UDP; ICMPv6 and other fragments pass.
 
 ### Changed (BREAKING)
 

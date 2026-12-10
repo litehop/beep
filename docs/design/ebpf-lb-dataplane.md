@@ -297,7 +297,11 @@ flows pass to the host unbalanced (an absent front is not a front).
   overlay outer packets carry node addresses); and the destination is neither
   inside `--pod-cidr` (`CONFIG`, per family) nor a node address. Everything
   else passes, so in-cluster traffic is never touched. Drops are counted in
-  `FRONT_MISSES` slot 3. Services must therefore keep replies within the path
+  `FRONT_MISSES` slot 3. The drop is armed by `CONFIG.node_allow_ready`, set
+  once `NODE_ALLOW` holds the node addresses (controller: first complete Node
+  list; loader: `--node-ip` seeding) and cleared on every start; until then
+  everything passes. An IPv6 fragment whose inner protocol is not TCP/UDP
+  passes. Services must therefore keep replies within the path
   MTU: clamp TCP MSS, or size UDP payloads to the pod MTU (for DNS, a smaller
   EDNS buffer so large answers truncate to TCP). A fragment behind other IPv6
   extension headers is not recognised and passes. Residual: on a routed CNI

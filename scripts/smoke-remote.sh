@@ -2186,7 +2186,15 @@ if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reac
   bpftool map delete pinned "$PIN_DIR/POD_TARGETS" key $node_key
   expect_delivered "FRAGREPLY-CONTROL-NODE-SRC" v4 "$FRONT_IP"
 
-  echo "FRAGREPLY: PASS (pod reply fragments dropped for external clients on v4+v6; in-cluster, node-destined and node-sourced fragments delivered)"
+  # Inner protocol is ICMPv6, not TCP/UDP: same pod and external client as the
+  # v6 leak case, and it must arrive intact.
+  drops_before=$(front_misses_slot 3)
+  start_client_capture icmp6
+  ping -6 -c 1 -W 1 -s 4000 -I "$POD6_A" "$CLIENT_IP6" >/dev/null 2>&1 || true
+  stop_client_capture
+  expect_delivered "FRAGREPLY-CONTROL-ICMPV6" v6 "$POD6_A"
+
+  echo "FRAGREPLY: PASS (pod reply fragments dropped for external clients on v4+v6; in-cluster, node-destined, node-sourced and ICMPv6 fragments delivered)"
 else
   echo "FRAGREPLY: SKIPPED (BEEP_SMOKE_ALLOW_NO_TCPDUMP=1: no wire capture)"
 fi

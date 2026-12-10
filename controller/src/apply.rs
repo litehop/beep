@@ -38,7 +38,7 @@ use beep_common::{
     PendingForwardValue, PendingReverseValue, SourceRangeData, TcpFlowKey,
 };
 
-use crate::reconcile::DesiredEntries;
+use crate::{reconcile::DesiredEntries, seed::write_config_node_allow_ready};
 
 /// The controller-written/-swept maps, opened once from their pins and
 /// kept open across every reconcile tick (avoids a `MapData::from_pin`
@@ -72,6 +72,8 @@ pub struct PinnedMaps {
     /// `NODE_ALLOW` needs its own sticky latch instead of just reading
     /// `desired.fronts_known` directly on each tick.
     fronts_ever_known: bool,
+    /// Whether `CONFIG.node_allow_ready` has been set through these handles.
+    node_allow_ready: bool,
     /// Every cluster backend (and its pod uid, if known) as of the last tick
     /// whose sweep finished. In-memory only, so it cannot see a pod that
     /// departed while the controller was down; `orphans_swept` covers that.
@@ -318,6 +320,7 @@ impl PinnedMaps {
             flow_table_max: pinned_max_entries(pin_dir, "FLOW_TABLE")?,
             front_misses: open_front_misses(pin_dir, &mut ids)?,
             fronts_ever_known: false,
+            node_allow_ready: false,
             known_backends: HashMap::new(),
             orphans_swept: false,
             pin_dir: pin_dir.to_path_buf(),
@@ -456,6 +459,20 @@ impl PinnedMaps {
             self.fronts_ever_known,
         )
         .context("applying NODE_ALLOW");
+        // Armed only after a complete Node list has been written: with an
+        // empty or partial NODE_ALLOW the egress fragment drop would take a
+        // node's own addresses for pods'.
+        let ready_result = if node_allow_result.is_ok()
+            && desired.fronts_known
+            && !desired.node_allow.is_empty()
+            && !self.node_allow_ready
+        {
+            write_config_node_allow_ready(&self.pin_dir)
+                .context("marking NODE_ALLOW ready in CONFIG")
+                .map(|()| self.node_allow_ready = true)
+        } else {
+            Ok(())
+        };
         let pod_targets_result = match installed_pod_targets {
             Ok(_) if desired.pod_targets_known => {
                 apply_pod_targets(&mut self.pod_targets, &plan.pod_targets, &plan.delete_rows)
@@ -469,6 +486,7 @@ impl PinnedMaps {
         range_put_result?;
         range_delete_result?;
         node_allow_result?;
+        ready_result?;
         pod_targets_result?;
         sweep_result?;
         Ok(())

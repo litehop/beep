@@ -516,7 +516,12 @@ would leave with the pod's own address. The uplink egress hook drops such
 fragments when the destination is outside `--pod-cidr` and is not a node
 (counted in `FRONT_MISSES` slot 3); the client sees a timeout. Clamp TCP MSS
 and keep UDP replies within the pod MTU. On a routed CNI that does not
-masquerade, a pod's own fragmented UDP to an external host is dropped too. See
+masquerade, a pod's own fragmented UDP to an external host is dropped too.
+Limits: nothing is dropped until the node addresses are loaded (the
+controller's first complete Node list, or the loader's `--node-ip`); a
+hostNetwork backend on an address other than its node's underlay InternalIP is
+treated as a pod; on IPv6 only a Fragment header directly after the base
+header is recognised, and only TCP/UDP fragments are dropped. See
 `docs/design/ebpf-lb-dataplane.md`.
 
 Setting the pod MTU is the CNI's job. Set your CNI's MTU option. An MTU change

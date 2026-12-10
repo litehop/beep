@@ -494,7 +494,10 @@ pub struct Config {
     pub udp_parity: u8,
     /// Same as `udp_parity`, for the TCP backstop sweep.
     pub tcp_parity: u8,
-    pub _pad: [u8; 2],
+    /// Nonzero once `NODE_ALLOW` holds the cluster's node addresses; until
+    /// then the egress fragment drop passes everything.
+    pub node_allow_ready: u8,
+    pub _pad: [u8; 1],
     /// Cluster-wide secret keying `flow_hash`; every node must hold the same
     /// value or backend selection disagrees across ingress nodes. Never log.
     pub flow_hash_seed: u64,
@@ -798,7 +801,8 @@ impl_pod!(Config {
     geneve_ifindex: u32,
     udp_parity: u8,
     tcp_parity: u8,
-    _pad: [u8; 2],
+    node_allow_ready: u8,
+    _pad: [u8; 1],
     flow_hash_seed: u64,
     pod_cidr_v4: PodCidr,
     pod_cidr_v6: PodCidr
@@ -1277,14 +1281,26 @@ pub enum EgressFragmentVerdict {
 /// of this node's backend pods, is not a node address (a hostNetwork backend's
 /// pod IP is its node's IP, and VXLAN/overlay outer packets carry node
 /// addresses), and the destination is neither inside the pod CIDR nor a node
-/// (in-cluster traffic is never beep's reply). Anything else passes.
+/// (in-cluster traffic is never beep's reply). Anything else passes, as does
+/// everything while the node-address set is not yet loaded (`node_set_ready`
+/// false: every source would look like a non-node) and any fragment whose
+/// inner protocol is not TCP/UDP (`inner_is_tcp_udp`; ICMPv6 and the like are
+/// never beep's replies).
 pub fn egress_fragment_verdict(
+    inner_is_tcp_udp: bool,
+    node_set_ready: bool,
     src_is_pod_target: bool,
     src_is_node: bool,
     dst_in_pod_cidr: bool,
     dst_is_node: bool,
 ) -> EgressFragmentVerdict {
-    if src_is_pod_target && !src_is_node && !dst_in_pod_cidr && !dst_is_node {
+    if inner_is_tcp_udp
+        && node_set_ready
+        && src_is_pod_target
+        && !src_is_node
+        && !dst_in_pod_cidr
+        && !dst_is_node
+    {
         EgressFragmentVerdict::Drop
     } else {
         EgressFragmentVerdict::Pass
@@ -3540,7 +3556,24 @@ mod tests {
     // Each case below is a drop-vs-pass flip of exactly one condition from the
     // baseline (external client, pod source): the leak the drop closes.
     fn verdict(pod: bool, src_node: bool, dst_cidr: bool, dst_node: bool) -> EgressFragmentVerdict {
-        egress_fragment_verdict(pod, src_node, dst_cidr, dst_node)
+        egress_fragment_verdict(true, true, pod, src_node, dst_cidr, dst_node)
+    }
+
+    #[test]
+    fn icmpv6_or_other_non_tcp_udp_fragment_passes_so_pod_diagnostics_are_never_damaged() {
+        assert_eq!(
+            egress_fragment_verdict(false, true, true, false, false, false),
+            EgressFragmentVerdict::Pass
+        );
+    }
+
+    #[test]
+    fn unready_node_set_never_drops_so_a_starting_node_passes_hostnetwork_fragments() {
+        assert_eq!(
+            egress_fragment_verdict(true, false, true, false, false, false),
+            EgressFragmentVerdict::Pass,
+            "an empty NODE_ALLOW makes a node-sourced fragment look like a pod's"
+        );
     }
 
     #[test]
@@ -3585,9 +3618,16 @@ mod tests {
 
     #[test]
     fn only_the_all_conditions_row_drops() {
-        for bits in 0u8..16 {
-            let v = verdict(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
-            let expect = if bits == 1 {
+        for bits in 0u8..64 {
+            let v = egress_fragment_verdict(
+                bits & 16 != 0,
+                bits & 32 != 0,
+                bits & 1 != 0,
+                bits & 2 != 0,
+                bits & 4 != 0,
+                bits & 8 != 0,
+            );
+            let expect = if bits == 1 | 16 | 32 {
                 EgressFragmentVerdict::Drop
             } else {
                 EgressFragmentVerdict::Pass

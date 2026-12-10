@@ -2446,23 +2446,29 @@ fn try_uplink_egress_return_headers_v4<const L2_HLEN: usize>(ctx: &TcContext) ->
 /// promoted to packet pointers, which the verifier rejects.
 #[inline(always)]
 fn egress_fragment<const L2_HLEN: usize, const V6: bool>(ctx: &TcContext) -> Option<i32> {
-    let (src, dst): ([u8; 16], [u8; 16]) = if V6 {
+    let (src, dst, inner_is_tcp_udp): ([u8; 16], [u8; 16], bool) = if V6 {
+        let inner: u8 = ctx.load(L2_HLEN + IP6_HLEN).ok()?;
         let offset_flags = u16::from_be(ctx.load::<u16>(L2_HLEN + IP6_HLEN + 2).ok()?);
         if !ipv6_is_real_fragment(offset_flags) {
             return Some(TC_ACT_OK);
         }
-        (ctx.load(L2_HLEN + 8).ok()?, ctx.load(L2_HLEN + 24).ok()?)
+        (
+            ctx.load(L2_HLEN + 8).ok()?,
+            ctx.load(L2_HLEN + 24).ok()?,
+            inner == IPPROTO_TCP || inner == IPPROTO_UDP,
+        )
     } else {
         (
             ipv4_mapped_v6(ctx.load(L2_HLEN + 12).ok()?),
             ipv4_mapped_v6(ctx.load(L2_HLEN + 16).ok()?),
+            true,
         )
     };
-    Some(egress_fragment_action(src, dst))
+    Some(egress_fragment_action(src, dst, inner_is_tcp_udp))
 }
 
 #[inline(never)]
-fn egress_fragment_action(src: [u8; 16], dst: [u8; 16]) -> i32 {
+fn egress_fragment_action(src: [u8; 16], dst: [u8; 16], inner_is_tcp_udp: bool) -> i32 {
     if !is_pod_target(src) {
         return TC_ACT_OK;
     }
@@ -2471,6 +2477,8 @@ fn egress_fragment_action(src: [u8; 16], dst: [u8; 16]) -> i32 {
     };
     let dst_in_pod_cidr = config.pod_cidr_v4.contains(&dst) || config.pod_cidr_v6.contains(&dst);
     match egress_fragment_verdict(
+        inner_is_tcp_udp,
+        config.node_allow_ready != 0,
         true,
         is_node_allowed(node_allow_key(src)),
         dst_in_pod_cidr,
