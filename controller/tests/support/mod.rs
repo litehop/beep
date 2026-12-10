@@ -36,9 +36,20 @@ const DOCUMENT: &str = r#"{"metadata":{"resourceVersion":"1"},"items":[]}"#;
 pub async fn advance(d: std::time::Duration) {
     const STEP: std::time::Duration = std::time::Duration::from_millis(100);
     for _ in 0..d.as_millis() / STEP.as_millis() {
+        let before = Instant::now();
         tokio::time::advance(STEP).await;
+        let after_adv = Instant::now();
         for _ in 0..STEP_YIELDS {
             tokio::task::yield_now().await;
+        }
+        let after = Instant::now();
+        if after_adv - before != STEP || after != after_adv {
+            eprintln!(
+                "DIAG clock jump: step {:?} adv {:?} after-yields {:?}",
+                STEP,
+                after_adv - before,
+                after - after_adv
+            );
         }
     }
 }
@@ -66,6 +77,8 @@ pub struct State {
     cutoff: AtomicUsize,
     /// The next N dials get a TCP accept and then silence.
     pub stall_dials: AtomicUsize,
+    /// Bytes of events a watch pushes after its first event.
+    pub flood: AtomicUsize,
 }
 
 /// Swallows reads and writes of a blackholed connection without closing it.
@@ -268,6 +281,14 @@ async fn handle(
     };
     if !send_flow_controlled(&mut tx, event(0)).await {
         return;
+    }
+    let mut remaining = st.flood.load(Ordering::SeqCst);
+    while remaining > 0 {
+        let chunk = event(64 * 1024);
+        remaining = remaining.saturating_sub(chunk.len());
+        if !send_flow_controlled(&mut tx, chunk).await {
+            return;
+        }
     }
     std::future::pending::<()>().await
 }
