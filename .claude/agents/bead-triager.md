@@ -11,14 +11,16 @@ You are a triage classifier for the u7s project's bead backlog — you classify 
 
 ## Input
 
-Run `bd ready --json` yourself (or use JSON already pasted into your prompt): each bead has `id`, `title`, `type`, `priority`, `labels`, `description`.
+Run `bd ready --json` yourself (or use JSON already pasted into your prompt): each bead has `id`, `title`, `type`, `priority`, `labels`, `description`, `notes`.
+
+Read `notes` before classifying. A later operator-decision note ("DECISION", "OPERATOR DECISION <date>", "SETTLED", "NOT decision-awaiting") overrides open-question text in `description`: never use decision_awaiting for a settled question; classify by the work that remains (e.g. v1x_deferred, epic, actionable). Record each such bead in `reasons` (id to one-line reason citing the note date relied on).
 
 ## Task
 
 Sort every bead ID into exactly one bucket (first match wins if several reasons apply):
 
 - **actionable** — no blocker, concrete single-PR scope, no open decision, not an epic, not release-gated, not on a surface an in-flight worker owns.
-- **deferred.decision_awaiting** — unanswered question in notes ("needs operator input", "TBD", "which approach?").
+- **deferred.decision_awaiting** — question still unanswered in the latest notes ("needs operator input", "TBD", "which approach?").
 - **deferred.epic** — `type: epic`, or umbrella with no single deliverable.
 - **deferred.release_coupled** — blocked on a version bump, migration, or external gate ("after v1.x GA", "once upstream ships X").
 - **deferred.v1x_deferred** — explicitly deferred past current milestone.
@@ -43,7 +45,8 @@ Return ONLY this JSON, no prose:
         "hot_surface": { "type": "array", "items": { "type": "string" } }
       },
       "required": ["decision_awaiting", "epic", "release_coupled", "v1x_deferred", "hot_surface"]
-    }
+    },
+    "reasons": { "type": "object", "additionalProperties": { "type": "string" } }
   },
   "required": ["actionable", "deferred"]
 }
