@@ -763,7 +763,14 @@ cleanup_merged_worktrees() {
         WORKTREE_STALE_COUNT=$(( WORKTREE_STALE_COUNT + 1 ))
         continue
       fi
-      run_cmd git worktree remove "$path"
+      # A refused remove (untracked or locked content the porcelain check
+      # missed) must not abort the tick under set -e: keep the worktree, flag it.
+      if ! run_cmd git worktree remove "$path"; then
+        echo "mayor-tick: dirty-worktree: $path ($branch) could not be removed -- keeping worktree and branch, inspect by hand" >&2
+        WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$path" --arg branch "$branch" '{path:$path, branch:$branch, reason:"dirty-worktree"}')")
+        WORKTREE_STALE_COUNT=$(( WORKTREE_STALE_COUNT + 1 ))
+        continue
+      fi
       run_cmd git branch -D "$branch"
       MERGED_PRS+=("$num")
     fi

@@ -1459,6 +1459,19 @@ assert "...and it is recorded in merged_prs with no worktree anomaly -- a spurio
   "$([ "$(jq -r '.merged_prs | length' "$TICK_STATE")" = "1" ] && [ "$(jq -r '.worktree_anomalies | length' "$TICK_STATE")" = "0" ] && echo 1 || echo 0)"
 
 build_merged_worker_repo
+git init -q --bare "$(dirname "$SCRATCH_REPO")/origin.git"
+git -C "$SCRATCH_REPO" remote add origin "$(dirname "$SCRATCH_REPO")/origin.git"
+git -C "$MG_WORKTREE" push -q origin HEAD:refs/heads/main
+git -C "$SCRATCH_REPO" worktree lock "$MG_WORKTREE"
+invoke_tick "$STUB_MERGED_BIN" "$SCRATCH_REPO" 0 "" "mgagent"
+assert "A merged worktree that git refuses to remove does not abort the tick -- an abort loses the state file, dashboard and every later check" \
+  "$([ -s "$TICK_STATE" ] && [ "$TICK_RC" -eq 30 ] && echo 1 || echo 0)"
+assert "...and it reaches the state file as dirty-worktree -- otherwise the mayor cannot tell why the worktree lingers" \
+  "$([ "$(jq -r '[.worktree_anomalies[] | select(.reason=="dirty-worktree")] | length' "$TICK_STATE")" = "1" ] && [ "$(jq -r '.merged_prs | length' "$TICK_STATE")" = "0" ] && echo 1 || echo 0)"
+assert "...and the branch is kept -- deleting it would strand the still-present worktree" \
+  "$(git -C "$SCRATCH_REPO" rev-parse --verify -q refs/heads/worker/agent-mgagent >/dev/null && echo 1 || echo 0)"
+
+build_merged_worker_repo
 git -C "$SCRATCH_REPO" update-ref -d refs/remotes/origin/main
 invoke_tick "$STUB_MERGED_BIN" "$SCRATCH_REPO" 1 "" "mgagent"
 assert "A merged PR's worktree is kept when origin/main is unresolvable -- unknown must not be treated as zero unpushed commits" \
