@@ -37,8 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CONFIG` carries the cluster pod CIDR per family (value grew from 16 to 96
   bytes; the mismatched pin is recreated). The loader's `--pod-cidr` is now
   repeatable, at most one per family, like the controller's.
-- The skb mark on a redirected return moved from `0xbeeb0001` to `0x0000beeb`,
-  clear of Tailscale's fwmark bits 16-23 (`0x00ff0000`). Hook 3 clears it again
+- The skb mark on a redirected return moved from `0xbeeb0001` to `0x00003000`,
+  clear of kube-proxy (`0xc000`), Cilium (`0x0f00`), Tailscale (`0xff0000`) and
+  Calico (`0xffff0000`) mark bits. Hook 3 clears it again
   on the second pass, so nothing leaves the node marked.
 
 ## [0.8.0] - 2026-12-04

@@ -279,6 +279,8 @@ pkill -f "nc -u -l ${POD_IP} ${CAP_UDP_HELD_TARGET_PORT}" 2>/dev/null || true
   rm -f "$FRAGREPLY_BIN" /tmp/beep-smoke-fragreply-*.txt*
   rm -rf "$PIN_DIR"
   rm -f /tmp/beep-smoke-remap-* /tmp/beep-smoke-response-pin6.http
+  pkill -f "nc -l -N ${FRONT_IP} ${SELF_PORT}" 2>/dev/null || true
+  rm -f "$SELF_RESPONSE_FILE"
   # Delete the veth (destroys both ends, wherever each lives) BEFORE the
   # netns: deleting the netns first can orphan smoke-veth1's namespace --
   # the veth peer keeps it alive with its bind-mount name already gone,

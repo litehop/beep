@@ -1082,9 +1082,10 @@ pub fn egress_return_early_verdict<T>(lookup: &Result<Option<T>, ()>) -> Option<
 /// gate AND builds exactly the live flow's Reverse key, so it hits the row and
 /// is re-encapsulated again instead of leaving the node. This mark lets hook 3
 /// skip its own redirected-back packet before that admission check ever runs.
-/// Kept clear of bits 16-23 (`0x00ff0000`): Tailscale masks fwmark with that
-/// range, and a mark overlapping it could match or be rewritten by its rules.
-pub const REDIRECTED_RETURN_MARK: u32 = 0x0000_beeb;
+/// Kept clear of the mark bits owned by kube-proxy (`0x0000c000`), Cilium
+/// (`0x00000f00`), Tailscale (`0x00ff0000`) and Calico (`0xffff0000`): a mark
+/// overlapping them could match or be rewritten by their rules.
+pub const REDIRECTED_RETURN_MARK: u32 = 0x0000_3000;
 
 /// Hook 3's very first gate, run before `egress_return_admission`: is this
 /// packet the one `try_geneve_decap_return` already fully processed and
@@ -3454,7 +3455,7 @@ mod tests {
         // it and drops a miss itself, killing a hostNetwork node's own egress.
         let src = include_str!("../../ebpf/src/main.rs");
         assert_eq!(
-            src.matches("egress_return_early_verdict(&rev_lookup)")
+            src.matches("if let Some(verdict) = egress_return_early_verdict(&rev_lookup) {")
                 .count(),
             2,
             "both the v4 and v6 hook-3 paths must delegate to egress_return_early_verdict"
@@ -3470,14 +3471,15 @@ mod tests {
     }
 
     #[test]
-    fn redirected_return_mark_leaves_the_tailscale_fwmark_bits_clear_so_the_two_coexist() {
-        // Tailscale owns fwmark bits 16-23 (mask 0x00ff0000) for its policy
-        // routing and netfilter rules; a beep mark overlapping them could
-        // match or be rewritten by those rules on a node running both.
+    fn redirected_return_mark_leaves_other_fwmark_users_bits_clear_so_they_coexist() {
+        // A beep mark overlapping bits owned by another mark user could match
+        // or be rewritten by that user's rules on a node running both.
         assert_eq!(
-            REDIRECTED_RETURN_MARK & 0x00ff_0000,
+            REDIRECTED_RETURN_MARK & (0x0000_c000 | 0x0000_0f00 | 0xffff_0000),
             0,
-            "REDIRECTED_RETURN_MARK must not set any bit in Tailscale's fwmark mask"
+            "REDIRECTED_RETURN_MARK must not set bits in kube-proxy's 0x0000c000 \
+             (KUBE-MARK-DROP/MASQ), Cilium's 0x00000f00, or the Tailscale 0x00ff0000 / \
+             Calico 0xffff0000 ranges"
         );
     }
 
