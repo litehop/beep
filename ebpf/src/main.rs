@@ -199,8 +199,9 @@ static SOURCE_RANGES: LpmTrie<SourceRangeData, u8> = LpmTrie::with_max_entries(1
 /// or the controller's generation-swap protocol was violated or an endpoint
 /// write failed. Slot `FLOW_TABLE_FULL_REFUSED_SLOT`: promotions `FLOW_TABLE`
 /// refused because it was full; each dropped its packet. Slot
-/// `FLOW_TABLE_NEW_FLOW_SLOT`: forward rows promoted into `FLOW_TABLE` (new
-/// flows).
+/// `FLOW_TABLE_NEW_FLOW_SLOT`: forward rows promoted into `FLOW_TABLE`
+/// (successful forward promotions; can slightly overcount when two CPUs
+/// promote the same flow concurrently).
 #[map]
 static FRONT_MISSES: PerCpuArray<u64> = PerCpuArray::with_max_entries(FRONT_MISS_SLOTS, 0);
 

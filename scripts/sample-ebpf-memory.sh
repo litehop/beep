@@ -139,7 +139,8 @@ sample_loader_rss() {
 }
 
 # FRONT_MISSES slot 2 (beep_common::FLOW_TABLE_NEW_FLOW_SLOT) summed over
-# CPUs: forward rows promoted into FLOW_TABLE, i.e. new flows. Values dump as
+# CPUs: forward rows promoted into FLOW_TABLE (successful forward promotions; can
+# slightly overcount when two CPUs promote the same flow concurrently). Values dump as
 # 8 little-endian "0xXX" byte tokens. Prints nothing if the map is unreadable.
 read_new_flows_total() {
   bpftool map dump pinned "$1/FRONT_MISSES" --json 2>/dev/null | jq '

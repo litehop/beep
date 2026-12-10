@@ -1755,9 +1755,9 @@ pub const FRONT_MISS_SLOT: u32 = 0;
 /// `FRONT_MISSES` slot counting promotions `FLOW_TABLE` refused because it was
 /// full (`flow_table_full_refused`).
 pub const FLOW_TABLE_FULL_REFUSED_SLOT: u32 = 1;
-/// `FRONT_MISSES` slot counting forward rows promoted into `FLOW_TABLE`: one
-/// per new flow (the table never overwrites, and a promotion happens only when
-/// no row exists).
+/// `FRONT_MISSES` slot counting forward rows promoted into `FLOW_TABLE`:
+/// successful forward promotions; can slightly overcount when two CPUs promote
+/// the same flow concurrently.
 pub const FLOW_TABLE_NEW_FLOW_SLOT: u32 = 2;
 /// `FRONT_MISSES` `max_entries`.
 pub const FRONT_MISS_SLOTS: u32 = 3;
@@ -1803,6 +1803,13 @@ pub fn new_flows_per_sec(total: u64, before: u64, elapsed_secs: f64) -> f64 {
         return 0.0;
     }
     (total - before) as f64 / elapsed_secs
+}
+
+/// `new_flows_per_sec` against an optional baseline. The counter is cumulative
+/// since dataplane load and outlives a controller restart, so with no earlier
+/// sample there is no rate: total / uptime would be a phantom spike.
+pub fn new_flows_rate(total: u64, before: Option<u64>, elapsed_secs: f64) -> Option<f64> {
+    before.map(|b| new_flows_per_sec(total, b, elapsed_secs))
 }
 
 #[cfg(test)]
@@ -4723,5 +4730,13 @@ mod tests {
             "counter reset by a dataplane reload"
         );
         assert_eq!(new_flows_per_sec(10, 0, 0.0), 0.0, "zero interval");
+    }
+
+    #[test]
+    fn restarted_controller_reports_no_new_flow_rate_from_a_lifetime_counter() {
+        // The pinned counter keeps its pre-restart total; dividing it by the
+        // new controller's uptime would print a phantom spike.
+        assert_eq!(new_flows_rate(5_000_000, None, 30.0), None);
+        assert_eq!(new_flows_rate(5_000_060, Some(5_000_000), 30.0), Some(2.0));
     }
 }

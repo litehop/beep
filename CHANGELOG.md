@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Flow-table new-flow counter: `FRONT_MISSES` slot 2 counts forward rows
-  promoted into `FLOW_TABLE`. The controller's flow-table log line gains
+  promoted into `FLOW_TABLE` (successful forward promotions; can slightly
+  overcount when two CPUs promote the same flow concurrently). The controller's flow-table log line gains
   `new_flows=<total> (<rate>/s)`, and `scripts/sample-ebpf-memory.sh` writes
   `flow-new-rate.csv` (`ts,new_flows_total,new_flows_per_s`).
 

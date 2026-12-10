@@ -537,33 +537,39 @@ fn log_flow_table_pressure(
     };
     let warn = beep_common::table_pressure_warn(refused, before.refused, scanned, max);
     if warn || always {
-        let rate = beep_common::new_flows_per_sec(
+        let rate = beep_common::new_flows_rate(
             new_flows,
             before.new_flows,
             before.at.elapsed().as_secs_f64(),
-        );
+        )
+        .map_or(String::new(), |r| format!(" ({r:.2}/s)"));
         eprintln!(
-            "controller: {}flow table: refused={refused} (+{}) new_flows={new_flows} \
-             ({rate:.2}/s) occupancy={scanned}/{max}",
+            "controller: {}flow table: refused={refused} (+{}) new_flows={new_flows}{rate} \
+             occupancy={scanned}/{max}",
             if warn { "WARN " } else { "" },
             refused.saturating_sub(before.refused),
         );
         *before = FlowTableMark {
             refused,
-            new_flows,
+            new_flows: Some(new_flows),
             at: Instant::now(),
         };
     } else {
         before.refused = refused;
+        if before.new_flows.is_none() {
+            before.new_flows = Some(new_flows);
+            before.at = Instant::now();
+        }
     }
 }
 
 /// The counters and time of the last `log_flow_table_pressure` line. The
-/// new-flow baseline moves only when a line is logged, so its rate always
-/// spans the interval between two printed lines.
+/// new-flow baseline is seeded by the first read (`None` until then) and moves
+/// only when a line is logged, so its rate always spans the interval between
+/// two samples.
 struct FlowTableMark {
     refused: u64,
-    new_flows: u64,
+    new_flows: Option<u64>,
     at: Instant,
 }
 
@@ -596,7 +602,7 @@ async fn run_idle_sweep_loop(
     let mut closed_seen = HashSet::new();
     let mut flow_mark = FlowTableMark {
         refused: 0,
-        new_flows: 0,
+        new_flows: None,
         at: Instant::now(),
     };
     loop {
