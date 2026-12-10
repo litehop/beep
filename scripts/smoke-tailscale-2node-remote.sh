@@ -372,17 +372,31 @@ start_backend_responder() {
   if [ "$body_bytes" = "2" ]; then body="OK"; else body="$(head -c "$body_bytes" /dev/zero | tr '\0' 'x')"; fi
   printf 'HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' \
     "${#body}" "$body" > "$response_file"
-  pkill -f "nc -4 -v -l -N ${pod_ip} ${port}\$" 2>/dev/null || true
-  sleep 0.3
+  local ss_cmd=("${netns[@]}" ss -H -ltnp "sport = :${port}")
+  local pat="nc -4 -v -l -N ${pod_ip} ${port}\$" i
+  pkill -f "$pat" 2>/dev/null || true
+  for i in $(seq 50); do
+    [ -z "$("${ss_cmd[@]}")" ] && ! pgrep -f "$pat" >/dev/null && break
+    [ "$i" -lt 20 ] || pkill -9 -f "$pat" 2>/dev/null || true
+    sleep 0.1
+  done
+  if [ -n "$("${ss_cmd[@]}")" ]; then
+    echo "FAIL: old listener on ${pod_ip}:${port} did not exit:" >&2
+    "${ss_cmd[@]}" >&2
+    exit 1
+  fi
   nohup "${netns[@]}" nc -4 -v -l -N "$pod_ip" "$port" < "$response_file" > "$backend_log" 2>&1 &
   local nc_pid=$!
   disown
-  sleep 0.5
-  kill -0 "$nc_pid" 2>/dev/null || {
-    echo "FAIL: nc did not stay bound on ${pod_ip}:${port}:" >&2
-    cat "$backend_log" >&2
-    exit 1
-  }
+  for i in $(seq 50); do
+    [[ "$("${ss_cmd[@]}")" == *"pid=${nc_pid},"* ]] && return 0
+    kill -0 "$nc_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  echo "FAIL: new nc (pid $nc_pid) is not the listener on ${pod_ip}:${port}:" >&2
+  "${ss_cmd[@]}" >&2
+  cat "$backend_log" >&2
+  exit 1
 }
 
 # route-attrs <dst> [attr value ...]: rewrites the tailscale-owned table-52
