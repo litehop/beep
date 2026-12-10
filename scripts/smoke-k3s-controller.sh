@@ -134,7 +134,10 @@ cleanup() {
   for vm in "$VM_A" "$VM_B"; do
     limactl shell "$vm" -- sudo rm -rf "$PIN_DIR" >/dev/null 2>&1 || true
     limactl shell "$vm" -- sudo ip link del geneve0 >/dev/null 2>&1 || true
-    [ -z "${FRAG_ORIG_MTU:-}" ] || limactl shell "$vm" -- sudo ip link set eth0 mtu "$FRAG_ORIG_MTU" >/dev/null 2>&1 || true
+    orig_mtu=""
+    [ "$vm" != "$VM_A" ] || orig_mtu="${FRAG_ORIG_MTU_A:-}"
+    [ "$vm" != "$VM_B" ] || orig_mtu="${FRAG_ORIG_MTU_B:-}"
+    [ -z "$orig_mtu" ] || limactl shell "$vm" -- sudo ip link set eth0 mtu "$orig_mtu" >/dev/null 2>&1 || true
     limactl shell "$vm" -- sudo bash -c '
       if [ -f /tmp/beep-k3s-controller-rpfilter-all.saved ]; then
         sysctl -w net.ipv4.conf.all.rp_filter="$(cat /tmp/beep-k3s-controller-rpfilter-all.saved)" >/dev/null 2>&1 || true
@@ -712,7 +715,9 @@ echo "LEG-I colliding-source-ports: PASS ($((N_COLLIDE * 2)) connections over $N
 FRAG_MTU=1300
 FRAG_BYTES=8388608
 FRAG_MIN=1000
-FRAG_ORIG_MTU="$(limactl shell "$VM_A" -- cat /sys/class/net/eth0/mtu)"
+FRAG_T0=$SECONDS
+FRAG_ORIG_MTU_A="$(limactl shell "$VM_A" -- cat /sys/class/net/eth0/mtu)"
+FRAG_ORIG_MTU_B="$(limactl shell "$VM_B" -- cat /sys/class/net/eth0/mtu)"
 front_misses_slot() { # front_misses_slot <vm> <slot> -- one slot of the per-CPU FRONT_MISSES array, summed over CPUs ("" if unreadable)
   limactl shell "$1" -- sudo bpftool map dump pinned "$PIN_DIR/FRONT_MISSES" --json 2>/dev/null | jq --argjson slot "$2" '
     def hexb: ascii_downcase | ltrimstr("0x") | explode | map(if . >= 97 then . - 87 else . - 48 end) | .[0] * 16 + .[1];
@@ -748,20 +753,21 @@ DROPS_B0="$(front_misses_slot "$VM_B" 3)"
 [ -n "$DROPS_A0" ] && [ -n "$DROPS_B0" ] || leg_fail "LEG-K: FAIL (cannot read FRONT_MISSES slot 3 (a='$DROPS_A0' b='$DROPS_B0'); the leg cannot observe a drop)"
 CREATES0="$(snmp_counter "$VM_B" IpFragCreates)"
 REASM0="$(snmp_counter "$VM_A" IpReasmOKs)"
-limactl shell "$VM_B" -- sudo bash -c "rm -f /tmp/beep-frag.pcap; timeout 90 tcpdump -nn -i eth0 -w /tmp/beep-frag.pcap 'ip[6:2] & 0x3fff != 0 and src host $IP_B and dst host $IP_A' >/dev/null 2>&1" &
+limactl shell "$VM_B" -- sudo bash -c "rm -f /tmp/beep-frag.pcap /tmp/beep-frag.pid; timeout 90 tcpdump -nn -i eth0 -w /tmp/beep-frag.pcap 'ip[6:2] & 0x3fff != 0 and src host $IP_B and dst host $IP_A' >/dev/null 2>&1 & echo \$! >/tmp/beep-frag.pid; wait" &
 TCPDUMP_PID=$!
 sleep 2
 FRAG_OUT="$(kube -n "$NAMESPACE" exec fragcli -- curl -sS -m 60 -o /dev/null -w '%{http_code} %{size_download}' "http://$FRAG_SRV_IP/data?size=8&unit=MB" 2>&1 || true)"
 sleep 1
-limactl shell "$VM_B" -- sudo pkill -x tcpdump || true
+limactl shell "$VM_B" -- sudo bash -c 'kill "$(cat /tmp/beep-frag.pid)"' || true
 wait "$TCPDUMP_PID" || true
 DROPS_A1="$(front_misses_slot "$VM_A" 3)"
 DROPS_B1="$(front_misses_slot "$VM_B" 3)"
 CREATES1="$(snmp_counter "$VM_B" IpFragCreates)"
 REASM1="$(snmp_counter "$VM_A" IpReasmOKs)"
 PCAP_STATS="$(limactl shell "$VM_B" -- sudo tcpdump -nnvr /tmp/beep-frag.pcap 2>/dev/null | awk '/^[0-9][0-9]:/{n++; if (match($0, /, length [0-9]+\)/)) {l = substr($0, RSTART + 9, RLENGTH - 10) + 0; if (l > m) m = l}} END{print n + 0, m + 0}')"
-for vm in "$VM_A" "$VM_B"; do limactl shell "$vm" -- sudo ip link set eth0 mtu "$FRAG_ORIG_MTU"; done
-limactl shell "$VM_B" -- sudo rm -f /tmp/beep-frag.pcap
+limactl shell "$VM_A" -- sudo ip link set eth0 mtu "$FRAG_ORIG_MTU_A"
+limactl shell "$VM_B" -- sudo ip link set eth0 mtu "$FRAG_ORIG_MTU_B"
+limactl shell "$VM_B" -- sudo rm -f /tmp/beep-frag.pcap /tmp/beep-frag.pid
 read -r PCAP_FRAGS PCAP_MAXLEN <<<"$PCAP_STATS"
 FRAG_EVIDENCE="download='$FRAG_OUT'; $VM_B IpFragCreates +$((CREATES1 - CREATES0)), $VM_A IpReasmOKs +$((REASM1 - REASM0)), tcpdump on $VM_B eth0: $PCAP_FRAGS outer fragments $IP_B -> $IP_A (largest ${PCAP_MAXLEN} B); FRONT_MISSES slot 3: $VM_A $DROPS_A0 -> $DROPS_A1, $VM_B $DROPS_B0 -> $DROPS_B1"
 echo "LEG-K $FRAG_EVIDENCE"
@@ -771,6 +777,7 @@ echo "LEG-K $FRAG_EVIDENCE"
 [ "$DROPS_A1" = "$DROPS_A0" ] && [ "$DROPS_B1" = "$DROPS_B0" ] || \
   leg_fail "LEG-K: FAIL (the egress fragment drop caught flannel's node-sourced outer fragments: $FRAG_EVIDENCE)"
 echo "LEG-K vxlan-fragments: PASS ($FRAG_EVIDENCE)"
+echo "LEG-K runtime: $((SECONDS - FRAG_T0)) s"
 
 # (j) SIGTERM withdraw: a node whose beep pod is removed gracefully publishes an empty address set in
 # its Lease on SIGTERM, so its Lease annotation empties within seconds and peers drop its address from
