@@ -135,7 +135,7 @@ async fn lease_renewal_queued_behind_stalled_dials_gives_up_at_the_request_timeo
 // Watch frames are flow-controlled against the connection window that the
 // Lease responses share. Reading them must release that window, or a busy
 // watch would starve Lease renewals.
-async fn flood_body() {
+async fn flood_body(pace: Duration) {
     const FLOOD: usize = 16 << 20;
     let server = support::Server::start().await;
     server
@@ -172,7 +172,7 @@ async fn flood_body() {
     for _ in 0..100_000 {
         tokio::task::yield_now().await;
     }
-    support::advance(Duration::from_secs(60)).await;
+    support::advance_paced(Duration::from_secs(60), pace).await;
     renewals.abort();
 
     let delivered = events.load(std::sync::atomic::Ordering::SeqCst);
@@ -197,11 +197,14 @@ async fn flood_body() {
 }
 
 macro_rules! flood_copies {
-    ($($n:ident),*) => {$(
+    ($($n:ident $ms:expr),*) => {$(
         #[tokio::test(start_paused = true)]
         async fn $n() {
-            flood_body().await
+            flood_body(Duration::from_millis($ms)).await
         }
     )*};
 }
-flood_copies!(flood_a, flood_b, flood_c, flood_d, flood_e, flood_f);
+flood_copies!(
+    flood_a 0, flood_b 0, flood_c 0, flood_d 0, flood_e 0, flood_f 0,
+    flood_g 2, flood_h 2, flood_i 2, flood_j 2, flood_k 2, flood_l 2
+);

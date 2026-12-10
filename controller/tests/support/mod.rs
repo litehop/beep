@@ -34,12 +34,21 @@ const DOCUMENT: &str = r#"{"metadata":{"resourceVersion":"1"},"items":[]}"#;
 /// runtime auto-advancing an idle clock would instead jump past in-flight
 /// socket I/O and time out dials that were about to succeed.
 pub async fn advance(d: std::time::Duration) {
+    advance_paced(d, std::time::Duration::ZERO).await
+}
+
+pub async fn advance_paced(d: std::time::Duration, min_real: std::time::Duration) {
     const STEP: std::time::Duration = std::time::Duration::from_millis(100);
+    let t = std::time::Instant::now();
     for _ in 0..d.as_millis() / STEP.as_millis() {
         let before = Instant::now();
+        let real = std::time::Instant::now();
         tokio::time::advance(STEP).await;
         let after_adv = Instant::now();
         for _ in 0..STEP_YIELDS {
+            tokio::task::yield_now().await;
+        }
+        while real.elapsed() < min_real {
             tokio::task::yield_now().await;
         }
         let after = Instant::now();
@@ -52,6 +61,10 @@ pub async fn advance(d: std::time::Duration) {
             );
         }
     }
+    eprintln!(
+        "DIAG advance {d:?} took {:?} real (pace {min_real:?})",
+        t.elapsed()
+    );
 }
 
 const STEP_YIELDS: usize = 100;
@@ -257,11 +270,14 @@ async fn handle(
         .unwrap()
         .push((req.method().clone(), req.uri().path().to_owned()));
     eprintln!(
-        "DIAG req {} {} at {:?} flood-conn-watches={}",
+        "DIAG req {} {} virt {:?} real {:?}",
         req.method(),
-        req.uri(),
+        req.uri().path().rsplit('/').next().unwrap(),
         Instant::now(),
-        st.watches.load(Ordering::SeqCst)
+        {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            START.get_or_init(std::time::Instant::now).elapsed()
+        }
     );
     let put = req.method() == hyper::Method::PUT;
     let watch = req.uri().query().is_some_and(|q| q.contains("watch=true"));
