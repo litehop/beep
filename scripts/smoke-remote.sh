@@ -63,6 +63,11 @@ TARGET_PORT="18080"
 # pod-IP-only key can't tell these two fronts apart at all).
 FRONT_PORT2="19101"
 TARGET_PORT2="18081"
+# Same-node hostNetwork shape: the backend pod IS the front address and the
+# target port equals the front port, so a redirected return's second hook-3
+# pass builds exactly the Reverse key of the live flow.
+SELF_PORT="19140"
+SELF_RESPONSE_FILE="/tmp/beep-smoke-response-self.http"
 # A third front for the anti-flush (FWD_PENDING-churn-vs-FLOW_TABLE-survival)
 # demonstration below: UDP, so a burst never needs a real handshake, and
 # `FLOOD_BACKEND_NODE_IP` is deliberately an address nothing on this VM
@@ -389,6 +394,7 @@ start_loader() {
     --fixture "${FRONT_IP}:${FRAGREPLY_FRONT_PORT}:udp:${FRONT_IP}:${POD_IP}:${FRAGREPLY_TARGET_PORT}" \
     --fixture "${FRONT_IP}:${FRONT_PORT}:tcp:${FRONT_IP}:${POD_IP}:${TARGET_PORT}" \
     --fixture "${FRONT_IP}:${FRONT_PORT2}:tcp:${FRONT_IP}:${POD_IP}:${TARGET_PORT2}" \
+    --fixture "${FRONT_IP}:${SELF_PORT}:tcp:${FRONT_IP}:${FRONT_IP}:${SELF_PORT}" \
     --fixture "${FRONT_IP}:${FRONT_PORT3}:udp:${FLOOD_BACKEND_NODE_IP}:${POD_IP}:${TARGET_PORT3}" \
     --fixture "${UPLINK2_FRONT_IP}:${UPLINK2_FRONT_PORT}:tcp:${FRONT_IP}:${POD_IP}:${UPLINK2_TARGET_PORT}" \
     --fixture "${FRONT_IP}:${EVICT_FRONT_PORT}:tcp:${FRONT_IP}:${EVICT_FRONT_POD_IP}:${EVICT_TARGET_PORT}" \
@@ -558,6 +564,18 @@ body2=$(ip netns exec smoke-client curl -sS -m 5 "http://${FRONT_IP}:${FRONT_POR
   exit 1
 }
 echo "MULTI-PORT ROUND-TRIP: PASS (client ${CLIENT_IP} -> front ${FRONT_IP}:${FRONT_PORT2} -> backend ${POD_IP}:${TARGET_PORT2} -> response 'OK2', distinct from the first Service port's target)"
+
+echo "==> same-node hostNetwork backend: front ${FRONT_IP}:${SELF_PORT} backed by itself, so the redirected return re-enters hook 3 with a live Reverse key"
+printf 'HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nSELF' > "$SELF_RESPONSE_FILE"
+nohup nc -l -N "$FRONT_IP" "$SELF_PORT" < "$SELF_RESPONSE_FILE" >/dev/null 2>&1 &
+disown
+wait_for_listener "$SELF_PORT" 5 "$FRONT_IP"
+body_self=$(ip netns exec smoke-client curl -sS -m 5 "http://${FRONT_IP}:${SELF_PORT}/")
+[ "$body_self" = "SELF" ] || {
+  echo "FAIL: expected response body 'SELF' from a front backed by its own node address, got: $body_self -- without the redirected-return mark hook 3 matches the live Reverse row on the second pass and re-encaps the already-delivered reply" >&2
+  exit 1
+}
+echo "SELF-BACKEND ROUND-TRIP: PASS (front ${FRONT_IP}:${SELF_PORT} backed by ${FRONT_IP}:${SELF_PORT} -> response 'SELF')"
 
 echo "==> loadBalancerSourceRanges: a client inside the front's ranges is admitted, one outside is refused"
 nohup nc -l -N "$POD_IP" "$SRC_ALLOW_TARGET_PORT" < "$RESPONSE_FILE" >/dev/null 2>&1 &

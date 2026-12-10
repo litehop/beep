@@ -68,20 +68,20 @@ use aya_ebpf::{
 };
 use beep_common::{
     address_rewrite_checksums, backend_port_resolution, decap_forward_pod_admission,
-    decode_pod_id_option, egress_fragment_verdict, egress_return_admission, egress_return_outcome,
-    encode_flow_key, encode_pod_id_option, encode_tcp_flow_key, flow_step, flow_step_flags,
-    forward_admission, front_flow_hash, fwd_pending_affinity_pin, geneve_vni_class, ingress_steer,
-    ipv4_fragment, ipv4_mapped_v6, ipv6_is_real_fragment, is_redirected_return_mark,
-    node_allow_key, occupant_conflicts, peer_node_admission, pending_client_step,
-    pending_return_step, promote_reverse_pair, resolve_backend_src_port, return_authorization,
-    reverse_occupant, source_admitted, source_range_prefix_len, tunnel_remote_addr, unmap_ipv4,
-    AddressRewriteChecksums, BackendPortDecision, BackendPortResolution, Config,
-    DecapForwardPodAdmission, EgressFragmentVerdict, EgressReturnAdmission, EgressReturnOutcome,
-    FlowDirection, FlowKey, FlowSide, FlowStep, FlowValue, ForwardAdmission, ForwardFlowValue,
-    FrontEndpoint, FrontEndpointKey, FrontMeta, FwdPendingPin, GcParity, GeneveVniClass,
-    IngressSteer, Ipv4Fragment, LbFrontBackend, LbFrontKey, PeerNodeAdmission, PendingForwardValue,
-    PendingReverseValue, PendingStep, PortMemoValue, ReturnAuthorization, RevFlowValue,
-    SourceRangeData, SynAck, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC,
+    decode_pod_id_option, egress_fragment_verdict, egress_return_admission,
+    egress_return_early_verdict, encode_flow_key, encode_pod_id_option, encode_tcp_flow_key,
+    flow_step, flow_step_flags, forward_admission, front_flow_hash, fwd_pending_affinity_pin,
+    geneve_vni_class, ingress_steer, ipv4_fragment, ipv4_mapped_v6, ipv6_is_real_fragment,
+    is_redirected_return_mark, node_allow_key, occupant_conflicts, peer_node_admission,
+    pending_client_step, pending_return_step, promote_reverse_pair, resolve_backend_src_port,
+    return_authorization, reverse_occupant, source_admitted, source_range_prefix_len,
+    tunnel_remote_addr, unmap_ipv4, AddressRewriteChecksums, BackendPortDecision,
+    BackendPortResolution, Config, DecapForwardPodAdmission, EgressFragmentVerdict,
+    EgressReturnAdmission, FlowDirection, FlowKey, FlowSide, FlowStep, FlowValue, ForwardAdmission,
+    ForwardFlowValue, FrontEndpoint, FrontEndpointKey, FrontMeta, FwdPendingPin, GcParity,
+    GeneveVniClass, IngressSteer, Ipv4Fragment, LbFrontBackend, LbFrontKey, PeerNodeAdmission,
+    PendingForwardValue, PendingReverseValue, PendingStep, PortMemoValue, ReturnAuthorization,
+    RevFlowValue, SourceRangeData, SynAck, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC,
     EGRESS_FRAGMENT_DROP_SLOT, FLOW_TABLE_FULL_REFUSED_SLOT, FLOW_TABLE_NEW_FLOW_SLOT,
     FRONT_MISS_SLOT, FRONT_MISS_SLOTS, GENEVE_OPT_CLASS, IPPROTO_FRAGMENT, IPPROTO_TCP,
     IPPROTO_UDP, POD_ID_OPT_LEN, REDIRECTED_RETURN_MARK, TCP_FLOW_KEY_LEN, VNI_FWD, VNI_RET,
@@ -2282,12 +2282,12 @@ fn try_uplink_egress_return(ctx: &TcContext) -> Option<i32> {
     // `try_geneve_decap_return`'s final redirect re-enters this same uplink's
     // egress pipeline, so this hook sees that already-processed,
     // already-un-DNAT'd client-bound packet a SECOND time before the
-    // POD_TARGETS admission below ever runs. When front_ip == pod_ip -- a
-    // hostNetwork Service fronted by a same-node backend's own address --
-    // that second pass spuriously matches POD_TARGETS and gets misread as
-    // the pod's raw reply, then dropped. Recognize and pass it through
-    // untouched instead. Cleared rather than left stamped: nothing else in
-    // this datapath reads skb->mark today, but leaving a stale internal
+    // POD_TARGETS admission below ever runs. When front == pod address and
+    // port -- a hostNetwork Service fronted by a same-node backend's own
+    // address -- that second pass passes POD_TARGETS and builds the live
+    // flow's own Reverse key, hits it, and is re-encapsulated instead of
+    // leaving the node. Recognize and pass it through untouched. Cleared
+    // rather than left stamped: nothing else in this datapath reads skb->mark today, but leaving a stale internal
     // marker on a packet leaving the node is a needless landmine for any
     // future mark-based tc/iptables rule on this uplink.
     let mark = skb_ctx(ctx).mark;
@@ -2389,15 +2389,11 @@ fn try_uplink_egress_return_headers_v4<const L2_HLEN: usize>(ctx: &TcContext) ->
         proto,
         FlowDirection::Reverse,
     );
-    let Ok(rev_lookup) = egress_reverse_row(ctx, l4_off, &key, proto) else {
-        return Some(TC_ACT_SHOT);
-    };
-    if let EgressReturnOutcome::PassThrough = egress_return_outcome(rev_lookup.is_some()) {
-        // Not provably a beep reply (a hostNetwork backend's own address is
-        // in POD_TARGETS, so the node's own egress lands here too).
-        return Some(TC_ACT_OK);
+    let rev_lookup = egress_reverse_row(ctx, l4_off, &key, proto);
+    if let Some(verdict) = egress_return_early_verdict(&rev_lookup) {
+        return Some(verdict);
     }
-    let rev = rev_lookup?;
+    let rev = rev_lookup.ok()??;
 
     // Un-remap: restore the client's real port before this packet re-enters
     // the Geneve tunnel -- the ingress node's return-decap step rebuilds its
@@ -2539,13 +2535,11 @@ fn try_uplink_egress_return_headers_v6<const L2_HLEN: usize>(ctx: &TcContext) ->
         proto,
         FlowDirection::Reverse,
     );
-    let Ok(rev_lookup) = egress_reverse_row(ctx, l4_off, &key, proto) else {
-        return Some(TC_ACT_SHOT);
-    };
-    if let EgressReturnOutcome::PassThrough = egress_return_outcome(rev_lookup.is_some()) {
-        return Some(TC_ACT_OK);
+    let rev_lookup = egress_reverse_row(ctx, l4_off, &key, proto);
+    if let Some(verdict) = egress_return_early_verdict(&rev_lookup) {
+        return Some(verdict);
     }
-    let rev = rev_lookup?;
+    let rev = rev_lookup.ok()??;
 
     rewrite_l4_port(
         ctx,
