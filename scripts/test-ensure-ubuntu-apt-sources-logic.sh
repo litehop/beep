@@ -68,5 +68,16 @@ out=$(run "$a")
   && assert "present archive lacking universe: reported, file unchanged" ok \
   || assert "present archive lacking universe: reported, file unchanged" no
 
+# Only commented-out archive lines (one-line and deb822): apt ignores them, so
+# the restore must still run or universe packages stay unresolvable.
+a="$tmp/commented"
+mkdir -p "$a/sources.list.d"
+echo '# deb http://archive.ubuntu.com/ubuntu resolute main universe' > "$a/sources.list"
+printf '# URIs: http://azure.archive.ubuntu.com/ubuntu/\n  # Components: main universe\n' > "$a/sources.list.d/old.sources"
+out=$(run "$a")
+{ [ -f "$a/sources.list.d/ubuntu.sources" ] && grep -q 'restored missing Ubuntu apt sources' <<<"$out"; } \
+  && assert "commented-out archive lines only: treated as missing, sources restored" ok \
+  || assert "commented-out archive lines only: treated as missing, sources restored" no
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
