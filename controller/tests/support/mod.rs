@@ -34,10 +34,21 @@ const DOCUMENT: &str = r#"{"metadata":{"resourceVersion":"1"},"items":[]}"#;
 /// runtime auto-advancing an idle clock would instead jump past in-flight
 /// socket I/O and time out dials that were about to succeed.
 pub async fn advance(d: std::time::Duration) {
+    advance_paced(d, std::time::Duration::ZERO).await
+}
+
+/// `advance`, but each 100ms step also takes at least `min_real` of wall time.
+/// Yields are microseconds, so without a floor a 5s request timeout can pass
+/// in ~15ms of wall time, before a busy connection's I/O has been scheduled.
+pub async fn advance_paced(d: std::time::Duration, min_real: std::time::Duration) {
     const STEP: std::time::Duration = std::time::Duration::from_millis(100);
     for _ in 0..d.as_millis() / STEP.as_millis() {
+        let started = std::time::Instant::now();
         tokio::time::advance(STEP).await;
         for _ in 0..STEP_YIELDS {
+            tokio::task::yield_now().await;
+        }
+        while started.elapsed() < min_real {
             tokio::task::yield_now().await;
         }
     }
@@ -66,6 +77,8 @@ pub struct State {
     cutoff: AtomicUsize,
     /// The next N dials get a TCP accept and then silence.
     pub stall_dials: AtomicUsize,
+    /// Bytes of events a watch pushes after its first event.
+    pub flood: AtomicUsize,
 }
 
 /// Swallows reads and writes of a blackholed connection without closing it.
@@ -268,6 +281,14 @@ async fn handle(
     };
     if !send_flow_controlled(&mut tx, event(0)).await {
         return;
+    }
+    let mut remaining = st.flood.load(Ordering::SeqCst);
+    while remaining > 0 {
+        let chunk = event(64 * 1024);
+        remaining = remaining.saturating_sub(chunk.len());
+        if !send_flow_controlled(&mut tx, chunk).await {
+            return;
+        }
     }
     std::future::pending::<()>().await
 }
