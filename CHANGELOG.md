@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-10
+
+### Added
+
+- Flow-table new-flow counter: `FRONT_MISSES` slot 2 counts forward rows
+  promoted into `FLOW_TABLE`. The controller's flow-table log line gains
+  `new_flows=<total> (<rate>/s)`, and `scripts/sample-ebpf-memory.sh` writes
+  `flow-new-rate.csv` (`ts,new_flows_total,new_flows_per_s`).
+
+### Changed (BREAKING)
+
+- `FRONT_MISSES` grew from 2 to 3 slots. The loader recreates the mismatched
+  pin on start; the counters restart at zero.
+
 ## [0.8.0] - 2026-12-04
 
 ### Security

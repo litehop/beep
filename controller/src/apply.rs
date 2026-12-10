@@ -496,14 +496,25 @@ impl PinnedMaps {
         beep::sweep_closed_flows(&mut self.flow_table, seen)
     }
 
-    /// Promotions `FLOW_TABLE` refused since the dataplane loaded, summed over
-    /// CPUs, and the table's `max_entries`.
-    pub fn flow_table_pressure(&self) -> anyhow::Result<(u64, u32)> {
-        let per_cpu = self
-            .front_misses
-            .get(&beep_common::FLOW_TABLE_FULL_REFUSED_SLOT, 0)
-            .context("reading the FRONT_MISSES refused-promotion counter")?;
-        Ok((per_cpu.iter().sum(), self.flow_table_max))
+    /// Promotions `FLOW_TABLE` refused and forward rows it admitted (new
+    /// flows) since the dataplane loaded, each summed over CPUs, and the
+    /// table's `max_entries`.
+    pub fn flow_table_pressure(&self) -> anyhow::Result<(u64, u64, u32)> {
+        let sum = |slot: u32, what: &str| -> anyhow::Result<u64> {
+            let per_cpu = self
+                .front_misses
+                .get(&slot, 0)
+                .with_context(|| format!("reading the FRONT_MISSES {what} counter"))?;
+            Ok(per_cpu.iter().sum())
+        };
+        Ok((
+            sum(
+                beep_common::FLOW_TABLE_FULL_REFUSED_SLOT,
+                "refused-promotion",
+            )?,
+            sum(beep_common::FLOW_TABLE_NEW_FLOW_SLOT, "new-flow")?,
+            self.flow_table_max,
+        ))
     }
 
     /// Whether a swapped front's `g-1` grace has run out, so a reconcile pass

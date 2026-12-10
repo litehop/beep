@@ -1755,8 +1755,12 @@ pub const FRONT_MISS_SLOT: u32 = 0;
 /// `FRONT_MISSES` slot counting promotions `FLOW_TABLE` refused because it was
 /// full (`flow_table_full_refused`).
 pub const FLOW_TABLE_FULL_REFUSED_SLOT: u32 = 1;
+/// `FRONT_MISSES` slot counting forward rows promoted into `FLOW_TABLE`: one
+/// per new flow (the table never overwrites, and a promotion happens only when
+/// no row exists).
+pub const FLOW_TABLE_NEW_FLOW_SLOT: u32 = 2;
 /// `FRONT_MISSES` `max_entries`.
-pub const FRONT_MISS_SLOTS: u32 = 2;
+pub const FRONT_MISS_SLOTS: u32 = 3;
 
 /// Moves a confirmed `Reverse` row, and the `PortMemo` row of a remapped flow,
 /// into the non-evicting `FLOW_TABLE`: both land or neither does. The memo is
@@ -1789,6 +1793,16 @@ pub fn promote_reverse_pair(
 /// least 90 % of `max_entries`.
 pub fn table_pressure_warn(refused_total: u64, refused_before: u64, rows: usize, max: u32) -> bool {
     refused_total > refused_before || (rows as u64) * 10 >= u64::from(max) * 9
+}
+
+/// New flows per second between two samples of the cumulative new-flow
+/// counter. A counter that went backwards (dataplane reloaded) or a zero
+/// interval yields 0 rather than a bogus spike.
+pub fn new_flows_per_sec(total: u64, before: u64, elapsed_secs: f64) -> f64 {
+    if total < before || elapsed_secs <= 0.0 {
+        return 0.0;
+    }
+    (total - before) as f64 / elapsed_secs
 }
 
 #[cfg(test)]
@@ -4698,5 +4712,16 @@ mod tests {
         assert!(table_pressure_warn(0, 0, 14746, 16384), "90% occupancy");
         assert!(!table_pressure_warn(5, 5, 14745, 16384));
         assert!(!table_pressure_warn(0, 0, 0, 16384));
+    }
+
+    #[test]
+    fn new_flow_rate_ignores_a_reloaded_counter_so_operators_see_no_phantom_spike() {
+        assert_eq!(new_flows_per_sec(160, 100, 30.0), 2.0);
+        assert_eq!(
+            new_flows_per_sec(5, 100, 30.0),
+            0.0,
+            "counter reset by a dataplane reload"
+        );
+        assert_eq!(new_flows_per_sec(10, 0, 0.0), 0.0, "zero interval");
     }
 }

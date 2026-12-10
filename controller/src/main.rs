@@ -524,26 +524,47 @@ fn sweep_bucket(unix_secs: u64, interval_secs: u64) -> u64 {
 fn log_flow_table_pressure(
     maps: &Mutex<PinnedMaps>,
     scanned: usize,
-    refused_before: &mut u64,
+    before: &mut FlowTableMark,
     always: bool,
 ) {
     let pressure = maps.lock().unwrap().flow_table_pressure();
-    let (refused, max) = match pressure {
+    let (refused, new_flows, max) = match pressure {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("controller: WARN reading the flow-table refusal counter failed: {e:#}");
+            eprintln!("controller: WARN reading the flow-table counters failed: {e:#}");
             return;
         }
     };
-    let warn = beep_common::table_pressure_warn(refused, *refused_before, scanned, max);
+    let warn = beep_common::table_pressure_warn(refused, before.refused, scanned, max);
     if warn || always {
-        eprintln!(
-            "controller: {}flow table: refused={refused} (+{}) occupancy={scanned}/{max}",
-            if warn { "WARN " } else { "" },
-            refused.saturating_sub(*refused_before),
+        let rate = beep_common::new_flows_per_sec(
+            new_flows,
+            before.new_flows,
+            before.at.elapsed().as_secs_f64(),
         );
+        eprintln!(
+            "controller: {}flow table: refused={refused} (+{}) new_flows={new_flows} \
+             ({rate:.2}/s) occupancy={scanned}/{max}",
+            if warn { "WARN " } else { "" },
+            refused.saturating_sub(before.refused),
+        );
+        *before = FlowTableMark {
+            refused,
+            new_flows,
+            at: Instant::now(),
+        };
+    } else {
+        before.refused = refused;
     }
-    *refused_before = refused;
+}
+
+/// The counters and time of the last `log_flow_table_pressure` line. The
+/// new-flow baseline moves only when a line is logged, so its rate always
+/// spans the interval between two printed lines.
+struct FlowTableMark {
+    refused: u64,
+    new_flows: u64,
+    at: Instant,
 }
 
 /// Idle-GC of `FLOW_TABLE`: per protocol class, every interval delete the rows
@@ -573,7 +594,11 @@ async fn run_idle_sweep_loop(
     let closed_secs = CLOSED_TCP_TIMEOUT.as_secs().max(1);
     let mut closed_bucket = sweep_bucket(start, closed_secs);
     let mut closed_seen = HashSet::new();
-    let mut refused_before = 0;
+    let mut flow_mark = FlowTableMark {
+        refused: 0,
+        new_flows: 0,
+        at: Instant::now(),
+    };
     loop {
         let next = classes
             .iter()
@@ -615,7 +640,7 @@ async fn run_idle_sweep_loop(
                          {deleted}, took {:?}",
                         started.elapsed()
                     );
-                    log_flow_table_pressure(&maps, scanned, &mut refused_before, true);
+                    log_flow_table_pressure(&maps, scanned, &mut flow_mark, true);
                 }
                 Err(e) => eprintln!("controller: WARN {name} idle sweep failed: {e:#}"),
             }
@@ -633,7 +658,7 @@ async fn run_idle_sweep_loop(
                             started.elapsed()
                         );
                     }
-                    log_flow_table_pressure(&maps, scanned, &mut refused_before, false);
+                    log_flow_table_pressure(&maps, scanned, &mut flow_mark, false);
                 }
                 Err(e) => eprintln!("controller: WARN closed-row sweep failed: {e:#}"),
             }
