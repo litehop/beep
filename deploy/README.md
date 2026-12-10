@@ -489,17 +489,18 @@ underlay or on path MTU discovery to compensate.
 does not set an MTU on `geneve0` and does not clamp TCP MSS, so the pod MTU,
 which your CNI owns, is the only size limit on tunnelled packets.
 
-Overhead = inner Ethernet (14) + outer IP (20 for v4, 40 for v6) + UDP (8) +
-Geneve header (8) + beep's pod-id option (24): **74 B on a v4 underlay, 94 B on
-a v6 underlay** (`geneve_overhead` in `common/src/lib.rs`). A dual-stack
-cluster whose underlay can carry v6 between nodes needs the 94 B budget.
+Overhead = outer IP (20 for v4, 40 for v6) + UDP (8) + Geneve header (8) +
+beep's pod-id option (24): **60 B on a v4 underlay, 80 B on a v6 underlay**
+(`geneve_overhead` in `common/src/lib.rs`). `geneve0` is an L3 device
+(`innerprotoinherit`), so there is no inner Ethernet header. A dual-stack
+cluster whose underlay can carry v6 between nodes needs the 80 B budget.
 
 | Underlay MTU | Max pod MTU, v4 underlay | Max pod MTU, v6 underlay |
 |--------------|--------------------------|--------------------------|
-| 1500         | 1426                     | 1406                     |
-| 1460 (GCP)   | 1386                     | 1366                     |
-| 1280 (Tailscale `tailscale0`) | 1206    | 1186                     |
-| 9000 (jumbo) | 8926                     | 8906                     |
+| 1500         | 1440                     | 1420                     |
+| 1460 (GCP)   | 1400                     | 1380                     |
+| 1280 (Tailscale `tailscale0`) | 1220    | 1200                     |
+| 9000 (jumbo) | 8940                     | 8920                     |
 
 **What happens if the pod MTU is larger.** Full-size pod packets then exceed
 the underlay MTU once encapsulated. beep sets no DF bit on the outer packet and
@@ -515,7 +516,7 @@ working, which is easy to misread as an application bug. It also affects UDP
 (including QUIC), where an MSS clamp would not help. Verify your underlay
 rather than relying on it. Measured on a 1280-byte `tailscale0`: pod MTU 1500
 fragmented the outer packets in both directions and reassembled without
-failures or stalls; pod MTU 1206 produced no fragments.
+failures or stalls.
 
 **Replies must also fit the client path.** beep cannot translate IP fragments,
 so a pod reply larger than the path MTU (for example a large UDP DNS answer)

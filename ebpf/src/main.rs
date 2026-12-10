@@ -101,7 +101,6 @@ use beep_common::{
 const GENEVE_OPT_TYPE_FRONT_ECHO: u8 = 0x02;
 
 const ETH_HLEN: usize = 14;
-const NO_L3_ETHERTYPE: u16 = 0;
 const ETH_P_IPV4: u16 = 0x0800u16.to_be();
 const ETH_P_IPV6: u16 = 0x86ddu16.to_be();
 /// `enum pkt_type` value from `uapi/linux/if_packet.h` -- not exposed as a
@@ -110,32 +109,31 @@ const ETH_P_IPV6: u16 = 0x86ddu16.to_be();
 const PACKET_HOST: u32 = 0;
 
 // IPv4-header-relative offsets (no options: IHL must be 5, checked before use).
-const IP_VER_IHL: usize = ETH_HLEN;
-const IP_FRAG: usize = ETH_HLEN + 6;
-const IP_PROTO: usize = ETH_HLEN + 9;
-const IP_CSUM: usize = ETH_HLEN + 10;
-const IP_SRC: usize = ETH_HLEN + 12;
-const IP_DST: usize = ETH_HLEN + 16;
+// `geneve0` is an L3 device, so the decap hooks see the IP header at offset 0.
+const IP_VER_IHL: usize = 0;
+const IP_FRAG: usize = 6;
+const IP_PROTO: usize = 9;
+const IP_CSUM: usize = 10;
+const IP_SRC: usize = 12;
+const IP_DST: usize = 16;
 const IP_HLEN: usize = 20;
-const L4_OFF: usize = ETH_HLEN + IP_HLEN;
+const L4_OFF: usize = IP_HLEN;
 // TCP and UDP share the same first 4 bytes: src_port(2), dst_port(2).
 const L4_SPORT: usize = L4_OFF;
 const L4_DPORT: usize = L4_OFF + 2;
 const TCP_CSUM: usize = L4_OFF + 16;
 const UDP_CSUM: usize = L4_OFF + 6;
 
-// IPv6-header-relative offsets, for the `geneve0`-attached functions below
-// that always parse a fixed `ETH_HLEN` (see each one's own doc comment on
-// why `geneve0`'s inner frame is always Ethernet-framed regardless of the
-// uplink). No extension headers: Next Header must name TCP/UDP directly,
+// IPv6-header-relative offsets, for the `geneve0`-attached functions below.
+// No extension headers: Next Header must name TCP/UDP directly,
 // checked before use -- the same "no options" simplicity the v4 IHL==5
 // check above applies. IPv6 has no header checksum field at all (module
 // doc), so there is no `IP6_CSUM` analog of `IP_CSUM`.
 const IP6_HLEN: usize = 40;
-const IP6_NEXT_HDR: usize = ETH_HLEN + 6;
-const IP6_SRC: usize = ETH_HLEN + 8;
-const IP6_DST: usize = ETH_HLEN + 24;
-const L4_OFF_V6: usize = ETH_HLEN + IP6_HLEN;
+const IP6_NEXT_HDR: usize = 6;
+const IP6_SRC: usize = 8;
+const IP6_DST: usize = 24;
+const L4_OFF_V6: usize = IP6_HLEN;
 const L4_SPORT_V6: usize = L4_OFF_V6;
 const L4_DPORT_V6: usize = L4_OFF_V6 + 2;
 const TCP_CSUM_V6: usize = L4_OFF_V6 + 16;
@@ -806,9 +804,8 @@ fn skb_ctx(ctx: &TcContext) -> &__sk_buff {
 
 /// Host-specific runtime config the loader fills in after attach (an
 /// ifindex isn't known until then). Single entry, `Config` (`beep_common`).
-/// `geneve_ingress`'s parsing keeps using the compile-time `ETH_HLEN`
-/// unconditionally -- `geneve0` is always a real (Ethernet-framed) netdev
-/// regardless of what the uplink is.
+/// `geneve_ingress` parses from offset 0 unconditionally -- `geneve0` is an
+/// L3 device regardless of what the uplink is.
 #[map]
 static CONFIG: Array<Config> = Array::with_max_entries(1, 0);
 
@@ -988,31 +985,16 @@ fn tunnel_remote(tkey: &bpf_tunnel_key, used_ipv6: bool) -> [u8; 16] {
 }
 
 /// Stamps Geneve metadata (remote, VNI, option bytes) on the skb and redirects
-/// it to `geneve0`; the verdict to return. `l3_ethertype` is non-zero for an
-/// L3-only (WireGuard) uplink, which never gave this skb a MAC header, but
-/// geneve0 is always Ethernet-type: dev_queue_xmit's redirect path drops
-/// any skb with mac_len==0 targeting an Ethernet device (confirmed via a
-/// live kfree_skb trace, __bpf_redirect, reason NOT_SPECIFIED).
-/// bpf_skb_change_head resets both mac_header and mac_len, satisfying
-/// that contract; the zeroed 14 bytes it inserts become the Geneve
-/// inner frame's L2 header, which decap's hard-coded ETH_HLEN skip
-/// already expects (see try_geneve_decap_forward/_return). The inserted
-/// bytes are otherwise zero, so the EtherType field must be stamped
-/// explicitly -- decap's own EtherType check (unconditional, since
-/// geneve0's inner frame is always "real" Ethernet from its point of
-/// view) would otherwise silently no-op on a live-captured all-zero
-/// EtherType (confirmed via a raw packet capture on the peer's wg0).
+/// it to `geneve0`; the verdict to return. `geneve0` is an L3 device
+/// (`innerprotoinherit`: no inner Ethernet header, Geneve protocol type =
+/// `skb->protocol`), so `bpf_redirect` itself strips an Ethernet uplink's MAC
+/// header (`__bpf_redirect_no_mac`) and an L3-only uplink (WireGuard) has none
+/// to strip; no header is synthesized.
 ///
 /// `opt`'s length is const so the option helper's size argument stays a
-/// compile-time constant for the verifier. Helper-call order matters:
-/// `change_head` invalidates packet pointers, so nothing reads the packet
-/// after it except the const-offset `ctx.store`.
-///
-/// `l3_ethertype` is a `NO_L3_ETHERTYPE` sentinel, not an `Option`: the
-/// `Option<u16>` parameter cost ~1.2 KB across the inlined sites. The
-/// `Option<i32>` return (always `Some`) is kept because the verifier rejects
-/// the plain `i32` shape ("R8 pointer arithmetic with <<= operator
-/// prohibited").
+/// compile-time constant for the verifier. The `Option<i32>` return (always
+/// `Some`) is kept because the verifier rejects the plain `i32` shape ("R8
+/// pointer arithmetic with <<= operator prohibited").
 #[inline(always)]
 fn redirect_to_geneve<const N: usize>(
     ctx: &TcContext,
@@ -1020,7 +1002,6 @@ fn redirect_to_geneve<const N: usize>(
     remote: &[u8; 16],
     vni: u32,
     mut opt: [u8; N],
-    l3_ethertype: u16,
 ) -> Option<i32> {
     let mut tkey = zeroed_tunnel_key();
     let tkey_flags = set_tunnel_remote(&mut tkey, remote);
@@ -1051,21 +1032,6 @@ fn redirect_to_geneve<const N: usize>(
     } != 0
     {
         return Some(TC_ACT_SHOT);
-    }
-
-    if l3_ethertype != NO_L3_ETHERTYPE {
-        let ethertype = l3_ethertype;
-        // SAFETY: `ctx.as_ptr()` is the live skb; no argument is a pointer.
-        if unsafe { bpf_skb_change_head(ctx.as_ptr().cast(), ETH_HLEN as u32, 0) } != 0 {
-            return Some(TC_ACT_SHOT);
-        }
-        // `ethertype` is a stack local, not a const reference: referencing
-        // the const promotes it into a shared `.rodata` allocation, which
-        // bpftool's map-discovery walk (and the CI memory-smoke gate) counts
-        // as a 9th "map".
-        if ctx.store(12, &ethertype, 0).is_err() {
-            return Some(TC_ACT_SHOT);
-        }
     }
 
     // SAFETY: no pointer arguments.
@@ -1126,7 +1092,7 @@ fn try_uplink_ingress(ctx: &TcContext) -> Option<i32> {
         } else {
             TC_ACT_OK
         }),
-        Some(flow) => uplink_ingress_encap(ctx, ingress_ifindex, flow, l2_hlen == 0),
+        Some(flow) => uplink_ingress_encap(ctx, ingress_ifindex, flow),
         None => Some(TC_ACT_OK),
     }
 }
@@ -1137,7 +1103,6 @@ struct IngressFlow {
     front: LbFrontKey,
     client_ip: [u8; 16],
     client_port: u16,
-    ethertype: u16,
     tcp_flags: u8,
     /// TCP acknowledgement number, host order; 0 for UDP.
     tcp_ack: u32,
@@ -1146,16 +1111,9 @@ struct IngressFlow {
     first_fragment: bool,
 }
 
-/// Steers `flow` to a backend and Geneve-encapsulates toward it. `l3_only`
-/// uplinks (no MAC header) get a synthesized one stamped with
-/// `flow.ethertype`.
+/// Steers `flow` to a backend and Geneve-encapsulates toward it.
 #[inline(always)]
-fn uplink_ingress_encap(
-    ctx: &TcContext,
-    ingress_ifindex: u32,
-    flow: IngressFlow,
-    l3_only: bool,
-) -> Option<i32> {
+fn uplink_ingress_encap(ctx: &TcContext, ingress_ifindex: u32, flow: IngressFlow) -> Option<i32> {
     let key = flow.front;
     let flow_key = encode_tcp_flow_key(
         flow.client_ip,
@@ -1194,11 +1152,6 @@ fn uplink_ingress_encap(
         &backend.backend_node_ip,
         VNI_FWD,
         encode_pod_id_option(&backend.pod_ip, target_port),
-        if l3_only {
-            flow.ethertype
-        } else {
-            NO_L3_ETHERTYPE
-        },
     )
 }
 
@@ -1280,7 +1233,6 @@ fn try_uplink_ingress_headers_v4<const L2_HLEN: usize>(ctx: &TcContext) -> Optio
         },
         client_ip: ipv4_mapped_v6(src_ip),
         client_port: src_port,
-        ethertype: ETH_P_IPV4,
         tcp_flags,
         tcp_ack,
         first_fragment: frag == Ipv4Fragment::First,
@@ -1338,7 +1290,6 @@ fn try_uplink_ingress_headers_v6<const L2_HLEN: usize>(ctx: &TcContext) -> Optio
         },
         client_ip: client_ip_v6,
         client_port: src_port,
-        ethertype: ETH_P_IPV6,
         tcp_flags,
         tcp_ack,
         first_fragment: false,
@@ -1570,9 +1521,9 @@ fn try_geneve_decap_forward(
         return Some(TC_ACT_SHOT);
     }
 
-    match ctx.load::<u16>(12).ok()? {
-        ETH_P_IPV4 => try_geneve_decap_forward_v4(ctx, tkey, used_ipv6, pod_ip_v6, target_port),
-        ETH_P_IPV6 => try_geneve_decap_forward_v6(ctx, tkey, used_ipv6, pod_ip_v6, target_port),
+    match ctx.load::<u8>(0).ok()? >> 4 {
+        4 => try_geneve_decap_forward_v4(ctx, tkey, used_ipv6, pod_ip_v6, target_port),
+        6 => try_geneve_decap_forward_v6(ctx, tkey, used_ipv6, pod_ip_v6, target_port),
         _ => Some(TC_ACT_OK),
     }
 }
@@ -1755,17 +1706,10 @@ fn try_geneve_decap_forward_v4(
         proto,
     )?;
 
-    // A decap'd skb inherits the tunneled inner Ethernet header UNCHANGED
-    // from the encapsulating end (`bpf_skb_set_tunnel_key`/`_opt` stamp
-    // metadata alongside the packet, they never touch its data), so its dst
-    // MAC is still whatever real NIC address received it there -- never
-    // this node's `geneve0`. `ip_rcv_core()` silently drops any inbound skb
-    // classified `PACKET_OTHERHOST` before routing/delivery ever runs
-    // (confirmed on a live kernel via the `kfree_skb` tracepoint:
-    // `location=ip_rcv_core+.. reason: OTHERHOST`); `bpf_skb_change_type`
-    // is the kernel's own escape hatch for exactly this class of
-    // encap/decap mismatch, forcing local-delivery eligibility so routing
-    // keys off the (correct, just-rewritten) IP destination instead.
+    // `ip_rcv_core()` silently drops any inbound skb classified
+    // `PACKET_OTHERHOST` before routing/delivery ever runs; forcing
+    // `PACKET_HOST` makes routing key off the (just-rewritten) IP
+    // destination instead.
     if ctx.change_type(PACKET_HOST).is_err() {
         return Some(TC_ACT_SHOT);
     }
@@ -1946,32 +1890,37 @@ fn try_geneve_decap_return(ctx: &TcContext, tkey: &bpf_tunnel_key, used_ipv6: bo
     let front_ip_v6: [u8; 16] = opt[4..20].try_into().ok()?;
     let front_port = u16::from_ne_bytes(opt[20..22].try_into().ok()?);
 
-    match ctx.load::<u16>(12).ok()? {
-        ETH_P_IPV4 => try_geneve_decap_return_v4(ctx, front_ip_v6, front_port),
-        ETH_P_IPV6 => try_geneve_decap_return_v6(ctx, front_ip_v6, front_port),
+    match ctx.load::<u8>(0).ok()? >> 4 {
+        4 => try_geneve_decap_return_v4(ctx, front_ip_v6, front_port),
+        6 => try_geneve_decap_return_v6(ctx, front_ip_v6, front_port),
         _ => Some(TC_ACT_OK),
     }
 }
 
 /// Shared tail of `try_geneve_decap_return_v4`/`_v6`'s final client-bound
-/// redirect. The packet just arrived off `geneve0`'s L3-only tunnel decap,
-/// which leaves an all-zero synthetic L2 header in place -- fine for
-/// carrying straight back onto another L3-only uplink (a tunnel device has
-/// no L2 to check), but a real Ethernet uplink's peer runs `eth_type_trans`
-/// on receipt and classifies that all-zero destination MAC
-/// `PACKET_OTHERHOST`, dropping it before IP delivery. `UPLINK_CONFIG`
-/// already carries the signal needed to tell the two apart -- `l2_hlen`,
-/// the same field `try_uplink_ingress`'s parsing branch above keys on --
-/// so an Ethernet egress (`l2_hlen == ETH_HLEN`) resolves L2 via
-/// `bpf_redirect_neigh` (FIB + neighbor lookup, done by the kernel) instead
-/// of the plain `bpf_redirect` a tunnel egress still uses unchanged.
-/// Chosen over a manual `bpf_fib_lookup` + `bpf_skb_store_bytes` header
-/// write: it's a straight swap for the existing `bpf_redirect` call, with
-/// no new map lookups or hand-built header bytes on this side.
+/// redirect. The packet just arrived off `geneve0`'s L3 tunnel decap and
+/// carries no MAC header -- fine for carrying straight back onto an L3-only
+/// uplink (a tunnel device has no L2 to check), but a real Ethernet uplink
+/// needs one built. `UPLINK_CONFIG` already carries the signal needed to
+/// tell the two apart -- `l2_hlen`, the same field `try_uplink_ingress`'s
+/// parsing branch above keys on -- so an Ethernet egress (`l2_hlen ==
+/// ETH_HLEN`) resolves L2 via `bpf_redirect_neigh` (FIB + neighbor lookup,
+/// done by the kernel) instead of the plain `bpf_redirect` a tunnel egress
+/// still uses unchanged.
+///
+/// `bpf_redirect_neigh` drops an skb with no MAC header
+/// (`__bpf_redirect_neigh`: `mac_header >= network_header`) and overwrites the
+/// destination MAC itself, so a zeroed 14-byte placeholder from
+/// `bpf_skb_change_head` (which also resets `mac_header`) is enough. Nothing
+/// reads the packet after it; its pointers are invalidated.
 #[inline(always)]
-fn redirect_client_bound(ingress_ifindex: u32) -> Option<i32> {
+fn redirect_client_bound(ctx: &TcContext, ingress_ifindex: u32) -> Option<i32> {
     let l2_hlen = uplink_config_get(ingress_ifindex)?.l2_hlen as usize;
     let redirect = if l2_hlen == ETH_HLEN {
+        // SAFETY: `ctx.as_ptr()` is the live skb; no argument is a pointer.
+        if unsafe { bpf_skb_change_head(ctx.as_ptr().cast(), ETH_HLEN as u32, 0) } != 0 {
+            return Some(TC_ACT_SHOT);
+        }
         // SAFETY: a null `params` with `plen` 0 is the helper's documented
         // "resolve the neighbour from the route" form.
         unsafe { bpf_redirect_neigh(ingress_ifindex, core::ptr::null_mut(), 0, 0) }
@@ -2120,7 +2069,7 @@ fn try_geneve_decap_return_v4(
     // its own tunnel decap), so a fresh read would resolve to `geneve0`
     // itself, not the client's uplink. See `redirect_client_bound`'s doc
     // comment for why this isn't a plain `bpf_redirect` call.
-    redirect_client_bound(ingress_ifindex)
+    redirect_client_bound(ctx, ingress_ifindex)
 }
 
 /// IPv6 sibling of `try_geneve_decap_return_v4`.
@@ -2172,7 +2121,7 @@ fn try_geneve_decap_return_v6(
 
     // See try_geneve_decap_return_v4's matching comment.
     ctx.set_mark(REDIRECTED_RETURN_MARK);
-    redirect_client_bound(ingress_ifindex)
+    redirect_client_bound(ctx, ingress_ifindex)
 }
 
 /// Refreshes or marks closed the reverse row a pod->client packet just
@@ -2417,18 +2366,7 @@ fn try_uplink_egress_return_headers_v4<const L2_HLEN: usize>(ctx: &TcContext) ->
     opt[4..20].copy_from_slice(&rev.front_ip);
     opt[20..22].copy_from_slice(&rev.front_port.to_ne_bytes());
 
-    redirect_to_geneve(
-        ctx,
-        geneve_ifindex,
-        &rev.ingress_node_ip,
-        VNI_RET,
-        opt,
-        if L2_HLEN == 0 {
-            ETH_P_IPV4
-        } else {
-            NO_L3_ETHERTYPE
-        },
-    )
+    redirect_to_geneve(ctx, geneve_ifindex, &rev.ingress_node_ip, VNI_RET, opt)
 }
 
 /// Verdict for a TCP/UDP fragment leaving the uplink, called with a v4
@@ -2559,18 +2497,7 @@ fn try_uplink_egress_return_headers_v6<const L2_HLEN: usize>(ctx: &TcContext) ->
     opt[4..20].copy_from_slice(&rev.front_ip);
     opt[20..22].copy_from_slice(&rev.front_port.to_ne_bytes());
 
-    redirect_to_geneve(
-        ctx,
-        geneve_ifindex,
-        &rev.ingress_node_ip,
-        VNI_RET,
-        opt,
-        if L2_HLEN == 0 {
-            ETH_P_IPV6
-        } else {
-            NO_L3_ETHERTYPE
-        },
-    )
+    redirect_to_geneve(ctx, geneve_ifindex, &rev.ingress_node_ip, VNI_RET, opt)
 }
 
 /// Rewrites one address:port pair in place (dst for forward DNAT, src for
@@ -2682,7 +2609,7 @@ fn rewrite_ipv6_port(
 /// `L4_OFF` const: `try_uplink_egress_return`'s call site resolves it at
 /// runtime from `UplinkConfig::l2_hlen` (an L3-only WireGuard uplink has no
 /// 14-byte Ethernet header to add), while `try_geneve_decap_forward`'s
-/// (always on `geneve0`, always Ethernet-framed) passes the compile-time
+/// (always on `geneve0`, always L3) passes the compile-time
 /// `L4_OFF`.
 #[inline(always)]
 fn rewrite_l4_port(

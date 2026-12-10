@@ -166,7 +166,7 @@ echo "CLUSTER-UP: PASS ($VM_A=$IP_A/$NODE_A_K8S ingress, $VM_B=$IP_B/$NODE_B_K8S
 echo "==> [2/11] creating geneve0 on both nodes (external mode -- beep sets the tunnel key itself)"
 for vm in "$VM_A" "$VM_B"; do
   limactl shell "$vm" -- sudo bash -c '
-    ip link show geneve0 >/dev/null 2>&1 || ip link add geneve0 type geneve external
+    ip link show geneve0 >/dev/null 2>&1 || ip link add geneve0 type geneve external innerprotoinherit
     ip link set geneve0 up
     # Same rp_filter workaround every other smoke harness applies
     # (smoke-remote.sh/smoke-wg-2node-remote.sh/smoke-eth-ingress-2node-remote.sh):

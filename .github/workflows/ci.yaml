@@ -693,7 +693,7 @@ jobs:
           # rp_filter=2) to every new netdev; only the persisted drop-in
           # keeps the value across device re-creation.
           sudo ip link del "$GENEVE"
-          sudo ip link add "$GENEVE" type geneve external
+          sudo ip link add "$GENEVE" type geneve external innerprotoinherit
           sudo ip link set "$GENEVE" up
           sudo udevadm settle
           sudo /usr/lib/systemd/systemd-sysctl --prefix="/net/ipv4/conf/$GENEVE"

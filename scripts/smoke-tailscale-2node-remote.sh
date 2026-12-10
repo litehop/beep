@@ -222,7 +222,7 @@ headscale_approve_routes() {
 }
 
 setup_geneve() {
-  ip link show "$GENEVE_IFACE" >/dev/null 2>&1 || ip link add "$GENEVE_IFACE" type geneve external
+  ip link show "$GENEVE_IFACE" >/dev/null 2>&1 || ip link add "$GENEVE_IFACE" type geneve external innerprotoinherit
   ip link set "$GENEVE_IFACE" up
 }
 

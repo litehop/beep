@@ -154,7 +154,7 @@ echo "CLUSTER-UP: PASS (v6-only; $NODE_A_K8S InternalIP=$ULA_A, $NODE_B_K8S Inte
 echo "==> [2/12] creating geneve0 on both nodes (external mode -- beep sets the tunnel key itself)"
 for vm in "$VM_A" "$VM_B"; do
   limactl shell "$vm" -- sudo bash -c '
-    ip link show geneve0 >/dev/null 2>&1 || ip link add geneve0 type geneve external
+    ip link show geneve0 >/dev/null 2>&1 || ip link add geneve0 type geneve external innerprotoinherit
     ip link set geneve0 up
     if [ ! -f /tmp/beep-k3s-controller-v6only-rpfilter-all.saved ]; then
       sysctl -n net.ipv4.conf.all.rp_filter > /tmp/beep-k3s-controller-v6only-rpfilter-all.saved

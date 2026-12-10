@@ -114,7 +114,7 @@ echo "CLUSTER-UP: PASS ($VM_A=$IP_A ingress, $VM_B=$IP_B backend, client=$VM_CLI
 echo "==> [2/7] creating geneve0 on both nodes (external mode -- beep sets the tunnel key itself)"
 for vm in "$VM_A" "$VM_B"; do
   limactl shell "$vm" -- sudo bash -c '
-    ip link show geneve0 >/dev/null 2>&1 || ip link add geneve0 type geneve external
+    ip link show geneve0 >/dev/null 2>&1 || ip link add geneve0 type geneve external innerprotoinherit
     ip link set geneve0 up
     # Same rp_filter workaround as scripts/smoke-k3s-controller.sh: geneve0
     # carries no IP, so fib_validate_source never grants its loose-mode (2)
