@@ -1,45 +1,46 @@
 # Dashboard
 
-**Updated 2026-12-10 17:50 JST.** Session closed. Main @ `e3ac484`. **v0.9.0 released** (`8d4c297`, `beep-lb:v0.9.0@sha256:c68a066a…5d0c`; sent to u7s). 0 workers · loops stopped. Resume: paste `ai/prompts/mayor-bootstrap.md`, re-arm loops. **Stance** `bd recall project-stance-2026-10-13`.
+**Updated 2026-12-11 02:14 JST.** Session closed. Main @ `e85d565` (0.11.0 unreleased; v0.9.0 is the latest release). 0 workers · loops stopped. Resume: paste `ai/prompts/mayor-bootstrap.md`, re-arm loops. **Stance** `bd recall project-stance-2026-10-13`.
 
 ## 🙋 Needs the operator
-- **`8uk1` Tailscale docs decision:** document `--netfilter-mode=nodivert` + an operator ACCEPT (geneve0, 100.64/10 → pod CIDR) ahead of the ts-input jump as the supported setup? It passes and survives tailscaled restarts. The bare rule doesn't survive a restart; `=off` loses the anti-spoof DROP. Proposed: one docs PR with the `o515` fix.
+- **`17q5` security audit was stopped by model safeguards ([cyber]); no output.** Choose: a narrow defensive static review, or the Cyber Verification Program first. The repo is public with no SECURITY.md, so results must not go into a PR or beads (`bd recall security-audit-public-repo-safeguards-2026-12-11`).
+- aya upstream (the operator's own action): offer to implement aya#221 and aya#432; open tickets for kptr/BTF type tags and for bpf-linker dropping kfunc args.
 
-## ▶ Open
-- #420 `vhew` Tailscale rig: LGTM, **auto-merge enabled** (queues itself once CI is green). Check it merged.
-- `o515` (P2): README:513-515 "decap drops fragments … stalls silently" is WRONG (also in v0.9.0's README). Kernel reassembles the outer before geneve0, so an oversized pod MTU costs fragmentation, not a stall. Confirmed by the #420 review.
-- `tkqj` (P2): same-node tailnet client flaky 1/3; capture per-rule counters + pcaps on the failing run.
-- CI: `l214` (P2, apt-sources grep matches comments), `cpwc` (P3, sibling apt step retries + kernel-smoke job timeout).
-- u7s: bundling beep v0.9.0 for `903.7` run 2 (u7s `mayor-fpvxx`); its PR #2604 lands independently.
+## ▶ Pick up next session
+- **#439** `tlgt` code-quality audit: needs-changes. Recalibrate the severities per review 6284478687 (1.2/2.1/2.2/5.1 → LOW), then merge. Corrections are recorded on `tlgt`/`dv0p`/`s3ig`.
+- **#440** `1gcs` perf audit: not yet reviewed. ELF 127.5/131 KB (3.5 KB left) and stack 480/512 B are the tight limits.
+- **`dv0p` (P1):** README.md:89-96 creates an L2 geneve0, and the standalone loader never checks its mode, so traffic drops silently. A regression from #435, unreleased.
+- **`cveq`:** pull_data + load_direct in the geneve_ingress decap (prototype −11.9 KB ELF, −12% ns per packet, v4 only). Do it before the next feature hits the ELF ceiling.
+- Then `8qfr` (backend forward path, 6 → 3 lookups), `s3ig`, `nbcc` (smoke asserts the echo type, plus L3 offset host tests), `3sct`, `7lgg`, `datl`, `y1iz` (a smoke flake seen once).
+- Cut a release (0.11.0: L3 Geneve + 12 B v4 options, wire break) once `dv0p` lands. That is the operator's tag.
 
-## ⏭ Next
-- `nxzt` (P4): rename FRONT_MISSES at the next layout break. `rx0l`: real-flannel fragment control. Blocked externally: `oxzr`, `903`. Seven v1.x beads deferred, including `4gp` (IPVS redesign).
+## ⏭ Deferred
+- Until lazer needs it (2027-03): `0hsf`, `dtpj`, `4ykl`. `n0zk` (pre-queue kernel matrix): add a workflow_dispatch the first time the queue ejects a PR for a kernel-specific reason. `tkqj` open (not reproduced). `nxzt` (P4; says 3 counters, there are now 4). Blocked externally: `oxzr`, `903`, `903.7`. `88n36` is waiting on the operator.
 
 ## ✅ Merged / decided this session
-- **v0.9.0 released** 2026-12-10 (operator tag): #413 new-flow counter · #415 scoped egress fragment drop (fails open; CONFIG 16→96 B) · #416 evidence collector · #419 mark **0x3000** + SELF-BACKEND smoke · #418 1280 MTU docs.
-- CI: #417 + #421 fix the kernel-smoke flake (some Ubuntu 26.04 runners have no Ubuntu apt sources). #409 deterministic flood-vs-Lease test. #410 smoke harness. #411 tick survives failed cleanup. #412 triager reads notes. #414 stale finding removed.
-- Decided: `xfa.27` = (a)+scoped(d); `903.7` uplinks = ens4 + wg0, release v0.9.0; `xfa.20` not doing; `xfa.22` noise; `xfa.5` perf half dropped; `eix`/`.10`/`.12` closed. Audit `fbpm`: wg0 is not a faithful Tailscale stand-in.
+- #420–#438: Tailscale rig + docs · CI speed cluster (queue-only smokes, docs-only skip, cache-warm main, 10 min jobs) · smoke fixture 119 → 60 s · flannel fragment leg · **L3 Geneve** (#435, 60/80 B) · **12 B v4 options** (#437, 48/68 B) · rig exit codes (#438). All green on 6.6/6.12/latest.
+- Decided: nodivert + ACCEPT (`8uk1`) · no 25 min timeouts · `5tw7`/`5oru` CI shape · floor 6.10+ for QUIC-LB, then deferred, going upstream via aya · L3 Geneve go · `0byn` rejected (no MTU gain) · `szr` closed (stale). Rules saved: compatibility is never a cost; ADRs are superseded, not rewritten.
 
 ## Cron loops
 <!-- BEGIN AUTO: cron-loops -->
-15m mayor tick (`scripts/mayor-tick.sh`) · 60m reread posture · 60m worktree hygiene
+stopped at session close
 <!-- END AUTO: cron-loops -->
 
 ## Open PRs
 <!-- BEGIN AUTO: open-prs -->
-- #420 test(smoke): headscale tailnet rig, beep over real tailscale0 (beep-vhew) (`worker/agent-a3f972ec3a6641188`, CLEAN, auto-merge)
+- #440 docs(findings): performance audit after L3 Geneve (beep-1gcs)
+- #439 docs(findings): code quality audit after L3 Geneve (beep-tlgt) — needs-changes
+- #436 chore(deps): Renovate taiki-e/install-action bump
 <!-- END AUTO: open-prs -->
 
 ## Repo state
 <!-- BEGIN AUTO: repo-state -->
-As of 2026-12-10T08:44:22Z (last tick) — Branch `main` @ `e3ac484`, dirty, up to date with origin/main.
+Branch `main` @ `e85d565` at session close.
 <!-- END AUTO: repo-state -->
 
 ## 🌲 Worktrees
 <!-- BEGIN AUTO: worktrees -->
-- `/Users/balint.erdos/litehop/beep/ai/worktrees/agent-a0b11b0750708fd7c` (`fix-420`)
-- `/Users/balint.erdos/litehop/beep/ai/worktrees/agent-a3f972ec3a6641188` (`worker/agent-a3f972ec3a6641188`)
-- `/Users/balint.erdos/litehop/beep/ai/worktrees/agent-aa84726a7cf5178b6` (`fix-419`)
+Open-PR worktrees only (#439, #440); the rest are reaped by hygiene.
 <!-- END AUTO: worktrees -->
 
 ## 📋 Review queue

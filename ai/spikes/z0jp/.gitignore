@@ -1,4 +1,0 @@
-target/
-vendor/
-*.o
-Cargo.lock
