@@ -4,12 +4,17 @@
 #
 #   real-cloud-evidence.sh before <dir>      snapshot into <dir>/before/
 #   real-cloud-evidence.sh pcap-start <dir>  background tcpdumps, one pcap per iface:
-#                                            geneve.pcap (-i any, udp port 6081) and,
-#                                            when WireGuard is present, <wg>.pcap
-#                                            (udp port 6081 on the wg iface) and
-#                                            <nic>-underlay.pcap (ALL udp on the NIC
-#                                            routing to the wg peer endpoint, to show
-#                                            only WireGuard crosses it)
+#                                            geneve.pcap (-i any, udp port 6081 plus IP
+#                                            fragments) and, when WireGuard is present,
+#                                            <wg>.pcap (same filter on the wg iface) and
+#                                            <nic>-underlay.pcap (ALL udp plus IP
+#                                            fragments on the NIC routing to the wg peer
+#                                            endpoint, to show only WireGuard crosses
+#                                            it); plus cni0.pcap (icmp or icmp6, for PTB
+#                                            to the pod) when cni0 exists, else
+#                                            cni0-skipped.txt
+#   real-cloud-evidence.sh pod-probe <dir> <netns-name|pid> <client-ip>
+#                                            write <dir>/pod/ from inside that netns
 #   ... drive the request ...
 #   real-cloud-evidence.sh pcap-stop <dir>
 #   real-cloud-evidence.sh after <dir>       snapshot into <dir>/after/, write
@@ -23,15 +28,26 @@
 #   before/, after/        each: geneve0.json (ip -s -j link show), flow_table.json
 #                          (bpftool dump), rp_filter.txt, kernel.txt, and with
 #                          WireGuard wg-<iface>.txt (wg show, no keys),
-#                          wg-<iface>-handshakes.txt, wg-<iface>-transfer.txt
+#                          wg-<iface>-handshakes.txt, wg-<iface>-transfer.txt;
+#                          nstat.txt (nstat -asz of the IP frag/reasm and ICMP
+#                          counters), front_misses.json (bpftool dump of
+#                          FRONT_MISSES: 4 per-CPU slots: misses, table-full,
+#                          new-flow, egress-frag-drop)
 #   geneve0-delta.json     written by `after`
-#   geneve.pcap, <wg>.pcap, <nic>-underlay.pcap   written by pcap-start/stop
+#   nstat-delta.json       written by `after`: {<counter>: {before, after, delta}},
+#                          null where the kernel does not expose the counter
+#   geneve.pcap, <wg>.pcap, <nic>-underlay.pcap, cni0.pcap   written by pcap-start/stop
+#   cni0-skipped.txt       written by pcap-start when cni0 does not exist
+#   pod/                   written by pod-probe: nstat.txt (TcpRetransSegs), ss.txt
+#                          (ss -ti), route-get.txt (ip route get <client-ip>),
+#                          link-stats.txt (ip -s link)
 # Not an interface: tcpdump-*.log, tcpdump.pid, pcaps.txt.
 #
 # Env: BEEP_PIN_DIR (default /sys/fs/bpf/beep), BEEP_EVIDENCE_PCAP_SECS (pcap
 # time bound, default 300), BEEP_EVIDENCE_WG_IFACE (wg iface; default: first of
 # `wg show interfaces`, none if wg is not installed). Requires ip, jq, bpftool,
-# sysctl, tcpdump, timeout (and wg for WireGuard evidence).
+# sysctl, nstat, tcpdump, timeout (and wg for WireGuard evidence; ss and, for a
+# pid, nsenter for pod-probe).
 set -euo pipefail
 
 PIN_DIR="${BEEP_PIN_DIR:-/sys/fs/bpf/beep}"
@@ -62,13 +78,27 @@ underlay_iface() { # underlay_iface <wg>: dev routing to the first wg peer endpo
 }
 
 [ "$(id -u)" -eq 0 ] || die "must run as root"
-[ "$#" -eq 2 ] || die "usage: $0 before|after|pcap-start|pcap-stop <dir>"
+usage="usage: $0 before|after|pcap-start|pcap-stop <dir> | pod-probe <dir> <netns-name|pid> <client-ip>"
+[ "$#" -ge 2 ] || die "$usage"
 cmd="$1"
 dir="$2"
+if [ "$cmd" = pod-probe ]; then
+  [ "$#" -eq 4 ] || die "$usage"
+else
+  [ "$#" -eq 2 ] || die "$usage"
+fi
+
+NSTAT_NAMES="IpFragCreates IpFragOKs IpFragFails IpReasmReqds IpReasmOKs IpReasmFails IcmpOutDestUnreachs IcmpInDestUnreachs Icmp6OutPktTooBigs Icmp6InPktTooBigs"
+
+nstat_json() { # nstat_json <file>: {counter: value} from nstat's "name value rate" lines
+  jq -R -n '[inputs | select(startswith("#") | not) | split(" +"; null) | select(length >= 2)
+    | {key: .[0], value: (.[1] | tonumber)}] | from_entries' "$1"
+}
 
 snapshot() { # snapshot <subdir>
   local out="$dir/$1" iface wg
-  need ip jq bpftool sysctl uname
+  need ip jq bpftool sysctl uname nstat
+  [ -e "$PIN_DIR/FRONT_MISSES" ] || die "$PIN_DIR/FRONT_MISSES is not pinned"
   ip link show geneve0 >/dev/null 2>&1 || die "geneve0 does not exist (beep not running on this node?)"
   [ -e "$PIN_DIR/FLOW_TABLE" ] || die "$PIN_DIR/FLOW_TABLE is not pinned"
   iface="$(default_iface)" || die "no default-route interface (v4 or v6)"
@@ -82,6 +112,12 @@ snapshot() { # snapshot <subdir>
   ip -s -j link show geneve0 >"$out/geneve0.json"
   bpftool map dump pinned "$PIN_DIR/FLOW_TABLE" --json >"$out/flow_table.json"
   jq -e . "$out/flow_table.json" >/dev/null || die "FLOW_TABLE dump is not valid JSON"
+  bpftool map dump pinned "$PIN_DIR/FRONT_MISSES" --json >"$out/front_misses.json"
+  jq -e . "$out/front_misses.json" >/dev/null || die "FRONT_MISSES dump is not valid JSON"
+  # -a absolute counters, -s leaves the nstat history file untouched so
+  # successive snapshots (and other nstat users) cannot skew each other.
+  # shellcheck disable=SC2086
+  nstat -asz $NSTAT_NAMES >"$out/nstat.txt"
   sysctl "net.ipv4.conf.all.rp_filter" "net.ipv4.conf.default.rp_filter" \
     "net.ipv4.conf.$iface.rp_filter" >"$out/rp_filter.txt"
   uname -r >"$out/kernel.txt"
@@ -96,6 +132,11 @@ case "$cmd" in
       | {rx_packets: {before: $x.rx.packets, after: $y.rx.packets, delta: ($y.rx.packets - $x.rx.packets)},
          tx_packets: {before: $x.tx.packets, after: $y.tx.packets, delta: ($y.tx.packets - $x.tx.packets)}}
     ' >"$dir/geneve0-delta.json"
+    jq -n --arg names "$NSTAT_NAMES" --argjson b "$(nstat_json "$dir/before/nstat.txt")" \
+      --argjson a "$(nstat_json "$dir/after/nstat.txt")" '
+      $names | split(" ") | map({key: ., value: {before: $b[.], after: $a[.],
+        delta: (if $b[.] != null and $a[.] != null then $a[.] - $b[.] else null end)}})
+      | from_entries' >"$dir/nstat-delta.json"
     cat "$dir/geneve0-delta.json"
     jq -e '.rx_packets.delta > 0 and .tx_packets.delta > 0' "$dir/geneve0-delta.json" >/dev/null ||
       die "geneve0 rx and tx packets did not both grow; the request did not traverse Geneve on this node"
@@ -128,10 +169,16 @@ case "$cmd" in
       [ "$nic" != "$wg" ] || die "underlay NIC resolved to the wireguard iface $wg; cannot capture the encrypted side separately"
     fi
     : >"$dir/pcaps.txt"
-    capture any geneve.pcap 'udp port 6081'
+    frag='(ip[6:2] & 0x3fff != 0) or (ip6 and ip6[6] == 44)'
+    capture any geneve.pcap "udp port 6081 or $frag"
     if [ -n "$wg" ]; then
-      capture "$wg" "$wg.pcap" 'udp port 6081'
-      capture "$nic" "$nic-underlay.pcap" 'udp'
+      capture "$wg" "$wg.pcap" "udp port 6081 or $frag"
+      capture "$nic" "$nic-underlay.pcap" "udp or $frag"
+    fi
+    if ip link show cni0 >/dev/null 2>&1; then
+      capture cni0 cni0.pcap 'icmp or icmp6'
+    else
+      echo "cni0 does not exist on this node; no PTB-to-pod capture" >"$dir/cni0-skipped.txt"
     fi
     sleep 1
     while read -r p; do
@@ -154,6 +201,29 @@ case "$cmd" in
       [ -e "$dir/$f" ] || die "$dir/$f is missing"
     done <"$dir/pcaps.txt"
     [ -s "$dir/geneve.pcap" ] || die "$dir/geneve.pcap is missing or empty"
+    ;;
+  pod-probe)
+    target="$3"
+    client="$4"
+    need ip nstat ss
+    case "$client" in "" | -*) die "invalid client ip: '$client'" ;; esac
+    case "$target" in
+      "" | -*) die "invalid netns name or pid: '$target'" ;;
+      *[!0-9]*)
+        ip netns list | awk '{print $1}' | grep -qxF -- "$target" || die "netns $target does not exist"
+        in_ns() { ip netns exec "$target" "$@"; }
+        ;;
+      *)
+        need nsenter
+        kill -0 "$target" 2>/dev/null || die "pid $target does not exist"
+        in_ns() { nsenter -t "$target" -n -- "$@"; }
+        ;;
+    esac
+    mkdir -p "$dir/pod"
+    in_ns nstat -asz TcpRetransSegs >"$dir/pod/nstat.txt"
+    in_ns ss -ti >"$dir/pod/ss.txt"
+    in_ns ip route get "$client" >"$dir/pod/route-get.txt"
+    in_ns ip -s link >"$dir/pod/link-stats.txt"
     ;;
   *) die "unknown subcommand: $cmd" ;;
 esac
