@@ -219,11 +219,19 @@ case "$cmd" in
         in_ns() { nsenter -t "$target" -n -- "$@"; }
         ;;
     esac
+    # A failing probe (e.g. no route to the client) is itself evidence: keep
+    # its output and exit status, and still run the remaining probes.
+    probe() { # probe <file> <cmd...>
+      local f="$1" rc=0
+      shift
+      in_ns "$@" >"$f" 2>&1 || rc=$?
+      [ "$rc" -eq 0 ] || echo "exit status $rc" >>"$f"
+    }
     mkdir -p "$dir/pod"
-    in_ns nstat -asz TcpRetransSegs >"$dir/pod/nstat.txt"
-    in_ns ss -ti >"$dir/pod/ss.txt"
-    in_ns ip route get "$client" >"$dir/pod/route-get.txt"
-    in_ns ip -s link >"$dir/pod/link-stats.txt"
+    probe "$dir/pod/nstat.txt" nstat -asz TcpRetransSegs
+    probe "$dir/pod/ss.txt" ss -ti
+    probe "$dir/pod/route-get.txt" ip route get "$client"
+    probe "$dir/pod/link-stats.txt" ip -s link
     ;;
   *) die "unknown subcommand: $cmd" ;;
 esac

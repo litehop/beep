@@ -39,6 +39,7 @@ case "$*" in
   "link show geneve0") exit 0 ;;
   "link show cni0") [ -z "${STUB_NO_CNI0:-}" ] || exit 1 ;;
   "netns list") echo "${STUB_NETNS-podns (id: 0)}" ;;
+  "netns exec "*"route get"*) [ -z "${STUB_ROUTE_FAIL:-}" ] || { echo "RTNETLINK answers: Network is unreachable"; exit 2; } ;;
   "netns exec "*) exit 0 ;;
   "-s -j link show geneve0") echo "[{\"stats64\":{\"rx\":{\"packets\":${STUB_PKTS-1}},\"tx\":{\"packets\":${STUB_PKTS-1}}}}]" ;;
   "-j route show default") echo "${STUB_DEFAULT4-$d4}" ;;
@@ -94,7 +95,7 @@ expect_true() { # expect_true <label> <command...>
   if "$@"; then echo "PASS: $label"; PASS=$((PASS + 1)); else echo "FAIL: $label"; FAIL=$((FAIL + 1)); fi
 }
 
-reset_env() { unset STUB_DEFAULT4 STUB_DEFAULT6 STUB_ROUTE_GET STUB_WG_IFACES STUB_WG_ENDPOINTS STUB_TCPDUMP_FAIL_IFACE STUB_NO_CNI0 STUB_NETNS STUB_PKTS STUB_NSTAT_VAL STUB_NSTAT_MISSING; }
+reset_env() { unset STUB_DEFAULT4 STUB_DEFAULT6 STUB_ROUTE_GET STUB_WG_IFACES STUB_WG_ENDPOINTS STUB_TCPDUMP_FAIL_IFACE STUB_NO_CNI0 STUB_NETNS STUB_PKTS STUB_NSTAT_VAL STUB_NSTAT_MISSING STUB_ROUTE_FAIL; }
 
 reset_env
 mkdir -p "$WORK/pin"
@@ -235,6 +236,11 @@ expect_true "pod ss -ti runs inside the netns" grep -q '^ip netns exec podns ss 
 expect_true "pod route lookup targets the client ip" grep -q '^ip netns exec podns ip route get 198.51.100.7' "$LAST_LOG"
 expect_true "pod link stats run inside the netns" grep -q '^ip netns exec podns ip -s link' "$LAST_LOG"
 expect_true "all four pod files are written" test -e "$WORK/p1/pod/nstat.txt" -a -e "$WORK/p1/pod/ss.txt" -a -e "$WORK/p1/pod/route-get.txt" -a -e "$WORK/p1/pod/link-stats.txt"
+export STUB_ROUTE_FAIL=1
+run_case "pod-probe survives an unroutable client" 0 "" -- pod-probe "$WORK/p1b" podns 198.51.100.7
+expect_true "the route failure is kept as evidence" grep -q 'Network is unreachable' "$WORK/p1b/pod/route-get.txt"
+expect_true "probes after the failing one still run" test -e "$WORK/p1b/pod/link-stats.txt"
+unset STUB_ROUTE_FAIL
 run_case "pod-probe by pid uses nsenter" 0 "" -- pod-probe "$WORK/p2" $$ 198.51.100.7
 expect_true "pid form enters the netns with nsenter -t <pid> -n" grep -q "^nsenter -t $$ -n -- ip route get 198.51.100.7" "$LAST_LOG"
 run_case "pod-probe unknown netns name fails loudly" 1 "does not exist" -- pod-probe "$WORK/p3" nosuchns 198.51.100.7
