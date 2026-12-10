@@ -227,7 +227,7 @@ jobs:
   # weight the eBPF-map-memory check above never measures.
   memory-smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -259,8 +259,8 @@ jobs:
           bpftool version
 
       - name: Install netcat and tcpdump (round-trip responder, wire assertions)
-        # Worst case 3x(60 update + 120 install) + 2x30 dpkg + 15+45 backoff = 660 s (11 min) < 15 min.
-        timeout-minutes: 15
+        # Worst case 3x(30 update + 55 install) + 2x10 dpkg + 3+6 backoff = 284 s < 5 min.
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           sudo scripts/ensure-ubuntu-apt-sources.sh
@@ -281,15 +281,15 @@ jobs:
             return $ok
           }
           for attempt in 1 2 3; do
-            if sudo timeout 60 apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update -q \
+            if sudo timeout 30 apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update -q \
               && resolvable \
-              && sudo timeout 120 apt-get "${apt_opts[@]}" install -y "${pkgs[@]}"; then
+              && sudo timeout 55 apt-get "${apt_opts[@]}" install -y "${pkgs[@]}"; then
               break
             fi
             [ "$attempt" -lt 3 ] || { echo "FAIL: apt install did not complete in 3 attempts" >&2; exit 1; }
             echo "apt attempt $attempt stalled or failed; retrying" >&2
-            sudo timeout 30 dpkg --configure -a || true
-            sleep $((attempt * 30 - 15))
+            sudo timeout 10 dpkg --configure -a || true
+            sleep $((attempt * 3))
           done
 
       - name: Build beep-ebpf + beep + beep-controller
@@ -406,7 +406,7 @@ jobs:
     needs: build-loader
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 10
     permissions:
       contents: read
     strategy:
@@ -438,8 +438,8 @@ jobs:
           key: kernel-smoke-apt-${{ runner.os }}-${{ runner.arch }}-qemu-system-x86-virtme-ng-netcat-openbsd-socat-tcpdump
 
       - name: Install QEMU, virtme-ng, netcat and bpftool
-        # Worst case 3x(60 update + 120 install) + 2x30 dpkg + 15+45 backoff = 660 s (11 min) < 15 min.
-        timeout-minutes: 15
+        # Worst case 3x(30 update + 55 install) + 2x10 dpkg + 3+6 backoff = 284 s < 5 min.
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           mkdir -p ~/apt-archives/partial
@@ -461,15 +461,15 @@ jobs:
             return $ok
           }
           for attempt in 1 2 3; do
-            if sudo timeout 60 apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update -q \
+            if sudo timeout 30 apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update -q \
               && resolvable \
-              && sudo timeout 120 apt-get "${apt_opts[@]}" install -y "${pkgs[@]}"; then
+              && sudo timeout 55 apt-get "${apt_opts[@]}" install -y "${pkgs[@]}"; then
               break
             fi
             [ "$attempt" -lt 3 ] || { echo "FAIL: apt install did not complete in 3 attempts" >&2; exit 1; }
             echo "apt attempt $attempt stalled or failed; retrying" >&2
-            sudo timeout 30 dpkg --configure -a || true
-            sleep $((attempt * 30 - 15))
+            sudo timeout 10 dpkg --configure -a || true
+            sleep $((attempt * 3))
           done
           sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
           vng --version
