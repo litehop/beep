@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- The controller's `PortNotFronted` condition and Event no longer name the
+  older Service that holds a contended port; they say "already claimed by an
+  older Service", so a namespace cannot learn another namespace's Service names.
+- The controller's `--reserved-ports` default grows from `22,6443,10250` to
+  `22,2379,6081,6443,8472,10250,51820`: Services can no longer front etcd or
+  the Geneve, VXLAN and WireGuard transport ports on a node address.
 - `deploy/base/daemonset.yaml`: the controller container sets
   `allowPrivilegeEscalation: false`; `deploy/README.md` documents pinning the
   image by digest.

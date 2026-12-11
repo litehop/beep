@@ -145,7 +145,11 @@ struct Args {
     /// host's own listener on that port. A Service port in this list gets a
     /// condition and an Event instead. Pass `0` to disable. Must be the same
     /// on every node.
-    #[arg(long, value_delimiter = ',', default_value = "22,6443,10250")]
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "22,2379,6081,6443,8472,10250,51820"
+    )]
     reserved_ports: Vec<u16>,
 
     /// Namespace for the per-node Leases; must be the namespace
@@ -1896,11 +1900,16 @@ mod tests {
     }
 
     // A front on a node address shadows the host's listener on that port;
-    // fronting sshd, the apiserver or the kubelet locks operators out.
+    // fronting sshd, the apiserver or the kubelet locks operators out, and
+    // fronting the Geneve, VXLAN or WireGuard transport port or etcd breaks
+    // the overlay or the datastore.
     #[test]
-    fn reserved_ports_default_to_ssh_apiserver_and_kubelet_and_are_overridable() {
+    fn reserved_ports_default_to_host_services_and_overlay_transports_and_are_overridable() {
         let args = Args::try_parse_from(REQUIRED).unwrap();
-        assert_eq!(args.reserved_ports, vec![22, 6443, 10250]);
+        assert_eq!(
+            args.reserved_ports,
+            vec![22, 2379, 6081, 6443, 8472, 10250, 51820]
+        );
         let mut argv = REQUIRED.to_vec();
         argv.push("--reserved-ports=22,2379");
         let args = Args::try_parse_from(argv).unwrap();
