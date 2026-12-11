@@ -5343,4 +5343,44 @@ mod tests {
         assert!(state.notices(&key_of("new")).is_empty());
         assert_eq!(front_pods(&state), HashSet::from([pod_wire(2)]));
     }
+
+    // Characterises the accepted hostNetwork exposure: a hand-written slice
+    // whose address is a node's own IP is fronted on any target port, the
+    // reserved list (front ports only) does not stop it, and nothing marks it
+    // as a non-hostNetwork author claim. A fix must flip this on purpose.
+    #[test]
+    fn slice_naming_a_node_ip_fronts_a_reserved_host_port_as_a_hostnetwork_backend() {
+        let mut slice = svc_slice("evil", "10.0.0.5");
+        slice["ports"] = serde_json::json!([{"port": 10250, "protocol": "TCP"}]);
+        let state = state_with(
+            vec![22, 6443, 10250],
+            &[lb_svc("evil", "2026-01-01T00:00:00Z", 8080)],
+            &[slice],
+        );
+
+        let desired = state.desired(&node(SELF_IP));
+
+        let node_ip = wire_ip_v6(IpAddr::V4(SELF_IP));
+        assert!(
+            published(&state, "evil"),
+            "the front port 8080 is not reserved, so the Service is fronted"
+        );
+        assert_eq!(
+            desired.pod_targets,
+            HashSet::from([node_ip]),
+            "the node's own IP is admitted into POD_TARGETS from an author-written slice"
+        );
+        let ports: HashSet<u16> = desired
+            .fronts
+            .values()
+            .flat_map(|f| f.endpoints.iter())
+            .map(|e| e.target_port.to_be())
+            .collect();
+        assert_eq!(
+            ports,
+            HashSet::from([10250]),
+            "the reserved list guards front ports only, so kubelet's port is a valid target"
+        );
+        assert!(desired.rejected.is_empty());
+    }
 }
