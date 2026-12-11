@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The standalone loader exits non-zero, naming the fix command, when
+  `--geneve-iface` is an Ethernet (L2) Geneve device, which the L3 dataplane
+  silently black-holes. The README now creates `geneve0` with
+  `innerprotoinherit` (Linux >= 5.18).
+
 ### Security
 
 - `deploy/base/daemonset.yaml`: the controller container sets

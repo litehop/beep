@@ -1207,39 +1207,14 @@ fn parse_ifindex(raw: &str) -> anyhow::Result<u32> {
 /// hand-rolling the GENEVE collect-metadata link-info attributes over a raw
 /// `AF_NETLINK` socket is a lot of unsafe FFI for a one-shot node-prep step.
 pub fn ensure_geneve_iface(iface: &str) -> anyhow::Result<()> {
-    if iface_index(iface).is_ok() {
-        let out = std::process::Command::new("ip")
-            .args(["-d", "-j", "link", "show", iface])
-            .output()
-            .with_context(|| format!("running `ip -d -j link show {iface}`"))?;
-        if !out.status.success() {
-            return Err(anyhow!(
-                "`ip -d -j link show {iface}` exited with {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        let l3 = geneve_is_l3(&String::from_utf8_lossy(&out.stdout))
-            .with_context(|| format!("cannot determine whether {iface} is an L3 Geneve device"))?;
-        if !l3 {
-            eprintln!(
-                "controller: {iface} is Ethernet-framed (no innerprotoinherit); recreating as L3"
-            );
-            let out = std::process::Command::new("ip")
-                .args(["link", "del", iface])
-                .output()
-                .with_context(|| format!("running `ip link del {iface}`"))?;
-            if !out.status.success() {
-                return Err(anyhow!(
-                    "`ip link del {iface}` exited with {}: {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr)
-                ));
-            }
-        }
+    if iface_index(iface).is_ok() && !geneve_iface_is_l3(iface)? {
+        eprintln!(
+            "controller: {iface} is Ethernet-framed (no innerprotoinherit); recreating as L3"
+        );
+        run_ip(&["link", "del", iface])?;
     }
     if iface_index(iface).is_err() {
-        let args = [
+        run_ip(&[
             "link",
             "add",
             iface,
@@ -1247,32 +1222,34 @@ pub fn ensure_geneve_iface(iface: &str) -> anyhow::Result<()> {
             "geneve",
             "external",
             "innerprotoinherit",
-        ];
-        let out = std::process::Command::new("ip")
-            .args(args)
-            .output()
-            .with_context(|| format!("running `ip {}`", args.join(" ")))?;
-        if !out.status.success() {
-            return Err(anyhow!(
-                "`ip {}` exited with {}: {}",
-                args.join(" "),
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
+        ])?;
     }
+    run_ip(&["link", "set", iface, "up"])?;
+    Ok(())
+}
+
+/// Whether the existing Geneve device `iface` is L3 (`innerprotoinherit`),
+/// per `ip -d -j link show`.
+pub fn geneve_iface_is_l3(iface: &str) -> anyhow::Result<bool> {
+    let stdout = run_ip(&["-d", "-j", "link", "show", iface])?;
+    geneve_is_l3(&stdout)
+        .with_context(|| format!("cannot determine whether {iface} is an L3 Geneve device"))
+}
+
+fn run_ip(args: &[&str]) -> anyhow::Result<String> {
     let out = std::process::Command::new("ip")
-        .args(["link", "set", iface, "up"])
+        .args(args)
         .output()
-        .with_context(|| format!("running `ip link set {iface} up`"))?;
+        .with_context(|| format!("running `ip {}`", args.join(" ")))?;
     if !out.status.success() {
         return Err(anyhow!(
-            "`ip link set {iface} up` exited with {}: {}",
+            "`ip {}` exited with {}: {}",
+            args.join(" "),
             out.status,
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Whether `ip -d -j link show` output describes an L3 Geneve device
@@ -1837,6 +1814,19 @@ mod tests {
         // above with the `inner_proto_inherit` key removed, not captured.
         let l3_no_key = r#"[{"ifindex":394,"ifname":"gtest0","flags":["POINTOPOINT","NOARP"],"mtu":65465,"link_type":"none","linkinfo":{"info_kind":"geneve","info_data":{"external":true,"id":0,"ttl":0,"df":"unset","port":6081,"udp_zero_csum6_rx":true}}}]"#;
         assert!(geneve_is_l3(l3_no_key).unwrap());
+    }
+
+    #[test]
+    fn innerprotoinherit_alone_marks_geneve0_l3_so_a_working_device_is_not_rejected() {
+        // iproute2 prints `inner_proto_inherit` but the link_type is not
+        // "none" (an L2-looking header): the key is the only L3 signal, and
+        // ignoring it would make the standalone loader refuse, or the
+        // controller recreate, a correct geneve0.
+        let key_only = r#"[{"ifindex":394,"ifname":"gtest0","link_type":"ether","linkinfo":{"info_kind":"geneve","info_data":{"external":true,"inner_proto_inherit":true}}}]"#;
+        assert!(
+            geneve_is_l3(key_only).unwrap(),
+            "inner_proto_inherit alone must classify the device as L3"
+        );
     }
 
     #[test]

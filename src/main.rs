@@ -40,10 +40,10 @@ use aya::{
 use beep::{
     attach_and_pin, capacity_hint, evict_pod_flows, front_map_max_entries,
     front_swap::{plan_front_writes, run_front_plan, DesiredFront, FrontPlan, FrontWrite},
-    load_ebpf, local_pod_ips, mark_node_allow_ready, parse_fixture, parse_iface_name,
-    populate_config, populate_uplink_config, random_seed, require_supported_kernel,
-    stale_pod_targets, sweep_closed_flows, tunnel_remote_v6, wire_ip_v6, Fixture,
-    CLOSED_TCP_TIMEOUT, DEFAULT_ENDPOINTS_PER_FRONT, DEFAULT_MAX_FRONTS,
+    geneve_iface_is_l3, load_ebpf, local_pod_ips, mark_node_allow_ready, parse_fixture,
+    parse_iface_name, populate_config, populate_uplink_config, random_seed,
+    require_supported_kernel, stale_pod_targets, sweep_closed_flows, tunnel_remote_v6, wire_ip_v6,
+    Fixture, CLOSED_TCP_TIMEOUT, DEFAULT_ENDPOINTS_PER_FRONT, DEFAULT_MAX_FRONTS,
     DEFAULT_NODE_ALLOW_MAX_ENTRIES, DEFAULT_POD_TARGETS_MAX_ENTRIES, MAP_NAMES,
 };
 use beep_common::{
@@ -538,6 +538,13 @@ fn main() -> anyhow::Result<()> {
     // its parent directory isn't there yet.
     std::fs::create_dir_all(&pin_dir)
         .with_context(|| format!("creating pin dir {}", pin_dir.display()))?;
+
+    if !geneve_iface_is_l3(&geneve_iface)? {
+        return Err(anyhow!(
+            "{geneve_iface} is an Ethernet (L2) Geneve device but the dataplane parses L3 at offset 0 and would drop every packet; \
+             recreate it: `ip link del {geneve_iface} && ip link add {geneve_iface} type geneve external innerprotoinherit && ip link set {geneve_iface} up` (Linux >= 5.18)"
+        ));
+    }
 
     let mut ebpf = load_ebpf(
         &pin_dir,
