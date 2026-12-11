@@ -35,6 +35,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      # Publishing is limited to commits reachable from main, so a tag or
+      # workflow_dispatch on an unmerged branch cannot reach Docker Hub.
+      - name: Require publish ref to be an ancestor of main
+        if: ${{ github.event_name == 'push' || inputs.push }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            echo "error: $GITHUB_SHA is not an ancestor of origin/main; refusing to publish" >&2
+            exit 1
+          fi
 
       # beep-controller's build.rs cross-builds beep-ebpf via aya-build,
       # which needs nightly + rust-src regardless of the host build's own
@@ -69,8 +82,8 @@ jobs:
       - name: Cross-build beep-controller (gnu, both arches)
         run: |
           set -euo pipefail
-          scripts/cargo-zigbuild.sh --release -p beep-controller --target x86_64-unknown-linux-gnu.2.36
-          scripts/cargo-zigbuild.sh --release -p beep-controller --target aarch64-unknown-linux-gnu.2.36
+          scripts/cargo-zigbuild.sh --locked --release -p beep-controller --target x86_64-unknown-linux-gnu.2.36
+          scripts/cargo-zigbuild.sh --locked --release -p beep-controller --target aarch64-unknown-linux-gnu.2.36
           mkdir -p dist/linux/amd64 dist/linux/arm64
           cp target/x86_64-unknown-linux-gnu/release/beep-controller dist/linux/amd64/beep-controller
           cp target/aarch64-unknown-linux-gnu/release/beep-controller dist/linux/arm64/beep-controller
@@ -92,23 +105,27 @@ jobs:
       # main happened to be last".
       - name: Determine image tags
         id: tags
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [ "${{ github.ref_type }}" = "tag" ]; then
+          if [ "$REF_TYPE" = "tag" ]; then
             # The push trigger's `tags: ["v*"]` filter already guarantees
             # this for a real tag push; re-check because workflow_dispatch
             # can be run manually against any ref, including a non-`v` tag.
-            case "${{ github.ref_name }}" in
+            case "$REF_NAME" in
               v*) ;;
-              *) echo "error: tag '${{ github.ref_name }}' does not start with 'v'" >&2; exit 1 ;;
+              *) echo "error: tag '$REF_NAME' does not start with 'v'" >&2; exit 1 ;;
             esac
-            list="docker.io/valerauko/beep-lb:${{ github.ref_name }}"
+            list="docker.io/valerauko/beep-lb:$REF_NAME"
             highest=$(git tag --list 'v*' | sort -V | tail -1)
-            if [ "${{ github.ref_name }}" = "$highest" ]; then
+            if [ "$REF_NAME" = "$highest" ]; then
               list="$(printf '%s\n%s' "$list" "docker.io/valerauko/beep-lb:latest")"
             fi
           else
-            list="docker.io/valerauko/beep-lb:${{ github.sha }}"
+            list="docker.io/valerauko/beep-lb:$SHA"
           fi
           {
             echo "list<<EOF"
@@ -140,6 +157,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Idempotent: a re-run (e.g. this job re-triggered after an earlier
       # unrelated failure) must not hard-fail just because the Release
@@ -147,9 +166,10 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          tag="${{ github.ref_name }}"
+          tag="$REF_NAME"
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "release $tag already exists, skipping"
             exit 0
