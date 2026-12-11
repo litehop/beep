@@ -65,7 +65,7 @@ jobs:
 
       # Same hash-verified prebuilt-binary install as ci.yaml's bpf-linker
       # step; cargo-zigbuild is also in taiki-e/install-action's tool set.
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: bpf-linker,cargo-zigbuild
         env:
