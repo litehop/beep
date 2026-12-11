@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `geneve_ingress` decap paths read the inner IP and L4 headers with one
+  `bpf_skb_pull_data` plus direct packet loads instead of a helper call per
+  field: the stripped eBPF object shrinks from 127,520 B to 120,936 B. A
+  packet too short for its TCP/UDP header is still dropped.
+
 ### Security
 
 - `deploy/base/daemonset.yaml`: the controller container sets
