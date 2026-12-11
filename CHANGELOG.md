@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- The controller's `PortNotFronted` condition and Event no longer name the
+  older Service that holds a contended port; they say "already claimed by an
+  older Service", so a namespace cannot learn another namespace's Service names.
+
 ## [0.11.0] - 2026-12-11
 
 ### Changed
