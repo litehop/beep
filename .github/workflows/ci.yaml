@@ -10,6 +10,9 @@ on:
   pull_request:
   merge_group:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -169,7 +172,7 @@ jobs:
           # error too: grep sees empty stdin, exits 1 (no match), and that's
           # the only exit status the `if` ever sees. Capture cargo tree's own
           # exit status via command substitution so `set -e` catches it.
-          tree_output=$(cargo tree -p beep-controller -e normal)
+          tree_output=$(cargo tree --locked -p beep-controller -e normal)
           if grep -q dhat <<< "$tree_output"; then
             echo "FAIL: default beep-controller build pulls in dhat (dhat-heap must stay opt-in)" >&2
             exit 1
@@ -357,8 +360,7 @@ jobs:
           set -euo pipefail
           cd /tmp
           curl -sSLO https://github.com/libbpf/bpftool/releases/download/v7.7.0/bpftool-v7.7.0-amd64.tar.gz
-          curl -sSLO https://github.com/libbpf/bpftool/releases/download/v7.7.0/bpftool-v7.7.0-amd64.tar.gz.sha256sum
-          sha256sum -c bpftool-v7.7.0-amd64.tar.gz.sha256sum
+          echo "09150596f09356b0ff632dd7f9856e0ea86bf96b269e9bc94278d9a9432a268c  bpftool-v7.7.0-amd64.tar.gz" | sha256sum -c -
           sudo tar -xzf bpftool-v7.7.0-amd64.tar.gz -C /usr/local/bin bpftool
           sudo chmod +x /usr/local/bin/bpftool
           bpftool version
@@ -399,7 +401,7 @@ jobs:
           done
 
       - name: Build beep-ebpf + beep + beep-controller
-        run: cargo build --release -p beep -p beep-controller
+        run: cargo build --locked --release -p beep -p beep-controller
 
       # Joined before the smoke fixture so k3s's flannel/coredns churn has
       # settled (and a failed install fails here, not as a confusing RSS-gate
@@ -484,7 +486,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build beep-ebpf + beep
-        run: cargo build --release -p beep
+        run: cargo build --locked --release -p beep
 
       - name: Upload the loader for kernel-smoke
         continue-on-error: true
@@ -576,8 +578,7 @@ jobs:
           vng --version
           cd /tmp
           curl -sSLO https://github.com/libbpf/bpftool/releases/download/v7.7.0/bpftool-v7.7.0-amd64.tar.gz
-          curl -sSLO https://github.com/libbpf/bpftool/releases/download/v7.7.0/bpftool-v7.7.0-amd64.tar.gz.sha256sum
-          sha256sum -c bpftool-v7.7.0-amd64.tar.gz.sha256sum
+          echo "09150596f09356b0ff632dd7f9856e0ea86bf96b269e9bc94278d9a9432a268c  bpftool-v7.7.0-amd64.tar.gz" | sha256sum -c -
           sudo tar -xzf bpftool-v7.7.0-amd64.tar.gz -C /usr/local/bin bpftool
           sudo chmod +x /usr/local/bin/bpftool
 
@@ -623,7 +624,7 @@ jobs:
       - name: Build beep-controller and stage it where the Dockerfile expects it
         run: |
           set -euo pipefail
-          cargo build --release -p beep-controller
+          cargo build --locked --release -p beep-controller
           mkdir -p dist/linux/amd64
           cp target/release/beep-controller dist/linux/amd64/beep-controller
 
