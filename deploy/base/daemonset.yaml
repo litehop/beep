@@ -83,6 +83,7 @@ spec:
               memory: 96Mi
           securityContext:
             privileged: false
+            allowPrivilegeEscalation: false
             # containerd's default cri-containerd.apparmor.d profile denies
             # ALL bpffs writes (mkdir and BPF_OBJ_PIN) regardless of
             # capabilities -- AppArmor mediation is a separate confinement

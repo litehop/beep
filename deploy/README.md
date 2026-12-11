@@ -24,6 +24,17 @@ manifests live in `deploy/base/`.
     - name: docker.io/valerauko/beep-lb
       newTag: v0.1.0
   ```
+  Pin by digest in production: the `node-prep` initContainer is privileged
+  on every node, so a mutable tag lets a registry push run as root
+  fleet-wide on the next pod restart. `kustomize` applies the override to
+  both containers:
+  ```yaml
+  images:
+    - name: docker.io/valerauko/beep-lb
+      digest: sha256:<digest of the release image>
+  ```
+  The base keeps `:latest` because digests exist only once a release is
+  published.
 - **RBAC is scoped to exactly what the design calls for:** list/watch/get on
   `Service`, `discovery.k8s.io/EndpointSlice`, and `Node` (the last needed to
   resolve an `EndpointSlice` endpoint's hosting-node IP), plus, in

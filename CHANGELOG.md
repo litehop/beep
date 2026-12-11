@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `deploy/base/daemonset.yaml`: the controller container sets
+  `allowPrivilegeEscalation: false`; `deploy/README.md` documents pinning the
+  image by digest.
+
 ## [0.11.0] - 2026-12-11
 
 ### Changed
