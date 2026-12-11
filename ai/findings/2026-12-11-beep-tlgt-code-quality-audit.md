@@ -2,7 +2,7 @@
 
 Bead: beep-tlgt
 
-**The standalone quickstart in `README.md:92` still creates an Ethernet-framed `geneve0` that the L3 dataplane silently black-holes (the one HIGH); the audit found no wrong offset left from the removed 14 B prefix, and 1 HIGH, 6 MED, 11 LOW, 2 DEFER findings across 5 clusters.**
+**The standalone quickstart in `README.md:92` still creates an Ethernet-framed `geneve0` that the L3 dataplane silently black-holes (the one HIGH); the audit found no wrong offset left from the removed 14 B prefix, and 1 HIGH, 2 MED, 15 LOW, 2 DEFER findings across 5 clusters.**
 
 Scope: `main` at 0f72fc5 (v0.11.0), audit only, no code changed. Nothing was run on a VM; claims are from reading the code and the `git show e0707d5 0f72fc5` diffs, and anything not confirmed is marked UNVERIFIED. Line numbers are against 0f72fc5.
 
@@ -24,12 +24,11 @@ Scope: `main` at 0f72fc5 (v0.11.0), audit only, no code changed. Nothing was run
 - Why it matters: a user following the only standalone instructions gets a loader that starts clean, attaches, and forwards nothing. Fail-silent on the first documented step.
 - Fix: add `innerprotoinherit` to the README commands (and state Linux >= 5.18); have the standalone loader call the same L3 check and exit non-zero with the exact `ip link` command. Add a short README sentence that the controller creates it.
 
-### 1.2 MED: `geneve_is_l3` has never seen a real kernel's output for its `link_type":"none"` half
+### 1.2 LOW: `geneve_is_l3` has no test pinning the `inner_proto_inherit` operand alone
 
-- `src/lib.rs:1283-1292`, test `:1822-1829`. The "l3" fixture contains BOTH `"inner_proto_inherit":true` and `"link_type":"none"`, so deleting either `||` operand leaves the test green: neither half is proven on its own (review item 7b). The `none` half exists for an iproute2 that omits `inner_proto_inherit`; its fixture is a constructed capture.
-- Why it matters: if a real L3 device prints neither marker on some iproute2, `ensure_geneve_iface` deletes and recreates `geneve0` on every controller start, severing the pinned TCX links (`is_severed_link`, `src/lib.rs:1625`) and every in-flight flow's tunnel.
-- Fix: split the fixture into two captures, each carrying only one marker, with assertion messages naming the restart-churn consequence; capture real `ip -d -j link show` output from the Debian 13 Lima image and a k3s node into the fixtures (marked as captured); in a controller smoke, pre-create an L3 `geneve0` and assert the log does not contain "recreating as L3".
-- Also the assertions at `:1828-1839` carry no message (Rule 9).
+- `src/lib.rs:1283-1292`. Main (after #438) already pins `link_type:none` alone via `a_headerless_geneve0_is_l3_even_when_iproute2_omits_innerprotoinherit` (`:1833-1839`); only the `inner_proto_inherit` half is unproven, and that fixture is a real iproute2-6.15.0 capture (comment at `:1824`).
+- The recreate-on-every-start loop is not real: `link_type:none` is kernel-derived for an inherit device, so no iproute2 with info_kind=geneve prints neither marker. An `ether` geneve without the flag is correctly recreated once.
+- Fix: add the inherit-only fixture with assertion messages stating the consequence, and in a controller smoke pre-create an L3 `geneve0` and assert the log does not contain "recreating as L3".
 
 ### 1.3 LOW: `ensure_geneve_iface` is five near-identical `ip` shell-out blocks
 
@@ -37,14 +36,14 @@ Scope: `main` at 0f72fc5 (v0.11.0), audit only, no code changed. Nothing was run
 
 ## Cluster 2: eBPF dataplane (`ebpf/src/main.rs`)
 
-### 2.1 MED: v4/v6 asymmetry in pod-family handling on forward decap
+### 2.1 LOW: v4/v6 asymmetry in pod-family handling on forward decap (dead path under the controller)
 
 - v4 path (`:1704-1713`) does `unmap_ipv4(&pod_ip_v6)?`, dropping a v6 pod behind a v4 front, but only AFTER `commit_reverse_row` has already inserted the reverse row (`:1685-1692`), leaving an orphan row until LRU/GC.
 - v6 path (`:1838-1853`, `rewrite_ipv6_port`) has no check: a v4-mapped pod behind a v6 front is DNATed to `::ffff:a.b.c.d` inside an IPv6 header and delivered to nothing.
-- The controller filters by family (`controller/src/reconcile.rs:554`, `:779`), so only a loader `--fixture` can hit this.
+- Dead path under the controller: the pod comes from the wire option gated by `POD_TARGETS` (`:1514-1527`) and the controller filters by family (`controller/src/reconcile.rs:554`, `:779`), so only a loader `--fixture` mismatch or a buggy ingress can hit this. Latent hygiene, not a correctness bug.
 - Fix: validate pod/front family agreement once in `try_geneve_decap_forward` before the `match` on the version nibble (`:1530`), symmetric for both, before any map write. Add a pure `family_agrees(front, pod)` in `beep-common` with a test.
 
-### 2.2 MED: duplicated v4/v6 bodies that can share a value-only helper
+### 2.2 LOW: duplicated v4/v6 bodies that can share a value-only helper (refactor, no defect)
 
 - Forward decap: `_v4` `:1538-1731` vs `_v6` `:1733-1860`. The port-memo / probe / remap block (v4 `:1569-1690`, v6 `:1750-1827`) is identical once addresses are `[u8; 16]`; v4 already converts to mapped form first. Candidate: `fn resolve_backend_flow(client_ip, client_port, pod_ip, target_port, front_ip, front_port, proto) -> Option<(reverse_key, backend_src_port)>` taking and returning plain values, so no packet pointer is live across the call. The file's own comments (`:2378-2382`) record that value-only `#[inline(never)]` calls are verifier-safe, unlike `&TcContext` arguments. Saves roughly 70 lines and removes the v4/v6 drift that finding 2.1 is an instance of.
 - Return decap: `_v4` `:1985` vs `_v6` `:2080`: key construction + `forward_row_for_return` + final redirect repeat; same helper shape.
@@ -110,10 +109,10 @@ CHANGELOG states "Nodes must run the same version" for both 0.10.0 and 0.11.0; a
 
 ## Cluster 5: docs drift
 
-### 5.1 MED: `docs/design/ebpf-lb-dataplane.md` line 333 and the NAT-placement bullet
+### 5.1 LOW: stale tracker id at `docs/design/ebpf-lb-dataplane.md:333`
 
-- `:331-333` "Front-IP<->PodIP NAT placement: DNAT on the backend (step 4), un-DNAT on the ingress (step 7) ... Gates Phase 2 (mayor-g7jh2)" carries a stale tracker id and phase gate, and `:327-329` "the echo is load-bearing (see Conntrack)" is the premise `ai/findings/2026-12-10-beep-0byn-backend-undnat.md` recommends dropping. Both are correct today; they become wrong the moment beep-0byn lands, and that change needs a new ADR (never an edit of the accepted `servicelb-symmetric-geneve-return.md`).
-- Fix now: delete the `mayor-g7jh2` clause. Fix at beep-0byn time: a new ADR superseding the symmetric-return ADR's un-DNAT placement.
+- `:331-333` "Front-IP<->PodIP NAT placement ... Gates Phase 2 (mayor-g7jh2)" carries a stale tracker id and phase gate. beep-0byn was rejected and closed 2026-12-11, so the "echo is load-bearing" text at `:327-329` stays valid and no new ADR is pending.
+- Fix: delete the `mayor-g7jh2` clause.
 
 ### 5.2 LOW: the wire-format decisions have no ADR
 
@@ -126,23 +125,19 @@ L3 Geneve (`innerprotoinherit`, Linux >= 5.18, same-version fleet) and the 12/24
 ## Cluster 6: smaller review leftovers (resolved here)
 
 - 7a (v6 flow with `::ffff:` front echoing 12 B): not a sizing problem, see 2.5; the real issue is key collision plus no validation.
-- 7b (`link_type":"none"` tested only by a constructed capture): confirmed, and worse than stated, see 1.2.
+- 7b (`link_type":"none"` tested only by a constructed capture): superseded; #438 pins that half with a real capture, see 1.2.
 
 ## Summary table
 
 | ID | Sev | Cluster | One line |
 |----|-----|---------|----------|
 | 1.1 | HIGH | loader | README quickstart creates an Ethernet `geneve0`; standalone loader does not check |
-| 1.2 | MED | loader | `geneve_is_l3` halves unproven, recreate-per-start risk |
-| 2.1 | MED | dataplane | v4/v6 pod-family check asymmetry, orphan reverse row |
-| 2.2 | MED | dataplane | duplicated backend-flow resolve block, value-only helper possible |
 | 3.1 | MED | tests | return smoke asserts length only, not echo type/length word |
 | 3.2 | MED | tests | L3 offsets have no host test |
-| 5.1 | MED | docs | stale tracker id; NAT-placement text pre-empts beep-0byn ADR |
-| 1.3, 2.3, 2.4, 2.5, 3.3, 3.4, 3.5, 4.1, 4.2, 5.2, 5.3 | LOW | various | see sections |
+| 1.2, 1.3, 2.1, 2.2, 2.3, 2.4, 2.5, 3.3, 3.4, 3.5, 4.1, 4.2, 5.1, 5.2, 5.3 | LOW | various | see sections |
 | 4.3, 4.4 | DEFER | controller | undocumented serialisation invariant; mixed-version rollout |
 
-Counts by the table: 1 HIGH, 6 MED, 11 LOW, 2 DEFER.
+Counts by the table: 1 HIGH, 2 MED, 15 LOW, 2 DEFER.
 
 ## Dispatch clusters (follow-on beads)
 
