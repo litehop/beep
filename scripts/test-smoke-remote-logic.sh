@@ -88,4 +88,52 @@ else
   fail=1
 fi
 
+# The in-cluster fragreply controls rely on a static neighbour entry; anything
+# else would stall on ARP/NDP the client never answers and read as a dropped
+# fragment burst. The helper is nested (indented) inside smoke-remote.sh.
+eval "$(sed -n '/^  assert_static_neigh() {/,/^  }/p' "$SCRIPT_DIR/smoke-remote.sh")"
+declare -F assert_static_neigh >/dev/null || { echo "FAIL: assert_static_neigh not found in smoke-remote.sh" >&2; exit 1; }
+fragreply_fail() { echo "fragreply_fail: $*"; exit 1; }
+ip_stub() { printf '#!/bin/sh\necho "$*" >"%s/ip.args"\n%s\n' "$TMP" "$1" >"$TMP/bin/ip"; chmod +x "$TMP/bin/ip"; }
+
+neigh_case() { # <desc> <expect pass|fail> <v4|v6> <ip output>
+  local out rc=0
+  ip_stub "echo '$4'"
+  out=$( (assert_static_neigh "$3" 10.0.0.9) 2>&1 ) || rc=$?
+  if [ "$2" = pass ] && [ "$rc" -eq 0 ]; then
+    echo "PASS: $1"
+  elif [ "$2" = fail ] && [ "$rc" -ne 0 ] && [[ "$out" == *"not PERMANENT"* ]]; then
+    echo "PASS: $1"
+  else
+    echo "FAIL: $1 (rc=$rc out=$out)" >&2
+    fail=1
+  fi
+}
+
+neigh_case "a PERMANENT neighbour passes so the control can reach the client" pass v4 \
+  "10.0.0.9 lladdr 02:00:00:00:00:01 PERMANENT"
+neigh_case "a STALE neighbour fails: it can expire into an ARP the client never answers" fail v4 \
+  "10.0.0.9 lladdr 02:00:00:00:00:01 STALE"
+neigh_case "a REACHABLE neighbour fails: it is dynamic, not the pinned static entry" fail v4 \
+  "10.0.0.9 lladdr 02:00:00:00:00:01 REACHABLE"
+neigh_case "a missing neighbour fails instead of reading as a dropped fragment burst" fail v4 ""
+neigh_case "a PERMANENT entry without lladdr fails: nothing to send to" fail v4 \
+  "10.0.0.9 dev smoke-veth0 PERMANENT"
+
+ip_stub "echo '10.0.0.9 lladdr 02:00:00:00:00:01 PERMANENT'"
+(assert_static_neigh v4 10.0.0.9) >/dev/null 2>&1
+if [ "$(cat "$TMP/ip.args")" = "-4 neigh show 10.0.0.9 dev smoke-veth0" ]; then
+  echo "PASS: v4 checks the IPv4 neighbour table"
+else
+  echo "FAIL: v4 queried the wrong family: $(cat "$TMP/ip.args")" >&2
+  fail=1
+fi
+(assert_static_neigh v6 2001:db8::9) >/dev/null 2>&1
+if [ "$(cat "$TMP/ip.args")" = "-6 neigh show 2001:db8::9 dev smoke-veth0" ]; then
+  echo "PASS: v6 checks the IPv6 neighbour table, not the v4 one"
+else
+  echo "FAIL: v6 queried the wrong family: $(cat "$TMP/ip.args")" >&2
+  fail=1
+fi
+
 exit "$fail"
