@@ -88,4 +88,36 @@ else
   fail=1
 fi
 
+
+# A killed PORT-REMAP pod socket retransmits its FIN from the pod address for
+# minutes; counting it as a leaked pod datagram fails the FRAGREPLY control
+# whenever it lands in the capture window (merge-queue ejections).
+eval "$(sed -n '/^  cap_from() {/,/^  }/p' "$SCRIPT_DIR/smoke-remote.sh")"
+declare -F cap_from >/dev/null || { echo "FAIL: cap_from not found in smoke-remote.sh" >&2; exit 1; }
+FRAGREPLY_CAP="$TMP/fragcap"
+expect_cap() { # <name> <want> <v4|v6> <addr> <capture-text>
+  printf '%s\n' "$5" >"$FRAGREPLY_CAP"
+  local got
+  got=$(cap_from "$3" "$4")
+  if [ "$got" = "$2" ]; then
+    echo "PASS: $1"
+  else
+    echo "FAIL: $1 (want $2, got $got)" >&2
+    fail=1
+  fi
+}
+UDP4='IP 198.51.100.53.9 > 203.0.113.2.40000: UDP, length 5'
+FRAG4='IP 198.51.100.53 > 203.0.113.2: ip-proto-17 1480'
+FIN4='IP 198.51.100.53.18086 > 203.0.113.2.40000: Flags [F.], seq 1, ack 2, win 64, length 0'
+expect_cap "a stray pod-side TCP FIN is not counted as a leaked v4 pod datagram" 1 v4 198.51.100.53 "${UDP4}
+${FIN4}"
+expect_cap "v4 UDP first and non-first fragments are still counted" 3 v4 198.51.100.53 "${UDP4}
+${FRAG4}
+${FRAG4}
+${FIN4}"
+expect_cap "a stray pod-side TCP FIN is not counted as a leaked v6 pod datagram" 1 v6 2001:db8:5::a "IP6 2001:db8:5::a.9 > 2001:db8:5::2.40000: UDP, length 5
+IP6 2001:db8:5::a.18086 > 2001:db8:5::2.40000: Flags [F.], seq 1, ack 2, win 64, length 0"
+expect_cap "v6 fragments (first and non-first) are still counted" 2 v6 2001:db8:5::a "IP6 2001:db8:5::a > 2001:db8:5::2: frag (0|1448) 9 > 9: UDP, length 4000
+IP6 2001:db8:5::a > 2001:db8:5::2: frag (1448|1448)"
+
 exit "$fail"
