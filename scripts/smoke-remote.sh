@@ -2200,7 +2200,28 @@ if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reac
   fragreply_fail() {
     echo "FAIL: $1" >&2
     cat "$FRAGREPLY_CAP" >&2
+    echo "--- host neighbours" >&2
+    ip neigh show >&2 || true
+    ip -6 neigh show >&2 || true
+    echo "--- client neighbours" >&2
+    ip netns exec smoke-client ip neigh show >&2 || true
+    ip netns exec smoke-client ip -6 neigh show >&2 || true
+    echo "--- link stats" >&2
+    ip -s link show smoke-veth0 >&2 || true
+    ip netns exec smoke-client ip -s link show smoke-veth1 >&2 || true
     exit 1
+  }
+  # The in-cluster controls send to an address only a static neighbour entry
+  # can resolve (the client will not answer ARP/NDP from the pod source), so a
+  # lost entry would read as a dropped fragment burst.
+  assert_static_neigh() { # <v4|v6> <addr>
+    local flag="-4" entry
+    [ "$1" = v6 ] && flag="-6"
+    entry=$(ip "$flag" neigh show "$2" dev smoke-veth0)
+    case "$entry" in
+      *lladdr*PERMANENT*) ;;
+      *) fragreply_fail "static neighbour for $2 on smoke-veth0 is '${entry:-absent}', not PERMANENT: the control would stall on ARP/NDP the client never answers" ;;
+    esac
   }
   # <label> <v4|v6> <src> <dst>: the pod-side source sends one 4000-byte UDP
   # datagram (DF clear) over the 1500-MTU veth, i.e. 3 fragments.
@@ -2261,12 +2282,14 @@ if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reac
 
   drops_before=$(front_misses_slot 3)
   start_client_capture incluster4
+  assert_static_neigh v4 "$INCLUSTER_IP"
   send_big x v4 "$POD_IP" "$INCLUSTER_IP"
   stop_client_capture fragreply_delivered v4 "$POD_IP"
   expect_delivered "FRAGREPLY-CONTROL-INCLUSTER-V4" v4 "$POD_IP"
 
   drops_before=$(front_misses_slot 3)
   start_client_capture incluster6
+  assert_static_neigh v6 "$INCLUSTER_IP6"
   send_big x v6 "$POD6_A" "$INCLUSTER_IP6"
   stop_client_capture fragreply_delivered v6 "$POD6_A"
   expect_delivered "FRAGREPLY-CONTROL-INCLUSTER-V6" v6 "$POD6_A"
