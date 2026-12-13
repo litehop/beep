@@ -642,6 +642,7 @@ if [ "$src_deny_rc" -eq 0 ] || [ -n "$src_deny_body" ] || [ -s "$SRC_DENY_BACKEN
 fi
 echo "SOURCE-RANGES: PASS (client ${CLIENT_IP} admitted by ${SRC_ALLOW_RANGE} on front port ${SRC_ALLOW_FRONT_PORT}; refused by ${SRC_DENY_RANGE} on front port ${SRC_DENY_FRONT_PORT}, backend saw 0 bytes)"
 
+aff_request_seen() { [ -s /tmp/beep-smoke-affinity-a ] || [ -s /tmp/beep-smoke-affinity-b ]; }
 echo "==> ClientIP affinity: ${AFF_CONNECTIONS} new connections from one client IP to a two-pod front must all reach one pod"
 # Each iteration listens on both pods, makes ONE new connection from the
 # client netns (fresh ephemeral source port), and reads which pod got it.
@@ -660,6 +661,9 @@ for ((i = 0; i < AFF_CONNECTIONS; i++)); do
     echo "FAIL: affinity connection $i got '$aff_body', expected 'OK'" >&2
     exit 1
   }
+  # nc sends the reply before it writes the received request to its output
+  # file, so curl can return first; an immediate -s check races that write.
+  poll_until 5 aff_request_seen || true
   if [ -s /tmp/beep-smoke-affinity-a ]; then
     aff_hits_a=$((aff_hits_a + 1))
   elif [ -s /tmp/beep-smoke-affinity-b ]; then
@@ -1318,7 +1322,7 @@ wait_for_port_free "$CAP_TARGET_PORT" 5 "$POD_IP"
 nohup socat "TCP-LISTEN:${CAP_TARGET_PORT},bind=${POD_IP},fork,reuseaddr" "SYSTEM:echo FULLLEG-banner; exec cat" >/dev/null 2>&1 &
 disown
 wait_for_listener "$CAP_TARGET_PORT" 5 "$POD_IP"
-nohup socat "UDP-RECVFROM:${CAP_UDP_TARGET_PORT},bind=${POD_IP},fork" "SYSTEM:exec cat # FULLLEG" >/dev/null 2>&1 &
+nohup socat "UDP4-RECVFROM:${CAP_UDP_TARGET_PORT},bind=${POD_IP},fork" "SYSTEM:exec cat # FULLLEG" >/dev/null 2>&1 &
 disown
 wait_for_listener "$CAP_UDP_TARGET_PORT" 5 "$POD_IP"
 
