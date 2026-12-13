@@ -659,6 +659,26 @@ fn tcp_flags_direct(ctx: &TcContext, proto: u8, l4_off: usize) -> Option<u8> {
     }
 }
 
+/// Pulls the packet's IP and L4 headers into the linear head (`TCP` through
+/// its ack and flags, `UDP` whole) so `load_direct` can read them. Fail-closed:
+/// a packet too short for its own header cannot be parsed. Invalidates every
+/// earlier packet pointer, so call it before any `load_direct`.
+#[inline(always)]
+fn pull_l4_head(ctx: &TcContext, l4_off: usize, proto: u8) -> Option<()> {
+    let l4_len = if proto == IPPROTO_TCP { 20 } else { 8 };
+    ctx.pull_data((l4_off + l4_len) as u32).ok()
+}
+
+/// `tcp_flags_direct` for headers `pull_l4_head` already made linear.
+#[inline(always)]
+fn tcp_flags_head(ctx: &TcContext, proto: u8, l4_off: usize) -> Option<u8> {
+    if proto == IPPROTO_TCP {
+        load_direct(ctx, l4_off + 13)
+    } else {
+        Some(0)
+    }
+}
+
 #[inline(always)]
 fn uplink_config_get(ifindex: u32) -> Option<UplinkConfig> {
     // SAFETY: as `flow_table_get_forward`.
@@ -1549,14 +1569,16 @@ fn try_geneve_decap_forward_v4(
     if proto != IPPROTO_TCP && proto != IPPROTO_UDP {
         return Some(TC_ACT_OK);
     }
-    if ipv4_fragment(u16::from_be(ctx.load(IP_FRAG).ok()?)) != Ipv4Fragment::Whole {
+    pull_l4_head(ctx, L4_OFF, proto)?;
+    if ipv4_fragment(u16::from_be(load_direct(ctx, IP_FRAG)?)) != Ipv4Fragment::Whole {
         return Some(TC_ACT_SHOT);
     }
 
-    let client_ip: u32 = ctx.load(IP_SRC).ok()?;
-    let client_port: u16 = ctx.load(L4_SPORT).ok()?;
-    let front_ip: u32 = ctx.load(IP_DST).ok()?; // captured before rewrite
-    let front_port: u16 = ctx.load(L4_DPORT).ok()?; // captured before rewrite
+    let client_ip: u32 = load_direct(ctx, IP_SRC)?;
+    let client_port: u16 = load_direct(ctx, L4_SPORT)?;
+    let front_ip: u32 = load_direct(ctx, IP_DST)?; // captured before rewrite
+    let front_port: u16 = load_direct(ctx, L4_DPORT)?; // captured before rewrite
+    let tcp_flags = tcp_flags_head(ctx, proto, L4_OFF)?;
 
     let client_ip_v6 = ipv4_mapped_v6(client_ip);
     let front_ip_v6 = ipv4_mapped_v6(front_ip);
@@ -1680,14 +1702,7 @@ fn try_geneve_decap_forward_v4(
         _pad: 0,
         flags: 0,
     };
-    if !commit_reverse_row(
-        ctx,
-        L4_OFF,
-        &rev_key,
-        rev_value,
-        proto,
-        tcp_flags_direct(ctx, proto, L4_OFF)?,
-    )? {
+    if !commit_reverse_row(ctx, L4_OFF, &rev_key, rev_value, proto, tcp_flags)? {
         return Some(TC_ACT_SHOT);
     }
 
@@ -1742,10 +1757,12 @@ fn try_geneve_decap_forward_v6(
         return Some(TC_ACT_OK);
     }
 
-    let client_ip_v6: [u8; 16] = ctx.load(IP6_SRC).ok()?;
-    let client_port: u16 = ctx.load(L4_SPORT_V6).ok()?;
-    let front_ip_v6: [u8; 16] = ctx.load(IP6_DST).ok()?; // captured before rewrite
-    let front_port: u16 = ctx.load(L4_DPORT_V6).ok()?; // captured before rewrite
+    pull_l4_head(ctx, L4_OFF_V6, proto)?;
+    let client_ip_v6: [u8; 16] = load_direct(ctx, IP6_SRC)?;
+    let client_port: u16 = load_direct(ctx, L4_SPORT_V6)?;
+    let front_ip_v6: [u8; 16] = load_direct(ctx, IP6_DST)?; // captured before rewrite
+    let front_port: u16 = load_direct(ctx, L4_DPORT_V6)?; // captured before rewrite
+    let tcp_flags = tcp_flags_head(ctx, proto, L4_OFF_V6)?;
 
     let port_memo_key = encode_flow_key(
         client_ip_v6,
@@ -1815,14 +1832,7 @@ fn try_geneve_decap_forward_v6(
         _pad: 0,
         flags: 0,
     };
-    if !commit_reverse_row(
-        ctx,
-        L4_OFF_V6,
-        &rev_key,
-        rev_value,
-        proto,
-        tcp_flags_direct(ctx, proto, L4_OFF_V6)?,
-    )? {
+    if !commit_reverse_row(ctx, L4_OFF_V6, &rev_key, rev_value, proto, tcp_flags)? {
         return Some(TC_ACT_SHOT);
     }
 
@@ -1994,14 +2004,16 @@ fn try_geneve_decap_return_v4(
     if proto != IPPROTO_TCP && proto != IPPROTO_UDP {
         return Some(TC_ACT_OK);
     }
-    if ipv4_fragment(u16::from_be(ctx.load(IP_FRAG).ok()?)) != Ipv4Fragment::Whole {
+    pull_l4_head(ctx, L4_OFF, proto)?;
+    if ipv4_fragment(u16::from_be(load_direct(ctx, IP_FRAG)?)) != Ipv4Fragment::Whole {
         return Some(TC_ACT_SHOT);
     }
 
-    let pod_ip: u32 = ctx.load(IP_SRC).ok()?;
-    let target_port: u16 = ctx.load(L4_SPORT).ok()?;
-    let client_ip: u32 = ctx.load(IP_DST).ok()?;
-    let client_port: u16 = ctx.load(L4_DPORT).ok()?;
+    let pod_ip: u32 = load_direct(ctx, IP_SRC)?;
+    let target_port: u16 = load_direct(ctx, L4_SPORT)?;
+    let client_ip: u32 = load_direct(ctx, IP_DST)?;
+    let client_port: u16 = load_direct(ctx, L4_DPORT)?;
+    let tcp_flags = tcp_flags_head(ctx, proto, L4_OFF)?;
 
     let client_ip_v6 = ipv4_mapped_v6(client_ip);
     // Untagged: only FWD_PENDING (never merged into FLOW_TABLE, see its doc
@@ -2026,7 +2038,6 @@ fn try_geneve_decap_return_v4(
     // admitted on (stamped by `try_uplink_ingress_headers` at mint time)
     // MUST already be sitting in this same lookup
     // (`docs/decisions/servicelb-multi-symmetric-uplink.md`).
-    let tcp_flags = tcp_flags_direct(ctx, proto, L4_OFF)?;
     let forward_value = forward_row_for_return(ctx, L4_OFF, key, fwd_key, proto, tcp_flags);
     let ingress_ifindex = forward_value?.ingress_ifindex;
 
@@ -2087,10 +2098,12 @@ fn try_geneve_decap_return_v6(
         return Some(TC_ACT_OK);
     }
 
-    let pod_ip_v6: [u8; 16] = ctx.load(IP6_SRC).ok()?;
-    let target_port: u16 = ctx.load(L4_SPORT_V6).ok()?;
-    let client_ip_v6: [u8; 16] = ctx.load(IP6_DST).ok()?;
-    let client_port: u16 = ctx.load(L4_DPORT_V6).ok()?;
+    pull_l4_head(ctx, L4_OFF_V6, proto)?;
+    let pod_ip_v6: [u8; 16] = load_direct(ctx, IP6_SRC)?;
+    let target_port: u16 = load_direct(ctx, L4_SPORT_V6)?;
+    let client_ip_v6: [u8; 16] = load_direct(ctx, IP6_DST)?;
+    let client_port: u16 = load_direct(ctx, L4_DPORT_V6)?;
+    let tcp_flags = tcp_flags_head(ctx, proto, L4_OFF_V6)?;
 
     let key = encode_tcp_flow_key(client_ip_v6, client_port, front_ip_v6, front_port, proto);
     let fwd_key = encode_flow_key(
@@ -2101,7 +2114,6 @@ fn try_geneve_decap_return_v6(
         proto,
         FlowDirection::Forward,
     );
-    let tcp_flags = tcp_flags_direct(ctx, proto, L4_OFF_V6)?;
     let forward_value = forward_row_for_return(ctx, L4_OFF_V6, key, fwd_key, proto, tcp_flags);
     let ingress_ifindex = forward_value?.ingress_ifindex;
 
