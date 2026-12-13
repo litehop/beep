@@ -93,7 +93,7 @@ $ ip link add geneve0 type geneve external innerprotoinherit
 $ ip link set geneve0 up
 ```
 
-`innerprotoinherit` (Linux >= 5.18) drops the inner Ethernet header; without it the dataplane, which parses L3 at offset 0, drops every packet. The loader checks this, refuses to start on an Ethernet `geneve0`, and otherwise only attaches classifiers to it — it doesn't create the device for you.
+`innerprotoinherit` (Linux >= 5.18) drops the inner Ethernet header. The dataplane parses L3 at offset 0; on an Ethernet `geneve0` (kernel 6.12, one TCP round trip) the encapsulated SYN carries an inner Ethernet header (Geneve protocol type TEB), is never delivered to the backend, and the client times out. The loader checks this, refuses to start on an Ethernet `geneve0`, and otherwise only attaches classifiers to it — it doesn't create the device for you.
 
 You need `CAP_BPF` and `CAP_NET_ADMIN` (root today, or the DaemonSet's intended capability set in later phases). On a successful run, the loader attaches all three classifiers, populates the fixture maps, and pins each link under `--pin-dir`.
 

@@ -6,7 +6,7 @@
 //! caught by a fixture-driven unit test instead of only showing up as
 //! silent misrouting against a live cluster.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use beep::front_swap::DesiredFront;
@@ -584,7 +584,7 @@ fn front_key(front_ip: IpAddr, port: &ServicePort) -> LbFrontKey {
 /// to this condition can't silently drift between the admit path and its
 /// negated, observational complement below.
 fn is_admitted(ep: &Endpoint, node: &NodeContext) -> bool {
-    node.pod_cidr.contains(ep.pod_ip) || ep.node_addrs.contains(&ep.pod_ip)
+    pod_ip_admitted(ep.pod_ip, &ep.node_addrs, node)
 }
 
 /// Whether `ep` runs on this node: its hosting node's address set contains
@@ -631,17 +631,37 @@ pub fn pod_targets_for_node(slices: &[EndpointSliceView], node: &NodeContext) ->
 /// when the endpoint leaves every slice. Unlike `pod_targets_for_node` this is
 /// cluster-wide: the conntrack pins a node holds for a flow name the backend
 /// pod, which is usually on another node.
+///
+/// An IP reported with two different uids is ambiguous: it keeps no uid (so it
+/// can never read as a reuse) and is returned in the second element, whatever
+/// order the reports arrive in. A report without a uid makes no claim.
 pub fn cluster_backends(
     endpoints: impl IntoIterator<Item = (IpAddr, Option<String>)>,
-) -> HashMap<[u8; 16], Option<String>> {
-    let mut backends: HashMap<[u8; 16], Option<String>> = HashMap::new();
+) -> (HashMap<[u8; 16], Option<String>>, BTreeSet<IpAddr>) {
+    let mut claims: HashMap<IpAddr, BTreeSet<String>> = HashMap::new();
     for (pod_ip, pod_uid) in endpoints {
-        let uid = backends.entry(wire_ip_v6(pod_ip)).or_default();
-        if uid.is_none() {
-            *uid = pod_uid;
-        }
+        claims.entry(pod_ip).or_default().extend(pod_uid);
     }
-    backends
+    let mut ambiguous = BTreeSet::new();
+    let backends = claims
+        .into_iter()
+        .map(|(ip, mut uids)| {
+            let uid = if uids.len() > 1 {
+                ambiguous.insert(ip);
+                None
+            } else {
+                uids.pop_first()
+            };
+            (wire_ip_v6(ip), uid)
+        })
+        .collect();
+    (backends, ambiguous)
+}
+
+/// Whether a pod at `pod_ip` hosted on a node holding `node_addrs` could be a
+/// real pod of this cluster: the admission test, usable without an `Endpoint`.
+pub fn pod_ip_admitted(pod_ip: IpAddr, node_addrs: &[IpAddr], node: &NodeContext) -> bool {
+    node.pod_cidr.contains(pod_ip) || node_addrs.contains(&pod_ip)
 }
 
 /// The observational complement of `pod_targets_for_node`: every
@@ -1563,6 +1583,31 @@ mod tests {
         );
     }
 
+    // A tenant's slice naming another tenant's pod IP under a made-up uid must
+    // not turn the victim's uid into a "reuse" that sweeps its flows, and the
+    // outcome must not depend on which Service is iterated first.
+    #[test]
+    fn conflicting_uids_for_one_ip_leave_it_without_a_uid_in_either_order() {
+        let ip: IpAddr = Ipv4Addr::new(10, 244, 0, 9).into();
+        let report = |uid: Option<&str>| (ip, uid.map(str::to_owned));
+        for reports in [
+            [report(Some("victim")), report(Some("fake")), report(None)],
+            [report(Some("fake")), report(None), report(Some("victim"))],
+        ] {
+            let (backends, ambiguous) = cluster_backends(reports);
+            assert_eq!(
+                backends[&wire_ip_v6(ip)],
+                None,
+                "ambiguous uid must be dropped"
+            );
+            assert_eq!(ambiguous, BTreeSet::from([ip]));
+        }
+        let (agreeing, ambiguous) =
+            cluster_backends([report(Some("same")), report(None), report(Some("same"))]);
+        assert_eq!(agreeing[&wire_ip_v6(ip)].as_deref(), Some("same"));
+        assert!(ambiguous.is_empty(), "two Services on one real pod agree");
+    }
+
     // The ingress node pins flows to backends hosted anywhere, so its departed/
     // reused sweep must see every backend, not just the local ones, and a pod
     // that is merely unready (terminating, or flapping its probe) must stay
@@ -1579,11 +1624,12 @@ mod tests {
         unready.ready = false;
         let anonymous = ready_endpoint(Ipv4Addr::new(10, 244, 1, 11), other_node, vec![8080]);
 
-        let backends = cluster_backends(
+        let (backends, ambiguous) = cluster_backends(
             [local, remote, unready, anonymous]
                 .into_iter()
                 .map(|ep| (ep.pod_ip, ep.pod_uid)),
         );
+        assert!(ambiguous.is_empty());
 
         let wire =
             |third: u8, last: u8| wire_ip_v6(IpAddr::V4(Ipv4Addr::new(10, 244, third, last)));

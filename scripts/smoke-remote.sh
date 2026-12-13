@@ -636,12 +636,16 @@ src_allow_body=$(ip netns exec smoke-client curl -sS -m 5 "http://${FRONT_IP}:${
 src_deny_body=""
 src_deny_rc=0
 src_deny_body=$(ip netns exec smoke-client curl -sS -m 3 "http://${FRONT_IP}:${SRC_DENY_FRONT_PORT}/" 2>/dev/null) || src_deny_rc=$?
+# Negative check: nc may write a received request after replying, so wait a
+# fixed window rather than test once; a late hit then fails instead of passing.
+sleep 1
 if [ "$src_deny_rc" -eq 0 ] || [ -n "$src_deny_body" ] || [ -s "$SRC_DENY_BACKEND_LOG" ]; then
   echo "FAIL: client ${CLIENT_IP} is outside ${SRC_DENY_RANGE} but reached the backend via front ${FRONT_IP}:${SRC_DENY_FRONT_PORT} (curl rc=$src_deny_rc, body='$src_deny_body', backend saw: $(wc -c < "$SRC_DENY_BACKEND_LOG") bytes) -- loadBalancerSourceRanges is not enforced" >&2
   exit 1
 fi
 echo "SOURCE-RANGES: PASS (client ${CLIENT_IP} admitted by ${SRC_ALLOW_RANGE} on front port ${SRC_ALLOW_FRONT_PORT}; refused by ${SRC_DENY_RANGE} on front port ${SRC_DENY_FRONT_PORT}, backend saw 0 bytes)"
 
+aff_request_seen() { [ -s /tmp/beep-smoke-affinity-a ] || [ -s /tmp/beep-smoke-affinity-b ]; }
 echo "==> ClientIP affinity: ${AFF_CONNECTIONS} new connections from one client IP to a two-pod front must all reach one pod"
 # Each iteration listens on both pods, makes ONE new connection from the
 # client netns (fresh ephemeral source port), and reads which pod got it.
@@ -660,6 +664,9 @@ for ((i = 0; i < AFF_CONNECTIONS; i++)); do
     echo "FAIL: affinity connection $i got '$aff_body', expected 'OK'" >&2
     exit 1
   }
+  # nc sends the reply before it writes the received request to its output
+  # file, so curl can return first; an immediate -s check races that write.
+  poll_until 5 aff_request_seen || true
   if [ -s /tmp/beep-smoke-affinity-a ]; then
     aff_hits_a=$((aff_hits_a + 1))
   elif [ -s /tmp/beep-smoke-affinity-b ]; then
@@ -1318,7 +1325,7 @@ wait_for_port_free "$CAP_TARGET_PORT" 5 "$POD_IP"
 nohup socat "TCP-LISTEN:${CAP_TARGET_PORT},bind=${POD_IP},fork,reuseaddr" "SYSTEM:echo FULLLEG-banner; exec cat" >/dev/null 2>&1 &
 disown
 wait_for_listener "$CAP_TARGET_PORT" 5 "$POD_IP"
-nohup socat "UDP-RECVFROM:${CAP_UDP_TARGET_PORT},bind=${POD_IP},fork" "SYSTEM:exec cat # FULLLEG" >/dev/null 2>&1 &
+nohup socat "UDP4-RECVFROM:${CAP_UDP_TARGET_PORT},bind=${POD_IP},fork" "SYSTEM:exec cat # FULLLEG" >/dev/null 2>&1 &
 disown
 wait_for_listener "$CAP_UDP_TARGET_PORT" 5 "$POD_IP"
 
@@ -1887,8 +1894,7 @@ sleep 1
   exit 1
 }
 printf 'NEWFLOW' | ip netns exec smoke-client nc -u -q0 -p "$((PEND_CLIENT_PORT + 1))" "$FRONT_IP" "$PEND_FRONT_PORT" 2>/dev/null || true
-sleep 1
-grep -q NEWFLOW "$PEND_BACKEND_OUT" || {
+poll_until 5 grep -q NEWFLOW "$PEND_BACKEND_OUT" 2>/dev/null || {
   echo "FAIL: a NEW flow to the re-pointed UDP front never reached the new endpoint (backend saw: '$(cat "$PEND_BACKEND_OUT" 2>/dev/null)') -- without this the pending-pin check above could pass because the front was never re-pointed" >&2
   exit 1
 }
@@ -1968,7 +1974,7 @@ nohup ip netns exec smoke-client timeout 6 nc -l -N "$CLIENT_IP" "$NODE_EGRESS_P
 disown
 wait_for_listener "$NODE_EGRESS_PORT" 5 "$CLIENT_IP" smoke-client
 echo "node-egress-payload" | nc -s "$FRONT_IP" -w 3 "$CLIENT_IP" "$NODE_EGRESS_PORT" >/dev/null 2>&1 || true
-sleep 0.5
+poll_until 5 grep -q "node-egress-payload" "$NODE_EGRESS_OUT" || true
 bpftool map delete pinned "$PIN_DIR/POD_TARGETS" key $NODE_EGRESS_KEY || true
 grep -q "node-egress-payload" "$NODE_EGRESS_OUT" || {
   echo "FAIL: a fresh connection from the node's own address ${FRONT_IP} (present in POD_TARGETS like a hostNetwork backend) never reached ${CLIENT_IP}:${NODE_EGRESS_PORT} -- hook 3 must pass anything that is not a FLOW_TABLE reverse hit, otherwise the node's own SSH/kubelet egress dies on a hostNetwork-backend node" >&2
