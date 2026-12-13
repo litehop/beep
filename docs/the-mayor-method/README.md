@@ -176,13 +176,13 @@ The **canonical 5-command quality gate** (from `.github/workflows/ci.yaml`'s
 `fmt`, `lint-matrix`, `test-matrix`, and `memory-smoke` jobs, byte-exact) is:
 
 1. `cargo fmt --check`
-2. `cargo clippy --tests -- -D warnings`
-3. `cargo test -p beep-common`
-4. `cd ebpf && cargo clippy --release --target bpfel-unknown-none -Z build-std=core -- -D warnings`
-5. `cargo build --release`
+2. `cargo clippy --locked --tests -- -D warnings`
+3. `cargo test --locked -p beep-common`
+4. `cd ebpf && cargo clippy --locked --release --target bpfel-unknown-none -Z build-std=core -- -D warnings`
+5. `cargo build --locked --release`
 
 Steps 2, 4, and 5 need a Linux toolchain and `bpf-linker`; on macOS only the
-**macOS-host subset** — `cargo fmt --check` and `cargo test -p beep-common`
+**macOS-host subset** — `cargo fmt --check` and `cargo test --locked -p beep-common`
 — runs. Workers on macOS run the subset locally and let CI's `fmt` +
 `lint-gate` + `test-gate` + `memory-smoke` jobs enforce the full gate on the PR.
 

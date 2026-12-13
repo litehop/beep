@@ -154,14 +154,14 @@ Requires a nightly toolchain with `rust-src` (pinned in `rust-toolchain.toml`)
 and `bpf-linker` on `PATH` (`cargo install bpf-linker` or an aya-rs prebuilt).
 
 ```bash
-cargo build --release        # build.rs cross-builds beep-ebpf and embeds it
-cargo test -p beep-common    # host unit/regression tests (run on any host)
-cd ebpf && cargo clippy --release --target bpfel-unknown-none -Z build-std=core
+cargo build --locked --release        # build.rs cross-builds beep-ebpf and embeds it
+cargo test --locked -p beep-common    # host unit/regression tests (run on any host)
+cd ebpf && cargo clippy --locked --release --target bpfel-unknown-none -Z build-std=core
 ```
 
 The loader (`beep`) links Linux-only syscalls (`bpf(2)`, netlink) and only
 builds/runs on **Linux** — build and smoke-test it in CI or a Linux/Lima VM, not
-on macOS. `cargo test -p beep-common` is the only cargo step that runs on macOS.
+on macOS. `cargo test --locked -p beep-common` is the only cargo step that runs on macOS.
 Load-and-round-trip smoke: `scripts/smoke.sh [--vm <lima-vm>]` locally; CI runs
 `scripts/smoke-remote.sh`.
 

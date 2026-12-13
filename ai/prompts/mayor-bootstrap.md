@@ -27,11 +27,11 @@ section is index-only (pull-on-demand via `bd recall <key>`) — see CLAUDE.md
 
 **Quality gate.** The canonical gate is the 5 commands CI's `fmt` /
 `lint-matrix` / `test-matrix` / `memory-smoke` jobs run, byte-exact: (1)
-`cargo fmt --check` (2) `cargo clippy --tests -- -D warnings` (3) `cargo test
--p beep-common` (4) `cd ebpf && cargo clippy --release --target
-bpfel-unknown-none -Z build-std=core -- -D warnings` (5) `cargo build
+`cargo fmt --check` (2) `cargo clippy --locked --tests -- -D warnings` (3) `cargo test --locked
+-p beep-common` (4) `cd ebpf && cargo clippy --locked --release --target
+bpfel-unknown-none -Z build-std=core -- -D warnings` (5) `cargo build --locked
 --release`. The loader and steps 2/4/5 are Linux-only; on macOS run the
-subset `cargo fmt --check` + `cargo test -p beep-common` and leave the rest
+subset `cargo fmt --check` + `cargo test --locked -p beep-common` and leave the rest
 to CI / a Lima VM. Required merge-queue checks: `test-gate`, `lint-gate`,
 `memory-smoke`, `fmt` — all four must be green before a PR merges.
 
@@ -91,7 +91,7 @@ script's pattern extraction) — fall back to a manual grep.
 For any bead that touches the eBPF dataplane (`ebpf/`, `common/`, or the
 map-population/attach paths in `src/main.rs`), inject the Lima VM protocol
 block from `mayor-dispatch-template.md` and require a `scripts/smoke.sh --vm
-<assigned>` pass in the worker's return — `cargo test -p beep-common` alone
+<assigned>` pass in the worker's return — `cargo test --locked -p beep-common` alone
 does not exercise the loaded programs. Assign each such worker one Lima VM
 from the fixed pool: `beep-smoke` for single-node dataplane beads,
 `beep-node-a` + `beep-node-b` paired for cross-node WireGuard beads (the

@@ -180,7 +180,7 @@ beads — the Lima VM protocol block>
 jobs run — the same gate `.claude/settings.json`'s `PreToolUse Bash` hook,
 `.githooks/pre-push`, and worker.md's Workflow step 5 all carry. On a macOS
 host only `cargo fmt
---check` + `cargo test -p beep-common` run locally; CI enforces the full
+--check` + `cargo test --locked -p beep-common` run locally; CI enforces the full
 gate on the PR. Change it in all four places together —
 `scripts/test-quality-gate-consistency.sh` guards the drift.
 
@@ -222,12 +222,12 @@ Quality gate — mandatory, run in this exact order, paste output into return
 `test-matrix` / `memory-smoke` jobs):
 ```bash
 cargo fmt --check
-cargo clippy --tests -- -D warnings
-cargo test -p beep-common
-(cd ebpf && cargo clippy --release --target bpfel-unknown-none -Z build-std=core -- -D warnings)
-cargo build --release
+cargo clippy --locked --tests -- -D warnings
+cargo test --locked -p beep-common
+(cd ebpf && cargo clippy --locked --release --target bpfel-unknown-none -Z build-std=core -- -D warnings)
+cargo build --locked --release
 ```
-On macOS only `cargo fmt --check` and `cargo test -p beep-common` run
+On macOS only `cargo fmt --check` and `cargo test --locked -p beep-common` run
 (the rest is Linux-only — the loader links Linux-only syscalls and the
 `ebpf/` crate cross-builds for `bpfel-unknown-none`); CI runs the full
 five-command gate on every PR regardless of dev host.
@@ -471,8 +471,8 @@ a genuine, passing dual-stack cross-node round trip built on it.
 ### Verification protocol
 
 - **Host gate always.** The Shape 1 five-command sequence
-  (`cargo fmt --check` → `cargo clippy --tests` → `cargo test -p beep-common`
-  → `ebpf/`'s cross-target clippy → `cargo build --release`) runs for every
+  (`cargo fmt --check` → `cargo clippy --locked --tests` → `cargo test --locked -p beep-common`
+  → `ebpf/`'s cross-target clippy → `cargo build --locked --release`) runs for every
   bead, dataplane or not — it's the only Linux-only-safe subset that also
   runs (partially) on a macOS dev host.
 - **`scripts/smoke.sh --vm <assigned>` before opening the PR**, for any bead
