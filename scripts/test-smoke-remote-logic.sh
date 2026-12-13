@@ -167,4 +167,99 @@ else
   fail=1
 fi
 
+# The neigh/link monitor runs for the whole fixture; a monitor left behind on
+# exit would outlive the smoke run and hold the VM's netlink socket forever.
+eval "$(sed -n '/^stop_neigh_monitor() {/,/^}/p' "$SCRIPT_DIR/smoke-remote.sh")"
+declare -F stop_neigh_monitor >/dev/null || { echo "FAIL: stop_neigh_monitor not found in smoke-remote.sh" >&2; exit 1; }
+NEIGH_MON_PID_FILE="$TMP/neigh-monitor.pid"
+sleep 300 >/dev/null 2>&1 &
+NEIGH_MON_PID=$!
+echo "$NEIGH_MON_PID" >"$NEIGH_MON_PID_FILE"
+until [ "$(ps -o comm= -p "$NEIGH_MON_PID")" = sleep ]; do sleep 0.05; done
+stop_neigh_monitor
+if [ -e "$NEIGH_MON_PID_FILE" ]; then
+  echo "FAIL: stop_neigh_monitor left the PID file; a later cleanup could kill a recycled PID" >&2
+  fail=1
+else
+  echo "PASS: stop_neigh_monitor removes the PID file"
+fi
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  kill -0 "$NEIGH_MON_PID" 2>/dev/null || break
+  sleep 0.1
+done
+if kill -0 "$NEIGH_MON_PID" 2>/dev/null; then
+  echo "FAIL: stop_neigh_monitor left the monitor running" >&2
+  kill "$NEIGH_MON_PID" 2>/dev/null || true
+  fail=1
+else
+  echo "PASS: stop_neigh_monitor kills the monitor"
+fi
+eval "$(sed -n '/^kill_recorded_neigh_monitor() {/,/^}/p' "$SCRIPT_DIR/smoke-remote.sh")"
+declare -F kill_recorded_neigh_monitor >/dev/null || { echo "FAIL: kill_recorded_neigh_monitor not found in smoke-remote.sh" >&2; exit 1; }
+if [ -d /proc/self ]; then
+  # An unrelated process that recycled the recorded PID must survive cleanup.
+  sleep 300 >/dev/null 2>&1 &
+  decoy=$!
+  echo "$decoy" >"$NEIGH_MON_PID_FILE"
+  kill_recorded_neigh_monitor
+  if kill -0 "$decoy" 2>/dev/null; then
+    echo "PASS: cleanup leaves an unrelated process behind a stale PID alone"
+  else
+    echo "FAIL: cleanup killed an unrelated process that recycled the recorded PID" >&2
+    fail=1
+  fi
+  kill "$decoy" 2>/dev/null || true
+  if [ -e "$NEIGH_MON_PID_FILE" ]; then
+    echo "FAIL: cleanup left the PID file after skipping a non-monitor" >&2
+    fail=1
+  fi
+  # A real monitor (cmdline has ip, monitor, neigh) is killed.
+  (exec -a "ip -ts monitor neigh link" sleep 300) >/dev/null 2>&1 &
+  fake=$!
+  until tr '\0' ' ' <"/proc/$fake/cmdline" 2>/dev/null | grep -q monitor; do sleep 0.05; done
+  echo "$fake" >"$NEIGH_MON_PID_FILE"
+  kill_recorded_neigh_monitor
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$fake" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$fake" 2>/dev/null; then
+    echo "FAIL: cleanup did not kill an orphaned monitor; it would hold the netlink socket forever" >&2
+    kill "$fake" 2>/dev/null || true
+    fail=1
+  else
+    echo "PASS: cleanup kills an orphaned monitor from the PID file"
+  fi
+  if [ -e "$NEIGH_MON_PID_FILE" ]; then
+    echo "FAIL: cleanup left the PID file after killing the monitor" >&2
+    fail=1
+  fi
+else
+  echo "SKIP: kill_recorded_neigh_monitor checks need /proc (Linux only)"
+fi
+if grep -Fq 'pkill -f "nc -l -N ${POD_IP} ${TARGET_PORT}" 2>/dev/null' "$SCRIPT_DIR/smoke-remote.sh"; then
+  echo "PASS: cleanup's TARGET_PORT listener kill pattern is intact"
+else
+  echo "FAIL: cleanup's TARGET_PORT pkill is malformed; the first backend listener would outlive the run" >&2
+  fail=1
+fi
+if grep -Fq 'pkill -f "ip -ts monitor' "$SCRIPT_DIR/smoke-remote.sh"; then
+  echo "FAIL: cleanup kills the monitor by unanchored substring; it could hit unrelated processes" >&2
+  fail=1
+else
+  echo "PASS: cleanup kills the monitor by recorded PID, not by pattern"
+fi
+if grep -Eq "^trap '.*stop_neigh_monitor.*' EXIT" "$SCRIPT_DIR/smoke-remote.sh"; then
+  echo "PASS: the EXIT trap stops the monitor on success and failure"
+else
+  echo "FAIL: smoke-remote.sh's EXIT trap does not call stop_neigh_monitor" >&2
+  fail=1
+fi
+if grep -Fq 'tail -n 60 "$NEIGH_MON_LOG"' "$SCRIPT_DIR/smoke-remote.sh"; then
+  echo "PASS: fragreply_fail dumps the monitor log"
+else
+  echo "FAIL: fragreply_fail does not dump the monitor log" >&2
+  fail=1
+fi
+
 exit "$fail"
