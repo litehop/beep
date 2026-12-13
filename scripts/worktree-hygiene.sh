@@ -55,6 +55,9 @@
 #   /home/lima.guest/work, and legacy top-level build dirs for each running
 #   `beep-*` Lima VM. A VM above 80% (VM_DISK_THRESHOLD_PCT) is an anomaly.
 #
+# STEP G: report (never kill) beep loader processes older than 30 min on each
+#   running `beep-*` VM, one `[hygiene] stray-loader:` line each (anomaly).
+#
 # Exit codes: 0 = clean tick, nothing found. Non-zero = an anomaly for the
 # mayor to look at: a running beep-* VM above 80% disk (STEP F), or either a `git fetch`/`branch` failure in STEP B-D,
 # surfaced via this script's own `set -e` with git's own exit code, or STEP
@@ -506,6 +509,7 @@ step_f_vm_disk() {
     while IFS= read -r entry; do
       [ -n "$entry" ] || continue
       name="${entry##*/}"
+      name="${name#agent-}"
       if agent_id_is_live "$name" "$LIVE_AGENTS"; then
         echo "[hygiene] vm-dir: $vm $entry (live)"
       else
@@ -518,6 +522,58 @@ step_f_vm_disk() {
     done < <(limactl shell "$vm" -- sh -c 'ls -d /home/lima.guest/* 2>/dev/null | grep -v "/work$"' 2>/dev/null || true)
   done
   HYGIENE_ANOMALIES=$(( HYGIENE_ANOMALIES + over ))
+}
+
+# ---------------------------------------------------------------------------
+# STEP G -- stray beep loaders. REPORT ONLY (never kills). Flags any process
+# whose argv[0] is /tmp/beep* or /home/lima.guest/work/*/beep* and has run
+# longer than STRAY_LOADER_MIN_AGE_SECS; a work-dir loader is skipped when its
+# dir name is, in full, a live agent id. /tmp loaders have no owner and are
+# always flagged. Stray loaders share the smoke pin dir and interfaces with
+# later runs.
+# ---------------------------------------------------------------------------
+STRAY_LOADER_MIN_AGE_SECS="${STRAY_LOADER_MIN_AGE_SECS:-1800}"
+
+# Reads `ps -eo pid,etimes,args` output ($2) for VM $1 and prints one
+# `[hygiene] stray-loader:` line per flagged process.
+stray_loader_lines() {
+  local vm="$1" ps_out="$2" live_agents="$3"
+  local pid age argv0 rest owner
+  while read -r pid age argv0 rest; do
+    [[ "$pid" =~ ^[0-9]+$ && "$age" =~ ^[0-9]+$ ]] || continue
+    [ "$age" -gt "$STRAY_LOADER_MIN_AGE_SECS" ] || continue
+    case "$argv0" in
+      /tmp/beep*) ;;
+      /home/lima.guest/work/*/beep*)
+        owner="${argv0#/home/lima.guest/work/}"
+        owner="${owner%%/*}"
+        owner="${owner#agent-}"
+        if agent_id_is_live "$owner" "$live_agents"; then
+          continue
+        fi
+        ;;
+      *) continue ;;
+    esac
+    echo "[hygiene] stray-loader: $vm pid=$pid age=$(( age / 3600 ))h $argv0"
+  done <<< "$ps_out"
+}
+
+step_g_stray_loaders() {
+  command -v limactl >/dev/null 2>&1 || return 0
+  local vm vms ps_out lines
+  vms=$(limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null | awk '$2 == "Running" {print $1}')
+  for vm in $vms; do
+    case "$vm" in beep-*) ;; *) continue ;; esac
+    if ! ps_out=$(limactl shell "$vm" -- ps -eo pid,etimes,args 2>/dev/null </dev/null); then
+      echo "[hygiene] stray-loader: $vm ps unreadable -- inspect by hand"
+      HYGIENE_ANOMALIES=$(( HYGIENE_ANOMALIES + 1 ))
+      continue
+    fi
+    lines=$(stray_loader_lines "$vm" "$ps_out" "$LIVE_AGENTS")
+    [ -n "$lines" ] || continue
+    printf '%s\n' "$lines"
+    HYGIENE_ANOMALIES=$(( HYGIENE_ANOMALIES + $(printf '%s\n' "$lines" | wc -l) ))
+  done
 }
 
 main() {
@@ -586,6 +642,7 @@ main() {
   local e_rc=0
   step_e_stale_findings || e_rc=$?
   step_f_vm_disk
+  step_g_stray_loaders
   [ "$e_rc" -eq 0 ] && [ "$HYGIENE_ANOMALIES" -eq 0 ]
 }
 

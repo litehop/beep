@@ -873,6 +873,64 @@ assert "every STEP F limactl call is list or a shell running only df/du/ls" \
   "$(! grep -vE '^(list |shell [^ ]+ -- (df |sh -c (du|ls) ))' "$LIMACTL_LOG" | grep -q . && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
+# 11. STEP G -- stray loaders. Old standalone loaders hold the smoke pin dir
+#     and interfaces, so a later run silently attaches against stale state.
+# ---------------------------------------------------------------------------
+
+PS_CANNED=$'    PID ELAPSED COMMAND
+      1  225489 /usr/lib/systemd/systemd --system
+  11111  172800 /tmp/beep-old --iface eth0
+  11112  172800 /tmp/beep-proto2
+  22222    7200 /home/lima.guest/work/acef4368ec12a1860/beep --iface eth0
+  33333    7200 /home/lima.guest/work/acef4368ec12a1860extra/beep
+  44444     600 /tmp/beep-fresh
+  55555    7200 /usr/bin/other /tmp/beep-arg
+  66666    7200 /home/lima.guest/work/dead00/target/release/beep-smoke-helper'
+SG_OUT=$(call stray_loader_lines beep-smoke "$PS_CANNED" "acef4368ec12a1860")
+assert "/tmp loaders older than 30 min are flagged with pid and age in hours" \
+  "$(printf '%s' "$SG_OUT" | grep -qF '[hygiene] stray-loader: beep-smoke pid=11111 age=48h /tmp/beep-old' && printf '%s' "$SG_OUT" | grep -q 'pid=11112' && echo 1 || echo 0)"
+assert "a live worker's work-dir loader is not flagged -- fails if live workers get reported" \
+  "$(! printf '%s' "$SG_OUT" | grep -q 'pid=22222' && echo 1 || echo 0)"
+assert "live-agent match is on the full id, so a longer dir sharing the live id as prefix is flagged" \
+  "$(printf '%s' "$SG_OUT" | grep -q 'pid=33333' && echo 1 || echo 0)"
+assert "a loader under 30 min old is not flagged" \
+  "$(! printf '%s' "$SG_OUT" | grep -q 'pid=44444' && echo 1 || echo 0)"
+assert "only argv[0] is matched, not later arguments" \
+  "$(! printf '%s' "$SG_OUT" | grep -q 'pid=55555' && echo 1 || echo 0)"
+assert "a dead worker's old work-dir loader is flagged" \
+  "$(printf '%s' "$SG_OUT" | grep -q 'pid=66666' && echo 1 || echo 0)"
+SG_NONE=$(call stray_loader_lines beep-smoke "$PS_CANNED" "")
+assert "/tmp loaders are flagged even when the live set claims everything else" \
+  "$(printf '%s' "$(call stray_loader_lines beep-smoke "$PS_CANNED" "acef4368ec12a1860,dead00")" | grep -q 'pid=11111' && [ "$(printf '%s\n' "$SG_NONE" | wc -l)" -eq 5 ] && echo 1 || echo 0)"
+
+STUB_LIMACTL_STRAY="$SANDBOX_ROOT/stub-limactl-stray"
+mkdir -p "$STUB_LIMACTL_STRAY"
+cat > "$STUB_LIMACTL_STRAY/limactl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$LIMACTL_LOG"
+case "$1" in
+  list) printf 'beep-smoke Running\nbeep-node-a Stopped\nlima-other Running\n' ;;
+  shell)
+    case "$*" in
+      *df*) printf 'Use%%\n 30%%\n' ;;
+      *ps*) printf '    PID ELAPSED COMMAND\n  11111  172800 /tmp/beep-old\n' ;;
+    esac ;;
+esac
+EOF
+chmod +x "$STUB_LIMACTL_STRAY/limactl"
+: > "$LIMACTL_LOG"
+SG_RC=0
+SG_STEP=$(LIMACTL_LOG="$LIMACTL_LOG" PATH="$STUB_LIMACTL_STRAY:$PATH" bash "$SCRIPT" __call step_g_stray_loaders 2>&1) || SG_RC=$?
+assert "STEP G reports the stray on a running beep-* VM and probes nothing else" \
+  "$(printf '%s' "$SG_STEP" | grep -q 'stray-loader: beep-smoke pid=11111' && [ "$(grep -c '^shell' "$LIMACTL_LOG")" -eq 1 ] && echo 1 || echo 0)"
+assert "STEP G issues only list and a read-only ps (never kills)" \
+  "$(! grep -vE '^(list |shell beep-smoke -- ps -eo pid,etimes,args$)' "$LIMACTL_LOG" | grep -q . && echo 1 || echo 0)"
+SG_MAIN_RC=0
+(cd "$NLW_REPO" && DRY_RUN=1 WORKTREE_HYGIENE_REPO_ROOT="$NLW_REPO" LIMACTL_LOG="$LIMACTL_LOG" PATH="$STUB_LIMACTL_STRAY:$STUB_GH_EMPTY:$PATH" bash "$SCRIPT" --no-live-workers >/dev/null 2>&1) || SG_MAIN_RC=$?
+assert "worktree-hygiene exits non-zero when a stray loader exists -- the mayor must see it" \
+  "$([ "$SG_MAIN_RC" -ne 0 ] && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 echo ""
