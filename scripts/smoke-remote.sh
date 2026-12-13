@@ -1025,6 +1025,15 @@ remap_closed=$(remap_closed_flags)
   exit 1
 }
 kill -9 "$remap_srv_a" 2>/dev/null || true
+# The killed listener's accepted socket is orphaned (its client is gone) and
+# would retransmit its FIN to the client for minutes; destroy it silently.
+remap_orphan_socks() { ss -tanH sport = ":${REMAP_TARGET_PORT}" dport = ":${REMAP_CLIENT_PORT}" | grep -v TIME-WAIT || true; }
+ss -K -tan sport = ":${REMAP_TARGET_PORT}" dport = ":${REMAP_CLIENT_PORT}" >/dev/null 2>&1 || true
+remap_orphans_gone() { [ -z "$(remap_orphan_socks)" ]; }
+poll_until 5 remap_orphans_gone || {
+  echo "FAIL: the killed PORT-REMAP listener left a pod-side socket for ${REMAP_TARGET_PORT} -> client port ${REMAP_CLIENT_PORT}; its retransmitted FIN would land in a later capture: $(remap_orphan_socks)" >&2
+  exit 1
+}
 echo "PORT-REMAP: PASS in $((SECONDS - remap_started))s (both fronts round-tripped from client port ${REMAP_CLIENT_PORT}; port_memo value bytes 2..40 are zero; the closed connection's row is marked closed and the half-closed one stays live)"
 
 echo "==> demonstrating the anti-flush property: a burst of new-flow-only packets must never evict an established FLOW_TABLE entry"
@@ -2189,11 +2198,13 @@ if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reac
   }
   # Packets the client saw sourced from <addr>: an unfragmented or first
   # fragment prints `<addr>.<port> >`, a v6 first/non-first fragment or a v4
-  # non-first one prints `<addr> >`.
+  # non-first one prints `<addr> >`. TCP lines (`Flags [`) are excluded: only
+  # UDP/ICMP datagrams and fragments count, never a stray pod-side TCP segment.
   cap_from() { # <v4|v6> <addr>
-    local tag="IP"
+    local tag="IP" udp
     [ "$1" = v6 ] && tag="IP6"
-    echo $(($(grep -cF "$tag $2." "$FRAGREPLY_CAP" || true) + $(grep -cF "$tag $2 >" "$FRAGREPLY_CAP" || true)))
+    udp=$(grep -vF "Flags [" "$FRAGREPLY_CAP" || true)
+    echo $(($(grep -cF "$tag $2." <<<"$udp" || true) + $(grep -cF "$tag $2 >" <<<"$udp" || true)))
   }
   fragreply_drop_counted() { [ "$(($(front_misses_slot 3) - drops_before))" -ge 1 ] && [ "$(cap_from "$1" "$2")" -ge 1 ]; } # <v4|v6> <addr>: counted, and the unfragmented control was captured
   fragreply_delivered() { [ "$(cap_from "$1" "$2")" -ge 3 ]; } # <v4|v6> <addr>
