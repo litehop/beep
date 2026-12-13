@@ -247,6 +247,20 @@ NEIGH_MON_PID_FILE=/tmp/beep-smoke-neigh-monitor.pid
 NEIGH_MON_PID=""
 stop_neigh_monitor() {
   [ -n "$NEIGH_MON_PID" ] && kill "$NEIGH_MON_PID" 2>/dev/null || true
+  rm -f "$NEIGH_MON_PID_FILE"
+}
+
+# A recorded PID may have been recycled by an unrelated process: only kill it
+# if it is really an `ip ... monitor neigh` process.
+kill_recorded_neigh_monitor() {
+  local pid cmd
+  [ -r "$NEIGH_MON_PID_FILE" ] || return 0
+  pid=$(cat "$NEIGH_MON_PID_FILE")
+  cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || cmd=""
+  case "$cmd" in
+    *ip*monitor*neigh*) kill "$pid" 2>/dev/null || true ;;
+  esac
+  rm -f "$NEIGH_MON_PID_FILE"
 }
 
 cleanup() {
@@ -256,8 +270,8 @@ cleanup() {
   # blocked, since nothing else will ever write to this fifo.
   release_restart_signal
   pkill -f "$BIN" 2>/dev/null || true
-  [ -r "$NEIGH_MON_PID_FILE" ] && kill "$(cat "$NEIGH_MON_PID_FILE")" 2>/dev/null || true
-  rm -f "$NEIGH_MON_LOG" "$NEIGH_MON_PID_FILE"
+  kill_recorded_neigh_monitor
+  rm -f "$NEIGH_MON_LOG"
   pkill -f "nc -l -N ${POD_IP} ${TARGET_PORT}" 2>/dev/null || true
   pkill -f "nc -l -N ${POD_IP} ${TARGET_PORT2}" 2>/dev/null || true
   pkill -f "nc -l -N ${POD_IP} ${UPLINK2_TARGET_PORT}" 2>/dev/null || true
@@ -364,13 +378,14 @@ ip -6 route add "${INCLUSTER_IP6}/128" dev smoke-veth0
 # Static neighbours: the client would not answer ARP/NDP asked from a source
 # outside its subnet, and the capture needs the frames on the wire.
 client_mac=$(ip netns exec smoke-client cat /sys/class/net/smoke-veth1/address)
-ip neigh replace "${INCLUSTER_IP}" lladdr "$client_mac" dev smoke-veth0 nud permanent
-ip -6 neigh replace "${INCLUSTER_IP6}" lladdr "$client_mac" dev smoke-veth0 nud permanent
-# Timestamped neigh/link events for the fixture's lifetime: names whatever
-# deletes a PERMANENT entry mid-run; dumped by fragreply_fail.
+# Timestamped neigh/link events for the fixture's lifetime (started before the
+# PERMANENT entries so their creation is logged): names whatever deletes one
+# mid-run; dumped by fragreply_fail.
 ip -ts monitor neigh link >"$NEIGH_MON_LOG" 2>&1 &
 NEIGH_MON_PID=$!
 echo "$NEIGH_MON_PID" >"$NEIGH_MON_PID_FILE"
+ip neigh replace "${INCLUSTER_IP}" lladdr "$client_mac" dev smoke-veth0 nud permanent
+ip -6 neigh replace "${INCLUSTER_IP6}" lladdr "$client_mac" dev smoke-veth0 nud permanent
 
 echo "==> creating $UPLINK2_IFACE/$UPLINK2_PEER_IFACE + $UPLINK2_NETNS netns (second uplink, stands in for e.g. a WireGuard mesh alongside the public NIC above)"
 ip link add "$UPLINK2_IFACE" type veth peer name "$UPLINK2_PEER_IFACE"
