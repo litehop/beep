@@ -178,7 +178,7 @@ case "$node_arch" in
   *) echo "FAIL: unsupported node architecture '$node_arch' (want aarch64 or x86_64)" >&2; exit 1 ;;
 esac
 
-( cd "$REPO_ROOT" && "$REPO_ROOT/scripts/cargo-zigbuild.sh" --release -p beep-controller --target "$rust_target" )
+( cd "$REPO_ROOT" && "$REPO_ROOT/scripts/cargo-zigbuild.sh" --locked --release -p beep-controller --target "$rust_target" )
 mkdir -p "$REPO_ROOT/dist/linux/$goarch"
 cp "$REPO_ROOT/target/${rust_target%%.*}/release/beep-controller" "$REPO_ROOT/dist/linux/$goarch/beep-controller"
 
