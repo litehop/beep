@@ -23,9 +23,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loopback, multicast, link-local and broadcast are dropped), at most 4 per
   type; an address already claimed by another Node stays with the first
   claimant.
+- The controller logs a WARN, once per change, naming the Service and
+  EndpointSlice when it drops a v4-mapped (`::ffff:`) pod address. A
+  `loadBalancerSourceRanges` entry inside `::ffff:0:0/96` is now invalid (the
+  `InvalidSourceRanges` condition fires, the front admits nobody); write the
+  range in plain v4 notation.
+- When the desired `NODE_ALLOW` or `POD_TARGETS` set exceeds the pinned map's
+  capacity, the controller admits new entries in ascending key order and
+  refuses the rest by name (and fails the tick), instead of losing whichever
+  entries hash order tried last. Entries already in the map are never displaced.
 
 ### Fixed
 
+- An EndpointSlice author can no longer make the controller sweep another
+  tenant's flows by naming its pod IP with a made-up `targetRef.uid`. A uid is
+  only used when `targetRef.kind` is `Pod`, `targetRef.namespace` (if set)
+  is the slice's namespace, and the pod IP is admitted (inside `--pod-cidr` or
+  a hostNetwork address); an IP reported with two different uids keeps no uid
+  and logs a WARN. A genuinely reused IP is still swept. The sweep itself is
+  still not scoped to one Service's fronts.
 - A front with more than 65535 endpoints is refused whole instead of wrapping
   its endpoint count and aliasing slots.
 - The standalone loader exits non-zero, naming the fix command, when
