@@ -433,22 +433,60 @@ impl NodeAddrs {
     }
 }
 
+/// Most addresses of one type kept per Node; a dual-stack node needs two, and
+/// the rest of a longer list is dropped so one Node object cannot flood
+/// `NODE_ALLOW` or the front set.
+const MAX_ADDRS_PER_TYPE: usize = 4;
+
+/// Whether `ip` can be a peer or front address: a routable unicast address.
+/// The v4-mapped form is judged by its embedded v4 address.
+fn is_usable_node_addr(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    };
+    let reserved = ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || match ip {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
+            IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
+        };
+    !reserved
+}
+
 /// Parses every `type` address of a `Node` object; an address that fails to
-/// parse is logged and skipped, not silently dropped, so a malformed
-/// apiserver response stays diagnosable.
+/// parse or is not a usable unicast address is logged and skipped, not
+/// silently dropped, so a malformed apiserver response stays diagnosable.
 fn parse_addresses_of_type(addresses: &[Value], ty: &str) -> Vec<IpAddr> {
-    addresses
+    let mut out: Vec<IpAddr> = Vec::new();
+    for s in addresses
         .iter()
         .filter(|a| a["type"] == ty)
         .filter_map(|a| a["address"].as_str())
-        .filter_map(|s| match s.parse::<IpAddr>() {
-            Ok(ip) => Some(ip),
+    {
+        let ip = match s.parse::<IpAddr>() {
+            Ok(ip) => ip,
             Err(e) => {
                 eprintln!("controller: Node {ty} {s:?} failed to parse, dropping: {e}");
-                None
+                continue;
             }
-        })
-        .collect()
+        };
+        if out.contains(&ip) {
+            continue;
+        }
+        if !is_usable_node_addr(ip) {
+            eprintln!("controller: Node {ty} {s:?} is not a routable unicast address, dropping");
+        } else if out.len() >= MAX_ADDRS_PER_TYPE {
+            eprintln!(
+                "controller: Node {ty} {s:?} exceeds {MAX_ADDRS_PER_TYPE} addresses per type, \
+                 dropping"
+            );
+        } else {
+            out.push(ip);
+        }
+    }
+    out
 }
 
 /// Per address family, `preferred`'s addresses when it has any of that
@@ -966,7 +1004,27 @@ impl WatchState {
             }
             EventKind::Upsert => {
                 self.node_names.insert(name.clone());
-                let addrs = parse_node_addrs(obj);
+                let mut addrs = parse_node_addrs(obj);
+                // An address another Node already claims stays with that
+                // Node: two Nodes sharing one would make own-node identity,
+                // NODE_ALLOW and the fronts depend on event order.
+                let claimed_elsewhere = |ip: &IpAddr| {
+                    self.node_ips
+                        .iter()
+                        .any(|(other, a)| *other != name && a.contains(*ip))
+                };
+                for list in [&mut addrs.underlay, &mut addrs.fronts] {
+                    list.retain(|ip| {
+                        let taken = claimed_elsewhere(ip);
+                        if taken {
+                            eprintln!(
+                                "controller: Node {name} address {ip} is already claimed by \
+                                 another Node, dropping"
+                            );
+                        }
+                        !taken
+                    });
+                }
                 // Only overwrite on a successful parse -- a Node update
                 // that reports zero parseable Internal/ExternalIP entries
                 // leaves this node's previously-known address(es) in place
@@ -3172,6 +3230,76 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn non_unicast_node_addresses_are_never_peers_or_fronts() {
+        // A Node status writer could otherwise make loopback, wildcard,
+        // multicast or link-local addresses accepted Geneve peers and fronts
+        // on every node.
+        for bad in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "169.254.1.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "ff02::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
+            let got = parse_node_addrs(&node_with(&[("ExternalIP", bad)]));
+            assert_eq!(got, NodeAddrs::default(), "{bad} must be rejected");
+        }
+        let got = parse_node_addrs(&node_with(&[
+            ("ExternalIP", "127.0.0.1"),
+            ("InternalIP", "10.0.0.5"),
+        ]));
+        assert_eq!(got.underlay, vec![ip("10.0.0.5")]);
+        assert_eq!(got.fronts, vec![ip("10.0.0.5")]);
+    }
+
+    #[test]
+    fn addresses_per_node_are_capped_so_one_node_cannot_flood_node_allow() {
+        // NODE_ALLOW holds 32 entries by default; an unbounded list from one
+        // Node pushes real peers out.
+        let many: Vec<(&str, String)> = (1..=40)
+            .map(|i| ("ExternalIP", format!("203.0.113.{i}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = many.iter().map(|(t, a)| (*t, a.as_str())).collect();
+        let got = parse_node_addrs(&node_with(&refs));
+        assert_eq!(got.underlay.len(), MAX_ADDRS_PER_TYPE);
+        assert_eq!(got.fronts.len(), MAX_ADDRS_PER_TYPE);
+    }
+
+    #[test]
+    fn an_address_claimed_by_another_node_is_not_reassigned() {
+        // Two Nodes sharing an address make own-node identity and the peer
+        // set depend on event order.
+        let mut state = WatchState::default();
+        state.apply_node_event(&added(&node_obj("honest", "10.0.0.5")));
+        state.apply_node_event(&added(&node_obj("liar", "10.0.0.5")));
+        assert_eq!(state.node_ips["honest"].underlay, vec![ip("10.0.0.5")]);
+        assert!(
+            !state.node_ips.contains_key("liar"),
+            "a Node whose only address is claimed elsewhere must not become a peer"
+        );
+
+        let dual = serde_json::json!({
+            "metadata": {"name": "dual"},
+            "status": {"addresses": [
+                {"type": "InternalIP", "address": "10.0.0.5"},
+                {"type": "InternalIP", "address": "10.0.0.9"},
+            ]},
+        });
+        state.apply_node_event(&added(&dual));
+        assert_eq!(state.node_ips["dual"].underlay, vec![ip("10.0.0.9")]);
+        assert_eq!(
+            state.own_node_ips(ip("10.0.0.5")),
+            vec![ip("10.0.0.5")],
+            "the first claimant keeps the address"
+        );
     }
 
     // The common no-cloud-provider case: the kubelet only sets InternalIP,
