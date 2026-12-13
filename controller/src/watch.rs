@@ -161,6 +161,29 @@ struct RawEndpoint {
 struct RawEndpointSlice {
     ports: Vec<RawSlicePort>,
     endpoints: Vec<RawEndpoint>,
+    /// Addresses dropped as v4-mapped v6 literals, kept so the drop is logged
+    /// once per change rather than on every resync.
+    dropped_v4_mapped: Vec<IpAddr>,
+}
+
+/// The WARN for v4-mapped endpoint addresses `new` drops that `old` (the same
+/// slice's previous parse) did not, so an unchanged slice stays quiet.
+fn v4_mapped_drop_warning(
+    owner: &ServiceKey,
+    slice_name: &str,
+    old: Option<&RawEndpointSlice>,
+    new: &RawEndpointSlice,
+) -> Option<String> {
+    if new.dropped_v4_mapped.is_empty()
+        || old.is_some_and(|o| o.dropped_v4_mapped == new.dropped_v4_mapped)
+    {
+        return None;
+    }
+    Some(format!(
+        "controller: WARN EndpointSlice {}/{slice_name} of Service {}/{} lists v4-mapped v6 \
+         address(es) {:?}; dropping them (they alias the v4 dataplane key)",
+        owner.namespace, owner.namespace, owner.name, new.dropped_v4_mapped
+    ))
 }
 
 /// One Service's ceiling on the node-wide front maps: a quarter of the
@@ -528,6 +551,7 @@ fn parse_endpoint_slice(obj: &Value) -> RawEndpointSlice {
                 .collect()
         })
         .unwrap_or_default();
+    let mut dropped_v4_mapped = Vec::new();
     // The apiserver omits `endpoints` once the last pod is gone; reading that as
     // unparseable would keep the departed endpoint, and its pins, forever.
     let endpoints = obj["endpoints"]
@@ -538,6 +562,7 @@ fn parse_endpoint_slice(obj: &Value) -> RawEndpointSlice {
         .filter_map(|e| {
             let pod_ip: IpAddr = e["addresses"].as_array()?.first()?.as_str()?.parse().ok()?;
             if is_v4_mapped(pod_ip) {
+                dropped_v4_mapped.push(pod_ip);
                 return None;
             }
             let ready = e["conditions"]["ready"].as_bool().unwrap_or(true);
@@ -551,7 +576,11 @@ fn parse_endpoint_slice(obj: &Value) -> RawEndpointSlice {
             })
         })
         .collect();
-    RawEndpointSlice { ports, endpoints }
+    RawEndpointSlice {
+        ports,
+        endpoints,
+        dropped_v4_mapped,
+    }
 }
 
 /// The two address roles one `Node` object plays, kept strictly separate:
@@ -1138,10 +1167,14 @@ impl WatchState {
                 }
             }
             EventKind::Upsert => {
-                self.slices
-                    .entry(owner.clone())
-                    .or_default()
-                    .insert(slice_name, parse_endpoint_slice(obj));
+                let parsed = parse_endpoint_slice(obj);
+                let slices = self.slices.entry(owner.clone()).or_default();
+                if let Some(warning) =
+                    v4_mapped_drop_warning(&owner, &slice_name, slices.get(&slice_name), &parsed)
+                {
+                    eprintln!("{warning}");
+                }
+                slices.insert(slice_name, parsed);
             }
         }
         (local_policy || self.unsupported_notice(&owner) != notices_before).then_some(owner)
@@ -1939,6 +1972,32 @@ mod tests {
                 "{mapped} must not be a front or peer"
             );
         }
+    }
+
+    #[test]
+    fn dropped_v4_mapped_endpoint_is_warned_once_naming_service_and_slice() {
+        // A silent drop leaves an operator wondering why a listed pod gets no
+        // traffic; a warning on every resync would flood the log.
+        let owner = ServiceKey {
+            namespace: "ns".into(),
+            name: "web".into(),
+        };
+        let slice = parse_endpoint_slice(&serde_json::json!({
+            "endpoints": [{"addresses": ["::ffff:10.244.0.5"]}, {"addresses": ["10.244.0.6"]}]
+        }));
+        let warning = v4_mapped_drop_warning(&owner, "web-abc", None, &slice)
+            .expect("first sight of a dropped address must warn");
+        for needle in ["ns/web", "web-abc", "::ffff:10.244.0.5"] {
+            assert!(warning.contains(needle), "{needle} missing from {warning}");
+        }
+        assert!(
+            v4_mapped_drop_warning(&owner, "web-abc", Some(&slice), &slice).is_none(),
+            "an unchanged slice must not repeat the warning"
+        );
+        let clean = parse_endpoint_slice(&serde_json::json!({
+            "endpoints": [{"addresses": ["10.244.0.6"]}]
+        }));
+        assert!(v4_mapped_drop_warning(&owner, "web-abc", None, &clean).is_none());
     }
 
     #[test]

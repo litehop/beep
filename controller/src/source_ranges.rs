@@ -8,6 +8,12 @@
 
 use beep_common::{parse_source_cidr, LbFrontKey, SourceCidr, SourceRangeData};
 
+/// A v6 range inside `::ffff:0:0/96` spells v4 client addresses in v6 form;
+/// only the plain v4 notation may express those.
+fn is_v4_mapped_cidr(cidr: &SourceCidr) -> bool {
+    !cidr.v4 && cidr.bits >= 96 && cidr.addr[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+}
+
 /// The parsed `spec.loadBalancerSourceRanges` of one Service.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SourceRanges {
@@ -20,8 +26,8 @@ impl SourceRanges {
         let mut out = Self::default();
         for entry in entries {
             match parse_source_cidr(entry) {
-                Some(cidr) => out.ranges.push(cidr),
-                None => out.invalid.push(entry.to_owned()),
+                Some(cidr) if !is_v4_mapped_cidr(&cidr) => out.ranges.push(cidr),
+                _ => out.invalid.push(entry.to_owned()),
             }
         }
         out
@@ -118,6 +124,26 @@ mod tests {
         assert!(
             ranges.rows(front(true)).is_empty(),
             "::/0 must not match v4 clients through the v4-mapped space"
+        );
+    }
+
+    #[test]
+    fn v4_mapped_v6_cidr_is_invalid_so_it_cannot_alias_a_v4_source_range() {
+        for bad in [
+            "::ffff:10.0.0.0/104",
+            "::ffff:0:0/96",
+            "::ffff:192.0.2.1/128",
+        ] {
+            let ranges = parse(&[bad]);
+            assert_eq!(ranges.invalid(), [bad], "{bad} must be reported as invalid");
+            assert!(
+                ranges.rows(front(true)).is_empty() && ranges.rows(front(false)).is_empty(),
+                "{bad} must program no rows, or it matches v4 clients under a v6 spelling"
+            );
+        }
+        assert!(
+            parse(&["::/0", "::ffff:0:0/80"]).invalid().is_empty(),
+            "ranges that merely cover the mapped block are ordinary v6 ranges"
         );
     }
 

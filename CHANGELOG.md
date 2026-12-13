@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loopback, multicast, link-local and broadcast are dropped), at most 4 per
   type; an address already claimed by another Node stays with the first
   claimant.
+- The controller logs a WARN, once per change, naming the Service and
+  EndpointSlice when it drops a v4-mapped (`::ffff:`) pod address. A
+  `loadBalancerSourceRanges` entry inside `::ffff:0:0/96` is now invalid (the
+  `InvalidSourceRanges` condition fires, the front admits nobody); write the
+  range in plain v4 notation.
 
 ### Fixed
 
