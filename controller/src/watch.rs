@@ -551,6 +551,7 @@ fn parse_endpoint_slice(obj: &Value) -> RawEndpointSlice {
                 .collect()
         })
         .unwrap_or_default();
+    let slice_namespace = obj["metadata"]["namespace"].as_str();
     let mut dropped_v4_mapped = Vec::new();
     // The apiserver omits `endpoints` once the last pod is gone; reading that as
     // unparseable would keep the departed endpoint, and its pins, forever.
@@ -572,7 +573,7 @@ fn parse_endpoint_slice(obj: &Value) -> RawEndpointSlice {
                 ready,
                 serving: e["conditions"]["serving"].as_bool().unwrap_or(ready),
                 terminating: e["conditions"]["terminating"].as_bool().unwrap_or(false),
-                pod_uid: e["targetRef"]["uid"].as_str().map(str::to_owned),
+                pod_uid: trusted_pod_uid(&e["targetRef"], slice_namespace),
             })
         })
         .collect();
@@ -581,6 +582,21 @@ fn parse_endpoint_slice(obj: &Value) -> RawEndpointSlice {
         endpoints,
         dropped_v4_mapped,
     }
+}
+
+/// The pod uid an endpoint's `targetRef` vouches for. A slice's author can
+/// write any `targetRef`, so only a Pod reference into the slice's own
+/// namespace counts; anything else could name another tenant's pod.
+fn trusted_pod_uid(target_ref: &Value, slice_namespace: Option<&str>) -> Option<String> {
+    if target_ref["kind"].as_str() != Some("Pod") {
+        return None;
+    }
+    if let Some(ns) = target_ref["namespace"].as_str() {
+        if Some(ns) != slice_namespace {
+            return None;
+        }
+    }
+    target_ref["uid"].as_str().map(str::to_owned)
 }
 
 /// The two address roles one `Node` object plays, kept strictly separate:
@@ -1485,6 +1501,7 @@ impl WatchState {
             .collect();
         let local_ips = self.own_node_ips(node.node_ip);
         let owners = self.port_owners();
+        let mut tracked_backends: Vec<(IpAddr, Option<String>)> = Vec::new();
         for (key, svc) in &self.services {
             let slices = self.slices.get(key).unwrap_or(&no_slices);
 
@@ -1592,13 +1609,25 @@ impl WatchState {
                         .as_deref()
                         .is_some_and(|n| !self.nodes_listed || self.node_names.contains(n))
                 })
-                .map(|e| (e.pod_ip, e.pod_uid.clone()));
-            for (ip, uid) in reconcile::cluster_backends(tracked) {
-                let known = aggregate.cluster_backends.entry(ip).or_default();
-                if known.is_none() {
-                    *known = uid;
-                }
-            }
+                .map(|e| {
+                    // The uid is only believed for an endpoint that would be
+                    // admitted as a pod of this cluster.
+                    let admitted = e
+                        .node_name
+                        .as_deref()
+                        .and_then(|n| self.node_ips.get(n))
+                        .is_some_and(|peer| {
+                            let addrs: Vec<IpAddr> = peer
+                                .underlay
+                                .iter()
+                                .chain(peer.fronts.iter())
+                                .copied()
+                                .collect();
+                            reconcile::pod_ip_admitted(e.pod_ip, &addrs, node)
+                        });
+                    (e.pod_ip, e.pod_uid.clone().filter(|_| admitted))
+                });
+            tracked_backends.extend(tracked);
             aggregate
                 .rejected
                 .extend(reconcile::rejected_endpoints_for_node(
@@ -1717,6 +1746,14 @@ impl WatchState {
                     },
                 );
             }
+        }
+        let (backends, ambiguous) = reconcile::cluster_backends(tracked_backends);
+        aggregate.cluster_backends = backends;
+        for ip in ambiguous {
+            warnings.insert(format!(
+                "controller: WARN pod IP {ip} is reported with different pod uids by different \
+                 EndpointSlices; ignoring its uid, so it is never treated as reused"
+            ));
         }
         if fully_listed {
             self.record_quota_notices(quota_notices);
@@ -5113,6 +5150,144 @@ mod tests {
 
     fn known_after(state: &WatchState) -> HashMap<[u8; 16], Option<String>> {
         state.desired(&node(SELF_IP)).cluster_backends
+    }
+
+    fn lb_service(namespace: &str, name: &str) -> Value {
+        let mut svc = svc_obj(name);
+        svc["metadata"]["namespace"] = namespace.into();
+        svc
+    }
+
+    /// One slice of `service` in `namespace` naming `pod_ip` on node-b with
+    /// the given `targetRef`.
+    fn ref_slice(namespace: &str, service: &str, pod_ip: &str, target_ref: Value) -> Value {
+        serde_json::json!({
+            "metadata": {
+                "namespace": namespace,
+                "name": format!("{service}-slice"),
+                "labels": {"kubernetes.io/service-name": service},
+            },
+            "ports": [{"port": 8080, "protocol": "TCP"}],
+            "endpoints": [{
+                "addresses": [pod_ip], "nodeName": "node-b",
+                "conditions": {"ready": true}, "targetRef": target_ref,
+            }],
+        })
+    }
+
+    fn pod_ref(uid: &str) -> Value {
+        serde_json::json!({"kind": "Pod", "uid": uid})
+    }
+
+    /// The victim's `default/svc-a` serving pod 10.244.1.9 under uid `victim`,
+    /// plus `attackers` Services in namespace `evil` claiming that IP under
+    /// `forged_ref`.
+    fn state_with_attackers(attackers: usize, forged_ref: &Value) -> WatchState {
+        let mut state = relist_state(&[]);
+        let mut services = vec![svc_obj("svc-a")];
+        let mut slices = vec![ref_slice(
+            "default",
+            "svc-a",
+            "10.244.1.9",
+            pod_ref("victim"),
+        )];
+        for i in 0..attackers {
+            let name = format!("evil-{i}");
+            services.push(lb_service("evil", &name));
+            slices.push(ref_slice("evil", &name, "10.244.1.9", forged_ref.clone()));
+        }
+        state.replace_services(&services).unwrap();
+        state.replace_endpoint_slices(&slices).unwrap();
+        state
+    }
+
+    #[test]
+    fn a_tenant_slice_naming_a_victim_pod_ip_with_a_fake_uid_does_not_sweep_the_victims_flows() {
+        // Sweeping a pod IP evicts every pinned flow naming it, across
+        // Services, so one tenant's forged uid must not be able to trigger it.
+        let before = state_with_attackers(0, &Value::Null);
+        let mut known = known_after(&before);
+        for forged in [
+            pod_ref("fake"),
+            serde_json::json!({"kind": "Pod", "uid": "fake",
+            "namespace": "default"}),
+        ] {
+            let attacked = state_with_attackers(8, &forged);
+            assert_eq!(
+                swept(&attacked, &mut known),
+                HashSet::new(),
+                "forged uid {forged} must not read as pod-IP reuse"
+            );
+            assert_eq!(
+                swept(&before, &mut known),
+                HashSet::new(),
+                "withdrawing the forged slices must not sweep either"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pod_ip_handed_to_a_new_pod_still_sweeps_the_old_pods_flows() {
+        // Reuse detection is the point of tracking uids: without it, flows
+        // pinned to the old pod would reach whatever pod now holds the IP.
+        let mut state = state_with_attackers(0, &Value::Null);
+        let mut known = known_after(&state);
+        state
+            .replace_endpoint_slices(&[ref_slice(
+                "default",
+                "svc-a",
+                "10.244.1.9",
+                pod_ref("successor"),
+            )])
+            .unwrap();
+        assert_eq!(swept(&state, &mut known), HashSet::from([pod_wire(9)]));
+    }
+
+    #[test]
+    fn a_target_ref_outside_the_slices_own_pod_identity_carries_no_uid() {
+        // The author of a slice can write any targetRef; only a Pod in the
+        // slice's own namespace can vouch for a pod uid.
+        for target_ref in [
+            serde_json::json!({"kind": "Node", "uid": "u"}),
+            serde_json::json!({"uid": "u"}),
+            serde_json::json!({"kind": "Pod", "uid": "u", "namespace": "other"}),
+        ] {
+            let slice = ref_slice("evil", "s", "10.244.1.9", target_ref.clone());
+            assert_eq!(
+                parse_endpoint_slice(&slice).endpoints[0].pod_uid,
+                None,
+                "{target_ref} must not supply a uid"
+            );
+        }
+        let ok = ref_slice(
+            "evil",
+            "s",
+            "10.244.1.9",
+            serde_json::json!({"kind": "Pod", "uid": "u", "namespace": "evil"}),
+        );
+        assert_eq!(
+            parse_endpoint_slice(&ok).endpoints[0].pod_uid.as_deref(),
+            Some("u")
+        );
+    }
+
+    #[test]
+    fn a_uid_on_an_ip_outside_the_pod_cidr_is_not_believed() {
+        // A made-up address with a real nodeName must not enter the reuse
+        // tracking with a uid it could later flip.
+        let mut state = relist_state(&[]);
+        state
+            .replace_services(&[lb_service("evil", "evil-0")])
+            .unwrap();
+        state
+            .replace_endpoint_slices(&[ref_slice("evil", "evil-0", "192.0.2.7", pod_ref("fake"))])
+            .unwrap();
+        let backends = known_after(&state);
+        assert_eq!(
+            backends.get(&wire_ip_v6(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)))),
+            Some(&None),
+            "tracked for departure, but with no uid"
+        );
     }
 
     // A 410-Gone relist is the only way the controller learns of a slice

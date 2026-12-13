@@ -35,6 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An EndpointSlice author can no longer make the controller sweep another
+  tenant's flows by naming its pod IP with a made-up `targetRef.uid`. A uid is
+  only used when `targetRef.kind` is `Pod`, `targetRef.namespace` (if set)
+  is the slice's namespace, and the pod IP is admitted (inside `--pod-cidr` or
+  a hostNetwork address); an IP reported with two different uids keeps no uid
+  and logs a WARN. A genuinely reused IP is still swept. The sweep itself is
+  still not scoped to one Service's fronts.
 - A front with more than 65535 endpoints is refused whole instead of wrapping
   its endpoint count and aliasing slots.
 - The standalone loader exits non-zero, naming the fix command, when
