@@ -242,6 +242,12 @@ release_restart_signal() {
   { exec {sigfd}<>"$RESTART_SIGNAL_FIFO"; } 2>/dev/null && printf '\n' >&"$sigfd" 2>/dev/null || true
 }
 
+NEIGH_MON_LOG=/tmp/beep-smoke-neigh-monitor.log
+NEIGH_MON_PID=""
+stop_neigh_monitor() {
+  [ -n "$NEIGH_MON_PID" ] && kill "$NEIGH_MON_PID" 2>/dev/null || true
+}
+
 cleanup() {
   # Backstop for a `run` invocation that got SIGKILLed rather than exiting
   # normally (its own EXIT trap below never fires for that): without this,
@@ -249,7 +255,9 @@ cleanup() {
   # blocked, since nothing else will ever write to this fifo.
   release_restart_signal
   pkill -f "$BIN" 2>/dev/null || true
-  pkill -f "nc -l -N ${POD_IP} ${TARGET_PORT}" 2>/dev/null || true
+  pkill -f "ip -ts monitor neigh link" 2>/dev/null || true
+  rm -f "$NEIGH_MON_LOG"
+  pkill -f "nc -l -N ${POD_IP} ${TARGET_PORT}"2>/dev/null || true
   pkill -f "nc -l -N ${POD_IP} ${TARGET_PORT2}" 2>/dev/null || true
   pkill -f "nc -l -N ${POD_IP} ${UPLINK2_TARGET_PORT}" 2>/dev/null || true
   pkill -f "nc -l -N ${POD_IP} ${EVICT_TARGET_PORT}" 2>/dev/null || true
@@ -313,7 +321,7 @@ case "$cmd" in
     ;;
 esac
 
-trap release_restart_signal EXIT
+trap 'stop_neigh_monitor; release_restart_signal' EXIT
 
 command -v bpftool >/dev/null || {
   echo "FAIL: bpftool not found in the VM (install bpftool; Debian: bpftool, Ubuntu: linux-tools-\$(uname -r))" >&2
@@ -357,6 +365,10 @@ ip -6 route add "${INCLUSTER_IP6}/128" dev smoke-veth0
 client_mac=$(ip netns exec smoke-client cat /sys/class/net/smoke-veth1/address)
 ip neigh replace "${INCLUSTER_IP}" lladdr "$client_mac" dev smoke-veth0 nud permanent
 ip -6 neigh replace "${INCLUSTER_IP6}" lladdr "$client_mac" dev smoke-veth0 nud permanent
+# Timestamped neigh/link events for the fixture's lifetime: names whatever
+# deletes a PERMANENT entry mid-run; dumped by fragreply_fail.
+ip -ts monitor neigh link >"$NEIGH_MON_LOG" 2>&1 &
+NEIGH_MON_PID=$!
 
 echo "==> creating $UPLINK2_IFACE/$UPLINK2_PEER_IFACE + $UPLINK2_NETNS netns (second uplink, stands in for e.g. a WireGuard mesh alongside the public NIC above)"
 ip link add "$UPLINK2_IFACE" type veth peer name "$UPLINK2_PEER_IFACE"
@@ -2220,6 +2232,8 @@ if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reac
     echo "--- link stats" >&2
     ip -s link show smoke-veth0 >&2 || true
     ip netns exec smoke-client ip -s link show smoke-veth1 >&2 || true
+    echo "--- last 60 neigh/link events (ip -ts monitor since fixture setup)" >&2
+    tail -n 60 "$NEIGH_MON_LOG" >&2 || true
     exit 1
   }
   # The in-cluster controls send to an address only a static neighbour entry

@@ -167,4 +167,32 @@ else
   fail=1
 fi
 
+# The neigh/link monitor runs for the whole fixture; a monitor left behind on
+# exit would outlive the smoke run and hold the VM's netlink socket forever.
+eval "$(sed -n '/^stop_neigh_monitor() {/,/^}/p' "$SCRIPT_DIR/smoke-remote.sh")"
+declare -F stop_neigh_monitor >/dev/null || { echo "FAIL: stop_neigh_monitor not found in smoke-remote.sh" >&2; exit 1; }
+sleep 300 >/dev/null 2>&1 &
+NEIGH_MON_PID=$!
+stop_neigh_monitor
+wait "$NEIGH_MON_PID" 2>/dev/null || true
+if kill -0 "$NEIGH_MON_PID" 2>/dev/null; then
+  echo "FAIL: stop_neigh_monitor left the monitor running" >&2
+  kill "$NEIGH_MON_PID" 2>/dev/null || true
+  fail=1
+else
+  echo "PASS: stop_neigh_monitor kills the monitor"
+fi
+if grep -Eq "^trap '.*stop_neigh_monitor.*' EXIT" "$SCRIPT_DIR/smoke-remote.sh"; then
+  echo "PASS: the EXIT trap stops the monitor on success and failure"
+else
+  echo "FAIL: smoke-remote.sh's EXIT trap does not call stop_neigh_monitor" >&2
+  fail=1
+fi
+if grep -Fq 'tail -n 60 "$NEIGH_MON_LOG"' "$SCRIPT_DIR/smoke-remote.sh"; then
+  echo "PASS: fragreply_fail dumps the monitor log"
+else
+  echo "FAIL: fragreply_fail does not dump the monitor log" >&2
+  fail=1
+fi
+
 exit "$fail"
