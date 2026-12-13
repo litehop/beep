@@ -2541,7 +2541,7 @@ mod tests {
             "message carries kept/total: {}",
             notices[0].message
         );
-        assert_eq!(state.take_quota_changed(), [key.clone()]);
+        assert_eq!(state.take_quota_changed(), std::slice::from_ref(&key));
         state.desired(&node);
         assert!(
             state.take_quota_changed().is_empty(),
