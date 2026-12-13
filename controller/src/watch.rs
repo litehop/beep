@@ -536,7 +536,10 @@ fn parse_endpoint_slice(obj: &Value) -> RawEndpointSlice {
         .unwrap_or_default()
         .iter()
         .filter_map(|e| {
-            let pod_ip = e["addresses"].as_array()?.first()?.as_str()?.parse().ok()?;
+            let pod_ip: IpAddr = e["addresses"].as_array()?.first()?.as_str()?.parse().ok()?;
+            if is_v4_mapped(pod_ip) {
+                return None;
+            }
             let ready = e["conditions"]["ready"].as_bool().unwrap_or(true);
             Some(RawEndpoint {
                 pod_ip,
@@ -572,14 +575,17 @@ impl NodeAddrs {
 /// `NODE_ALLOW` or the front set.
 const MAX_ADDRS_PER_TYPE: usize = 4;
 
-/// Whether `ip` can be a peer or front address: a routable unicast address.
-/// The v4-mapped form is judged by its embedded v4 address.
+/// A v6 literal in `::ffff:0:0/96` encodes to the same dataplane key as the
+/// v4 address it embeds, so it can never be a front, pod or peer address.
+fn is_v4_mapped(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
+}
+
+/// Whether `ip` can be a peer or front address: a routable unicast address
+/// that is not a v4-mapped v6 literal.
 fn is_usable_node_addr(ip: IpAddr) -> bool {
-    let ip = match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        v4 => v4,
-    };
-    let reserved = ip.is_unspecified()
+    let reserved = is_v4_mapped(ip)
+        || ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
         || match ip {
@@ -1915,6 +1921,25 @@ mod tests {
     use beep_common::unmap_ipv4;
 
     use super::*;
+
+    #[test]
+    fn v4_mapped_literals_are_rejected_because_they_collide_with_the_v4_dataplane_key() {
+        // `::ffff:10.244.0.5` encodes to the same key as `10.244.0.5`, so
+        // accepting it would let one address stand in for another family.
+        let slice = parse_endpoint_slice(&serde_json::json!({
+            "endpoints": [
+                {"addresses": ["::ffff:10.244.0.5"]},
+                {"addresses": ["10.244.0.6"]},
+            ]
+        }));
+        assert_eq!(slice.endpoints.len(), 1, "mapped pod must be dropped");
+        for mapped in ["::ffff:203.0.113.7", "::ffff:10.0.0.5"] {
+            assert!(
+                !is_usable_node_addr(mapped.parse().unwrap()),
+                "{mapped} must not be a front or peer"
+            );
+        }
+    }
 
     #[test]
     fn endpoint_slice_parse_carries_target_ref_uid_and_tolerates_its_absence() {

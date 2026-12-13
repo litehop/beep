@@ -69,19 +69,19 @@ use aya_ebpf::{
 use beep_common::{
     address_rewrite_checksums, backend_port_resolution, decap_forward_pod_admission,
     decode_addr_option, egress_fragment_verdict, egress_return_admission,
-    egress_return_early_verdict, encode_flow_key, encode_tcp_flow_key, flow_step, flow_step_flags,
-    forward_admission, front_flow_hash, fwd_pending_affinity_pin, geneve_vni_class, ingress_steer,
-    ipv4_fragment, ipv4_mapped_v6, ipv6_is_real_fragment, is_redirected_return_mark,
-    node_allow_key, occupant_conflicts, peer_node_admission, pending_client_step,
-    pending_return_step, promote_reverse_pair, resolve_backend_src_port, return_authorization,
-    reverse_occupant, source_admitted, source_range_prefix_len, tunnel_remote_addr, unmap_ipv4,
-    AddrOption, AddressRewriteChecksums, BackendPortDecision, BackendPortResolution, Config,
-    DecapForwardPodAdmission, EgressFragmentVerdict, EgressReturnAdmission, FlowDirection, FlowKey,
-    FlowSide, FlowStep, FlowValue, ForwardAdmission, ForwardFlowValue, FrontEndpoint,
-    FrontEndpointKey, FrontMeta, FwdPendingPin, GcParity, GeneveVniClass, IngressSteer,
-    Ipv4Fragment, LbFrontBackend, LbFrontKey, PeerNodeAdmission, PendingForwardValue,
-    PendingReverseValue, PendingStep, PortMemoValue, ReturnAuthorization, RevFlowValue,
-    SourceRangeData, SynAck, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC,
+    egress_return_early_verdict, encode_flow_key, encode_tcp_flow_key, family_agrees, flow_step,
+    flow_step_flags, forward_admission, front_flow_hash, fwd_pending_affinity_pin,
+    geneve_vni_class, ingress_steer, ipv4_fragment, ipv4_mapped_v6, ipv6_is_real_fragment,
+    is_redirected_return_mark, node_allow_key, occupant_conflicts, peer_node_admission,
+    pending_client_step, pending_return_step, promote_reverse_pair, resolve_backend_src_port,
+    return_authorization, reverse_occupant, source_admitted, source_range_prefix_len,
+    tunnel_remote_addr, unmap_ipv4, AddrOption, AddressRewriteChecksums, BackendPortDecision,
+    BackendPortResolution, Config, DecapForwardPodAdmission, EgressFragmentVerdict,
+    EgressReturnAdmission, FlowDirection, FlowKey, FlowSide, FlowStep, FlowValue, ForwardAdmission,
+    ForwardFlowValue, FrontEndpoint, FrontEndpointKey, FrontMeta, FwdPendingPin, GcParity,
+    GeneveVniClass, IngressSteer, Ipv4Fragment, LbFrontBackend, LbFrontKey, PeerNodeAdmission,
+    PendingForwardValue, PendingReverseValue, PendingStep, PortMemoValue, ReturnAuthorization,
+    RevFlowValue, SourceRangeData, SynAck, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC,
     EGRESS_FRAGMENT_DROP_SLOT, FLOW_TABLE_FULL_REFUSED_SLOT, FLOW_TABLE_NEW_FLOW_SLOT,
     FRONT_MISS_SLOT, FRONT_MISS_SLOTS, GENEVE_OPT_TYPE_FRONT_ECHO, GENEVE_OPT_TYPE_POD_ID,
     IPPROTO_FRAGMENT, IPPROTO_TCP, IPPROTO_UDP, REDIRECTED_RETURN_MARK, TCP_FLOW_KEY_LEN, VNI_FWD,
@@ -1547,10 +1547,134 @@ fn try_geneve_decap_forward(
         return Some(TC_ACT_SHOT);
     }
 
-    match ctx.load::<u8>(0).ok()? >> 4 {
+    let ip_version = ctx.load::<u8>(0).ok()? >> 4;
+    if !family_agrees(ip_version, &pod_ip_v6) {
+        return Some(TC_ACT_SHOT);
+    }
+    match ip_version {
         4 => try_geneve_decap_forward_v4(ctx, tkey, used_ipv6, pod_ip_v6, target_port),
         6 => try_geneve_decap_forward_v6(ctx, tkey, used_ipv6, pod_ip_v6, target_port),
         _ => Some(TC_ACT_OK),
+    }
+}
+
+/// The reverse key (and the pod-facing source port it embeds) for a decap-
+/// forwarded flow, shared by both address families: the memoized port when one
+/// exists, otherwise Decision 3's probe (`ebpf-lb-dataplane.md`). `None` means
+/// drop -- the memo could not be stored, or every probe candidate was taken.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn resolve_decap_reverse_key(
+    client_ip_v6: [u8; 16],
+    client_port: u16,
+    front_ip_v6: [u8; 16],
+    front_port: u16,
+    pod_ip_v6: [u8; 16],
+    target_port: u16,
+    proto: u8,
+) -> Option<(FlowKey, u16)> {
+    // Keyed on the flow's natural (real client port, never a remapped one)
+    // tuple, so it's the same key on every packet of this flow regardless of
+    // whether the flow ends up remapped -- see
+    // `beep_common::backend_port_resolution`'s doc comment for why
+    // re-deriving the port from `resolve_backend_src_port`'s probe on every
+    // packet is unsafe under LRU eviction.
+    let port_memo_key = encode_flow_key(
+        client_ip_v6,
+        client_port,
+        pod_ip_v6,
+        target_port,
+        proto,
+        FlowDirection::PortMemo,
+    );
+    let memoized_port = port_memo_get(&port_memo_key).map(|v| v.backend_src_port);
+
+    match backend_port_resolution(memoized_port) {
+        BackendPortResolution::Memoized(port) => Some((
+            encode_flow_key(
+                client_ip_v6,
+                port,
+                pod_ip_v6,
+                target_port,
+                proto,
+                FlowDirection::Reverse,
+            ),
+            port,
+        )),
+        BackendPortResolution::Probe => {
+            // Two Services with different front addresses sharing this backend
+            // Pod:targetPort, hit by a client reusing one source port across
+            // both, would otherwise write this same reverse key twice. Check
+            // whether a DIFFERENT (front, original client port) identity
+            // already holds it before trusting the natural key -- a matching
+            // identity (or no entry at all) means this is the same flow
+            // refreshing, or the first writer. Front alone isn't enough: a
+            // distinct flow through this same front whose real source port
+            // happens to equal another flow's already-committed synthetic port
+            // would otherwise be misread as that flow's own state and clobber
+            // its reverse-tagged entry.
+            let mut candidate_key = encode_flow_key(
+                client_ip_v6,
+                client_port,
+                pod_ip_v6,
+                target_port,
+                proto,
+                FlowDirection::Reverse,
+            );
+            let existing_occupant =
+                reverse_row_get(&candidate_key).and_then(|v| reverse_occupant(&v));
+            let new_front = (front_ip_v6, front_port);
+            // FLOW_TABLE's reverse-tagged entries are the source of truth for
+            // which candidate ports are actually free. An occupant matching
+            // both our own front and our own original client port is a prior
+            // packet of this exact flow's already-committed remap, not a
+            // conflict -- without that full comparison the flow (or an
+            // unrelated flow reusing its synthetic port as a real source port)
+            // reads state back as "taken"/"mine" incorrectly and either churns
+            // ports until PROBE_LIMIT is exhausted, or silently clobbers
+            // another flow's entry.
+            //
+            // `candidate_key` is built ONCE and patched in place per candidate:
+            // its address escapes into `bpf_map_lookup_elem` on every probe
+            // call, so the compiler can't hoist the build itself, and
+            // PROBE_LIMIT's constant trip count means this loop very likely
+            // fully unrolls -- re-encoding all 38 bytes per iteration would put
+            // 16 copies of that build into program text for the sake of the 2
+            // bytes (the port) that actually change.
+            let is_reverse_key_taken = |candidate_port: u16| {
+                candidate_key[32..34].copy_from_slice(&candidate_port.to_ne_bytes());
+                let occupant = reverse_row_get(&candidate_key).and_then(|v| reverse_occupant(&v));
+                occupant_conflicts(occupant, new_front, client_port)
+            };
+            match resolve_backend_src_port(
+                existing_occupant,
+                new_front,
+                client_port,
+                is_reverse_key_taken,
+            ) {
+                BackendPortDecision::NoRemap => {
+                    candidate_key[32..34].copy_from_slice(&client_port.to_ne_bytes());
+                    Some((candidate_key, client_port))
+                }
+                BackendPortDecision::Remap(synthetic_port) => {
+                    // Persist so every later packet of this flow reuses this
+                    // exact port instead of re-probing. Never written for
+                    // NoRemap: that outcome is already stable across any
+                    // table churn (it never depends on other occupants), so
+                    // it needs no memo.
+                    if !insert_port_memo(&candidate_key, &port_memo_key, synthetic_port) {
+                        return None;
+                    }
+                    // The probe's last iteration already patched
+                    // `candidate_key` to exactly this winning port.
+                    Some((candidate_key, synthetic_port))
+                }
+                // Every candidate in the bounded probe window was already taken --
+                // drop rather than reuse an occupied reverse key, which would
+                // silently reproduce the exact clobbering bug Decision 3 closes.
+                BackendPortDecision::Exhausted => None,
+            }
+        }
     }
 }
 
@@ -1582,117 +1706,15 @@ fn try_geneve_decap_forward_v4(
 
     let client_ip_v6 = ipv4_mapped_v6(client_ip);
     let front_ip_v6 = ipv4_mapped_v6(front_ip);
-    // Keyed on the flow's natural (real client port, never a remapped one)
-    // tuple, so it's the same key on every packet of this flow regardless of
-    // whether the flow ends up remapped -- see
-    // `beep_common::backend_port_resolution`'s doc comment for why
-    // re-deriving the port from `resolve_backend_src_port`'s probe on every
-    // packet is unsafe under LRU eviction.
-    let port_memo_key = encode_flow_key(
+    let (rev_key, backend_src_port) = resolve_decap_reverse_key(
         client_ip_v6,
         client_port,
+        front_ip_v6,
+        front_port,
         pod_ip_v6,
         target_port,
         proto,
-        FlowDirection::PortMemo,
-    );
-    let memoized_port = port_memo_get(&port_memo_key).map(|v| v.backend_src_port);
-
-    let (rev_key, backend_src_port) = match backend_port_resolution(memoized_port) {
-        BackendPortResolution::Memoized(port) => (
-            encode_flow_key(
-                client_ip_v6,
-                port,
-                pod_ip_v6,
-                target_port,
-                proto,
-                FlowDirection::Reverse,
-            ),
-            port,
-        ),
-        BackendPortResolution::Probe => {
-            // Decision 3 (`ebpf-lb-dataplane.md`): two Services with different front
-            // addresses sharing this backend Pod:targetPort, hit by a client
-            // reusing one source port across both, would otherwise write this same
-            // reverse key twice. Check whether a DIFFERENT (front, original client
-            // port) identity already holds it before trusting the natural key -- a
-            // matching identity (or no entry at all) means this is the same flow
-            // refreshing, or the first writer. Front alone isn't enough: a distinct
-            // flow through this same front whose real source port happens to equal
-            // another flow's already-committed synthetic port would otherwise be
-            // misread as that flow's own state and clobber its reverse-tagged entry.
-            // `RevFlowValue::front_ip` and `resolve_backend_src_port`'s `new_front` are
-            // both `[u8; 16]`, so this compares the full dual-stack shape directly --
-            // no `unmap_ipv4` round-trip needed (that round-trip used to be required
-            // because this probe was `u32`-only; widened once a genuine, non-mapped
-            // v6 front became possible to parse at all).
-            let mut candidate_key = encode_flow_key(
-                client_ip_v6,
-                client_port,
-                pod_ip_v6,
-                target_port,
-                proto,
-                FlowDirection::Reverse,
-            );
-            let existing_occupant =
-                reverse_row_get(&candidate_key).and_then(|v| reverse_occupant(&v));
-            let new_front = (front_ip_v6, front_port);
-            // The probe's occupancy check: FLOW_TABLE's reverse-tagged entries are
-            // the source of truth for which candidate ports are actually free, not
-            // a derived guess -- a single low-entropy hash of the front address only
-            // guaranteed uniqueness for exactly 2 conflicting fronts. An occupant
-            // matching both our own front and our own original client port is a
-            // prior packet of this exact flow's already-committed remap, not a
-            // conflict -- without that full comparison the flow (or an unrelated
-            // flow reusing its synthetic port as a real source port) reads state
-            // back as "taken"/"mine" incorrectly and either churns ports until
-            // PROBE_LIMIT is exhausted, or silently clobbers another flow's entry.
-            //
-            // `candidate_key` is built ONCE (with the natural client port, which
-            // `existing_occupant` above looked up) and patched in place per
-            // candidate: its address escapes into `bpf_map_lookup_elem` on every
-            // probe call, so the compiler can't hoist the build itself, and
-            // PROBE_LIMIT's constant trip count means this loop very likely fully
-            // unrolls -- re-encoding all 38 bytes per iteration would put 16
-            // copies of that build into program text for the sake of the 2 bytes
-            // (the port) that actually change. Reusing it for the natural key
-            // too keeps one 38-byte key off the stack.
-            let is_reverse_key_taken = |candidate_port: u16| {
-                candidate_key[32..34].copy_from_slice(&candidate_port.to_ne_bytes());
-                let occupant = reverse_row_get(&candidate_key).and_then(|v| reverse_occupant(&v));
-                occupant_conflicts(occupant, new_front, client_port)
-            };
-            match resolve_backend_src_port(
-                existing_occupant,
-                new_front,
-                client_port,
-                is_reverse_key_taken,
-            ) {
-                BackendPortDecision::NoRemap => {
-                    candidate_key[32..34].copy_from_slice(&client_port.to_ne_bytes());
-                    (candidate_key, client_port)
-                }
-                BackendPortDecision::Remap(synthetic_port) => {
-                    // Persist so every later packet of this flow reuses this
-                    // exact port instead of re-probing. Never written for
-                    // NoRemap: that outcome is already stable across any
-                    // table churn (it never depends on other occupants), so
-                    // it needs no memo.
-                    if !insert_port_memo(&candidate_key, &port_memo_key, synthetic_port) {
-                        return Some(TC_ACT_SHOT);
-                    }
-                    // The probe's last iteration already patched
-                    // `candidate_key` to exactly this winning port -- reuse
-                    // it instead of re-encoding.
-                    (candidate_key, synthetic_port)
-                }
-                // Every candidate in the bounded probe window was already taken --
-                // drop rather than reuse an occupied reverse key, which would
-                // silently reproduce the exact clobbering bug Decision 3 closes.
-                BackendPortDecision::Exhausted => return Some(TC_ACT_SHOT),
-            }
-        }
-    };
+    )?;
 
     let rev_value = RevFlowValue {
         ingress_node_ip: tunnel_remote(tkey, used_ipv6),
@@ -1764,65 +1786,15 @@ fn try_geneve_decap_forward_v6(
     let front_port: u16 = load_direct(ctx, L4_DPORT_V6)?; // captured before rewrite
     let tcp_flags = tcp_flags_head(ctx, proto, L4_OFF_V6)?;
 
-    let port_memo_key = encode_flow_key(
+    let (rev_key, backend_src_port) = resolve_decap_reverse_key(
         client_ip_v6,
         client_port,
+        front_ip_v6,
+        front_port,
         pod_ip_v6,
         target_port,
         proto,
-        FlowDirection::PortMemo,
-    );
-    let memoized_port = port_memo_get(&port_memo_key).map(|v| v.backend_src_port);
-
-    let (rev_key, backend_src_port) = match backend_port_resolution(memoized_port) {
-        BackendPortResolution::Memoized(port) => (
-            encode_flow_key(
-                client_ip_v6,
-                port,
-                pod_ip_v6,
-                target_port,
-                proto,
-                FlowDirection::Reverse,
-            ),
-            port,
-        ),
-        BackendPortResolution::Probe => {
-            let mut candidate_key = encode_flow_key(
-                client_ip_v6,
-                client_port,
-                pod_ip_v6,
-                target_port,
-                proto,
-                FlowDirection::Reverse,
-            );
-            let existing_occupant =
-                reverse_row_get(&candidate_key).and_then(|v| reverse_occupant(&v));
-            let new_front = (front_ip_v6, front_port);
-            let is_reverse_key_taken = |candidate_port: u16| {
-                candidate_key[32..34].copy_from_slice(&candidate_port.to_ne_bytes());
-                let occupant = reverse_row_get(&candidate_key).and_then(|v| reverse_occupant(&v));
-                occupant_conflicts(occupant, new_front, client_port)
-            };
-            match resolve_backend_src_port(
-                existing_occupant,
-                new_front,
-                client_port,
-                is_reverse_key_taken,
-            ) {
-                BackendPortDecision::NoRemap => {
-                    candidate_key[32..34].copy_from_slice(&client_port.to_ne_bytes());
-                    (candidate_key, client_port)
-                }
-                BackendPortDecision::Remap(synthetic_port) => {
-                    if !insert_port_memo(&candidate_key, &port_memo_key, synthetic_port) {
-                        return Some(TC_ACT_SHOT);
-                    }
-                    (candidate_key, synthetic_port)
-                }
-                BackendPortDecision::Exhausted => return Some(TC_ACT_SHOT),
-            }
-        }
-    };
+    )?;
 
     let rev_value = RevFlowValue {
         ingress_node_ip: tunnel_remote(tkey, used_ipv6),
@@ -1991,6 +1963,30 @@ fn forward_row_for_return(
     }
 }
 
+/// The (untagged FWD_PENDING key, forward-tagged FLOW_TABLE key) pair a
+/// pod->client packet is admitted against. The untagged shape is used only by
+/// FWD_PENDING, which is never merged into FLOW_TABLE.
+#[inline(always)]
+fn return_forward_keys(
+    client_ip_v6: [u8; 16],
+    client_port: u16,
+    front_ip_v6: [u8; 16],
+    front_port: u16,
+    proto: u8,
+) -> (TcpFlowKey, FlowKey) {
+    (
+        encode_tcp_flow_key(client_ip_v6, client_port, front_ip_v6, front_port, proto),
+        encode_flow_key(
+            client_ip_v6,
+            client_port,
+            front_ip_v6,
+            front_port,
+            proto,
+            FlowDirection::Forward,
+        ),
+    )
+}
+
 #[inline(always)]
 fn try_geneve_decap_return_v4(
     ctx: &TcContext,
@@ -2016,17 +2012,8 @@ fn try_geneve_decap_return_v4(
     let tcp_flags = tcp_flags_head(ctx, proto, L4_OFF)?;
 
     let client_ip_v6 = ipv4_mapped_v6(client_ip);
-    // Untagged: only FWD_PENDING (never merged into FLOW_TABLE, see its doc
-    // comment) uses this shape.
-    let key = encode_tcp_flow_key(client_ip_v6, client_port, front_ip_v6, front_port, proto);
-    let fwd_key = encode_flow_key(
-        client_ip_v6,
-        client_port,
-        front_ip_v6,
-        front_port,
-        proto,
-        FlowDirection::Forward,
-    );
+    let (key, fwd_key) =
+        return_forward_keys(client_ip_v6, client_port, front_ip_v6, front_port, proto);
     // Admission control (`forward_row_for_return`): a FLOW_TABLE forward-tagged
     // hit is already established; a PENDING hit is translated but promoted
     // only once confirmed; a miss in both is stale or spoofed and drops.
@@ -2105,15 +2092,8 @@ fn try_geneve_decap_return_v6(
     let client_port: u16 = load_direct(ctx, L4_DPORT_V6)?;
     let tcp_flags = tcp_flags_head(ctx, proto, L4_OFF_V6)?;
 
-    let key = encode_tcp_flow_key(client_ip_v6, client_port, front_ip_v6, front_port, proto);
-    let fwd_key = encode_flow_key(
-        client_ip_v6,
-        client_port,
-        front_ip_v6,
-        front_port,
-        proto,
-        FlowDirection::Forward,
-    );
+    let (key, fwd_key) =
+        return_forward_keys(client_ip_v6, client_port, front_ip_v6, front_port, proto);
     let forward_value = forward_row_for_return(ctx, L4_OFF_V6, key, fwd_key, proto, tcp_flags);
     let ingress_ifindex = forward_value?.ingress_ifindex;
 
