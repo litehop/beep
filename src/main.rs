@@ -536,8 +536,8 @@ fn main() -> anyhow::Result<()> {
     // Pin dir must exist before `loader.load()`: `map_pin_path`'s
     // `create_pinned_by_name` calls `bpf_obj_pin` on a miss, which fails if
     // its parent directory isn't there yet.
-    std::fs::create_dir_all(&pin_dir)
-        .with_context(|| format!("creating pin dir {}", pin_dir.display()))?;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    ensure_pin_dir(&pin_dir, unsafe { libc::geteuid() })?;
 
     if !geneve_iface_is_l3(&geneve_iface)? {
         return Err(anyhow!(
@@ -771,6 +771,41 @@ fn require_explicit_pin_dir(pin_dir: Option<PathBuf>) -> Result<PathBuf, String>
          set, so it must not use the controller's default pin dir (/sys/fs/bpf/beep)"
             .to_string()
     })
+}
+
+/// Creates `pin_dir` mode 0700 (missing parents too) and refuses one that is
+/// not owned by `euid` or is group/other-writable: anyone who can write there
+/// can replace pinned maps and links the dataplane trusts.
+fn ensure_pin_dir(pin_dir: &Path, euid: u32) -> anyhow::Result<()> {
+    use std::os::unix::{
+        fs::{DirBuilderExt, MetadataExt},
+        prelude::PermissionsExt,
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(pin_dir)
+        .with_context(|| format!("creating pin dir {}", pin_dir.display()))?;
+    let meta = std::fs::metadata(pin_dir)
+        .with_context(|| format!("stat pin dir {}", pin_dir.display()))?;
+    if !meta.is_dir() {
+        return Err(anyhow!("pin dir {} is not a directory", pin_dir.display()));
+    }
+    if meta.uid() != euid {
+        return Err(anyhow!(
+            "pin dir {} is owned by uid {}, not the loader's uid {euid}",
+            pin_dir.display(),
+            meta.uid()
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o022 != 0 {
+        return Err(anyhow!(
+            "pin dir {} is group/other-writable (mode {mode:o}); chmod 0700 it",
+            pin_dir.display()
+        ));
+    }
+    Ok(())
 }
 
 fn populate_fixtures(
@@ -1327,6 +1362,56 @@ mod tests {
             require_explicit_pin_dir(Some(PathBuf::from("/sys/fs/bpf/beep-smoke"))),
             Ok(PathBuf::from("/sys/fs/bpf/beep-smoke"))
         );
+    }
+
+    fn euid() -> u32 {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("beep-pin-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn new_pin_dir_is_private_so_other_users_cannot_swap_pinned_maps() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("new");
+        let euid = euid();
+        ensure_pin_dir(&d.join("a/b"), euid).unwrap();
+        let mode = std::fs::metadata(d.join("a/b"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "pin dir must not be group/other accessible"
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn writable_or_foreign_pin_dir_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("bad");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let euid = euid();
+        assert!(
+            ensure_pin_dir(&d, euid).is_err(),
+            "a world-writable pin dir lets any user replace pinned links"
+        );
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_pin_dir(&d, euid).unwrap();
+        assert!(
+            ensure_pin_dir(&d, euid.wrapping_add(1)).is_err(),
+            "a pin dir owned by another uid must be refused"
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
