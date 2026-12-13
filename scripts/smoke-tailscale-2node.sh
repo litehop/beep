@@ -150,7 +150,7 @@ for vm in "$VM_A" "$VM_B" "$VM_CLIENT"; do
 done
 
 echo "==> [2/9] cross-building beep (nightly + bpf-linker + zigbuild -> aarch64-unknown-linux-gnu)"
-( cd "$REPO_ROOT" && "$SCRIPT_DIR/cargo-zigbuild.sh" --release --target aarch64-unknown-linux-gnu )
+( cd "$REPO_ROOT" && "$SCRIPT_DIR/cargo-zigbuild.sh" --locked --release --target aarch64-unknown-linux-gnu )
 BIN="$REPO_ROOT/target/aarch64-unknown-linux-gnu/release/beep"
 [ -x "$BIN" ] || { echo "FAIL: build did not produce $BIN" >&2; exit 1; }
 for vm in "$VM_A" "$VM_B" "$VM_CLIENT"; do
