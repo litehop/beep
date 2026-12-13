@@ -78,6 +78,8 @@ pub struct PinnedMaps {
     fronts_ever_known: bool,
     /// Whether `CONFIG.node_allow_ready` has been set through these handles.
     node_allow_ready: bool,
+    /// What the last tick's `NODE_ALLOW` write could not fit, if anything.
+    node_allow_overflow: Option<String>,
     /// Every cluster backend (and its pod uid, if known) as of the last tick
     /// whose sweep finished. In-memory only, so it cannot see a pod that
     /// departed while the controller was down; `orphans_swept` covers that.
@@ -327,6 +329,7 @@ impl PinnedMaps {
             front_misses: open_front_misses(pin_dir, &mut ids)?,
             fronts_ever_known: false,
             node_allow_ready: false,
+            node_allow_overflow: None,
             known_backends: HashMap::new(),
             orphans_swept: false,
             pin_dir: pin_dir.to_path_buf(),
@@ -459,16 +462,25 @@ impl PinnedMaps {
         };
         self.fronts_ever_known =
             node_allow_may_delete(desired.fronts_known, self.fronts_ever_known);
-        let node_allow_result = apply_node_allow(
+        let (node_allow_refused, node_allow_result) = apply_node_allow(
             &mut self.node_allow,
             self.node_allow_max,
             &desired.node_allow,
             self.fronts_ever_known,
-        )
-        .context("applying NODE_ALLOW");
+        );
+        let node_allow_result = node_allow_result.context("applying NODE_ALLOW");
+        self.node_allow_overflow = node_allow_overflow_message(
+            &node_allow_refused,
+            self.node_allow_max,
+            desired.node_allow.len(),
+        );
+        if let Some(overflow) = &self.node_allow_overflow {
+            eprintln!("controller: WARN {overflow}");
+        }
         // Armed only after a complete Node list has been written: with an
         // empty or partial NODE_ALLOW the egress fragment drop would take a
-        // node's own addresses for pods'.
+        // node's own addresses for pods'. A set that stays over capacity
+        // therefore never arms it; `node_allow_overflow` makes that visible.
         let ready_result = if node_allow_result.is_ok()
             && desired.fronts_known
             && !desired.node_allow.is_empty()
@@ -505,6 +517,12 @@ impl PinnedMaps {
 }
 
 impl PinnedMaps {
+    /// `Some(detail)` while the last `apply` left Node addresses out of
+    /// `NODE_ALLOW` for lack of room; `None` once they all fit.
+    pub fn node_allow_overflow(&self) -> Option<&str> {
+        self.node_allow_overflow.as_deref()
+    }
+
     /// One idle-GC delete pass over `FLOW_TABLE` for `proto`'s class: returns
     /// `(rows scanned, rows deleted)`. The caller flips that class's parity
     /// only after this succeeds.
@@ -950,14 +968,21 @@ fn describe_node_allow_peer(peer: [u8; 16]) -> String {
 /// restart's `node_ips` mid-Node-LIST is a strict subset of the peer set a
 /// previous run already pinned, and wiping down to that subset would drop
 /// Geneve traffic from every not-yet-relisted peer.
+///
+/// Returns the peers refused for lack of room alongside the outcome, so the
+/// caller can report them even though the tick fails.
 fn apply_node_allow(
     map: &mut AyaHashMap<MapData, [u8; 16], u8>,
     capacity: usize,
     desired: &HashSet<[u8; 16]>,
     may_delete: bool,
-) -> anyhow::Result<()> {
+) -> (Vec<[u8; 16]>, anyhow::Result<()>) {
+    let existing = match node_allow_existing(map.keys().collect::<Result<Vec<_>, _>>(), may_delete)
+    {
+        Ok(existing) => existing,
+        Err(e) => return (Vec::new(), Err(e)),
+    };
     let live: Vec<[u8; 16]> = desired.iter().copied().collect();
-    let existing: Vec<[u8; 16]> = map.keys().collect::<Result<_, _>>()?;
     let mut failed = 0;
     let mut held: HashSet<[u8; 16]> = existing.iter().copied().collect();
     for stale in node_allow_stale_peers(&existing, &live, may_delete) {
@@ -971,13 +996,7 @@ fn apply_node_allow(
         }
     }
     let (inserts, refused) = plan_inserts(desired, &held, capacity);
-    for ip in &refused {
-        failed += 1;
-        eprintln!(
-            "controller: NODE_ALLOW has no room for peer {} (node left unreachable)",
-            describe_node_allow_peer(*ip)
-        );
-    }
+    failed += refused.len();
     for ip in &inserts {
         if let Err(e) = map.insert(ip, &1u8, 0) {
             failed += 1;
@@ -988,13 +1007,73 @@ fn apply_node_allow(
             );
         }
     }
-    if failed > 0 {
-        anyhow::bail!(
+    let result = if failed > 0 {
+        Err(anyhow::anyhow!(
             "{failed} write(s) to `NODE_ALLOW` failed -- see per-entry errors above; {}",
             beep::capacity_hint("NODE_ALLOW")
-        );
+        ))
+    } else {
+        Ok(())
+    };
+    (refused, result)
+}
+
+/// The peers already pinned in `NODE_ALLOW`, from the `keys()` read's result.
+/// Only the delete half of the sync needs the read to succeed: while
+/// `may_delete` is `false` a failed read degrades to "nothing known held" so
+/// the additive upserts still go in.
+fn node_allow_existing<E: Into<anyhow::Error>>(
+    read: Result<Vec<[u8; 16]>, E>,
+    may_delete: bool,
+) -> anyhow::Result<Vec<[u8; 16]>> {
+    match read {
+        Ok(existing) => Ok(existing),
+        Err(e) if !may_delete => {
+            eprintln!(
+                "controller: WARN reading NODE_ALLOW failed ({:#}); upserting without deletes",
+                e.into()
+            );
+            Ok(Vec::new())
+        }
+        Err(e) => Err(e.into()),
     }
-    Ok(())
+}
+
+/// How many refused peers an overflow message names.
+const NODE_ALLOW_REFUSED_LISTED: usize = 5;
+
+/// The operator-facing line for a `NODE_ALLOW` that could not take every Node
+/// address, `None` when everything fit. Names the count, the capacity and the
+/// first refused addresses (ascending, the order they were refused in).
+fn node_allow_overflow_message(
+    refused: &[[u8; 16]],
+    capacity: usize,
+    desired: usize,
+) -> Option<String> {
+    if refused.is_empty() {
+        return None;
+    }
+    let mut sorted = refused.to_vec();
+    sorted.sort_unstable();
+    let shown: Vec<String> = sorted
+        .iter()
+        .take(NODE_ALLOW_REFUSED_LISTED)
+        .map(|ip| describe_node_allow_peer(*ip))
+        .collect();
+    let more = sorted.len().saturating_sub(NODE_ALLOW_REFUSED_LISTED);
+    Some(format!(
+        "NODE_ALLOW holds at most {capacity} node addresses but the cluster has {desired}; \
+         {} refused ({}{}). Traffic from those nodes is dropped and the egress fragment \
+         drop stays disarmed (fail-open) until it fits. {}",
+        sorted.len(),
+        shown.join(", "),
+        if more > 0 {
+            format!(", and {more} more")
+        } else {
+            String::new()
+        },
+        beep::capacity_hint("NODE_ALLOW"),
+    ))
 }
 
 /// The additive-only guard itself: peers to delete from `NODE_ALLOW` this
@@ -1057,6 +1136,45 @@ mod tests {
         let (inserts, refused) = plan_inserts(&desired, &HashSet::new(), 3);
         assert_eq!(inserts, vec![key(1), key(2), key(3)]);
         assert!(refused.is_empty());
+    }
+
+    #[test]
+    fn an_over_capacity_node_set_is_reported_with_count_capacity_and_refused_peers() {
+        // Without this the egress fragment drop stays disarmed (fail-open)
+        // with nothing telling the operator to raise NODE_ALLOW.
+        let desired: HashSet<_> = (1..=10).map(key).collect();
+        let (_, refused) = plan_inserts(&desired, &HashSet::new(), 4);
+        let msg = node_allow_overflow_message(&refused, 4, desired.len()).unwrap();
+        assert!(msg.contains("at most 4"), "{msg}");
+        assert!(msg.contains("has 10"), "{msg}");
+        assert!(msg.contains("6 refused"), "{msg}");
+        assert!(msg.contains("and 1 more"), "{msg}");
+    }
+
+    #[test]
+    fn a_node_set_that_fits_raises_no_overflow() {
+        // A stale warning would never recover otherwise.
+        let desired: HashSet<_> = (1..=3).map(key).collect();
+        let (_, refused) = plan_inserts(&desired, &HashSet::new(), 4);
+        assert_eq!(node_allow_overflow_message(&refused, 4, 3), None);
+    }
+
+    #[test]
+    fn a_failed_node_allow_read_does_not_block_cold_start_upserts() {
+        // Before the first full Node list only additive upserts run; a
+        // transient keys() error must not stop them and blind Geneve ingress.
+        let read: Result<Vec<[u8; 16]>, anyhow::Error> = Err(anyhow::anyhow!("EIO"));
+        assert_eq!(
+            node_allow_existing(read, false).unwrap(),
+            Vec::<[u8; 16]>::new()
+        );
+    }
+
+    #[test]
+    fn a_failed_node_allow_read_still_aborts_the_delete_sync() {
+        // Deleting against an unknown map state could wipe live peers.
+        let read: Result<Vec<[u8; 16]>, anyhow::Error> = Err(anyhow::anyhow!("EIO"));
+        assert!(node_allow_existing(read, true).is_err());
     }
 
     fn ids(flow_table: u32) -> PinIds {
