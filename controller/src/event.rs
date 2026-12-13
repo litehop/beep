@@ -384,6 +384,13 @@ impl NodeEvents {
             self.observe(condition, "", detail.as_deref());
         }
     }
+
+    /// Everything one `apply` tick reports: the front-map outcome and whether
+    /// `NODE_ALLOW` had to refuse Node addresses.
+    pub fn observe_apply(&self, result: &anyhow::Result<()>, node_allow_overflow: Option<&str>) {
+        self.observe_front_result(result);
+        self.observe(NodeCondition::NodeAllowCapacity, "", node_allow_overflow);
+    }
 }
 
 /// Posts queued Events one at a time. Never returns; `Result` only so it
@@ -645,6 +652,22 @@ mod tests {
             None,
             "the services watch is still forbidden and already reported"
         );
+    }
+
+    // A successful apply that left Node addresses out of NODE_ALLOW still has
+    // to reach `kubectl describe node`; the egress fragment drop stays
+    // disarmed (fail-open) until the operator raises the capacity.
+    #[tokio::test]
+    async fn an_apply_tick_with_node_allow_overflow_posts_a_capacity_event() {
+        let (events, mut rx) = NodeEvents::new("n1");
+        events.observe_apply(&Ok(()), Some("NODE_ALLOW is full"));
+        let (_, body) = rx.try_recv().expect("overflow must post an Event");
+        assert_eq!(body["reason"], "NodeAllowCapacity");
+        assert_eq!(body["message"], "NODE_ALLOW is full");
+        events.observe_apply(&Ok(()), None);
+        let (_, body) = rx.try_recv().expect("fitting again must post a recovery");
+        assert_eq!(body["reason"], "NodeAllowCapacityResolved");
+        assert_eq!(body["type"], "Normal");
     }
 
     // If the queue drops a Warning, the condition must be reported on the

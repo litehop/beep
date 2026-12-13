@@ -25,7 +25,7 @@ use beep::{
 };
 use beep_controller::{
     apply::{PinCheck, PinnedMaps},
-    event::{report_restore_failure, run_event_poster, NodeCondition, NodeEvents, PodRef},
+    event::{report_restore_failure, run_event_poster, NodeEvents, PodRef},
     lease::{
         confirmed_pruned_ingress, lease_name, list_leases, may_prune, run_lease_loop,
         services_to_prune, withdraw_lease, LeaseTracker, PruneSuspects, LEASE_RENEW,
@@ -396,12 +396,7 @@ fn apply_reconcile(
                 let result = maps.apply(&desired);
                 (result, maps.node_allow_overflow().map(str::to_owned))
             };
-            events.observe_front_result(&result);
-            events.observe(
-                NodeCondition::NodeAllowCapacity,
-                "",
-                node_allow_overflow.as_deref(),
-            );
+            events.observe_apply(&result, node_allow_overflow.as_deref());
             applied = result.is_ok();
             result
         },
