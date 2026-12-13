@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `loadBalancerSourceRanges` entry inside `::ffff:0:0/96` is now invalid (the
   `InvalidSourceRanges` condition fires, the front admits nobody); write the
   range in plain v4 notation.
+- When the desired `NODE_ALLOW` or `POD_TARGETS` set exceeds the pinned map's
+  capacity, the controller admits new entries in ascending key order and
+  refuses the rest by name (and fails the tick), instead of losing whichever
+  entries hash order tried last. Entries already in the map are never displaced.
 
 ### Fixed
 
