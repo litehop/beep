@@ -276,6 +276,12 @@ else
 fi
 wait
 rm -f /tmp/beep-smoke-affinity-a /tmp/beep-smoke-affinity-b
+if poll_until 1 aff_request_seen; then
+  echo "FAIL: aff_request_seen reported a request when nothing was written; a dead pod would count as a hit" >&2
+  fail=1
+else
+  echo "PASS: polling still misses when no request is ever written"
+fi
 if grep -Fq 'poll_until 5 aff_request_seen' "$SCRIPT_DIR/smoke-remote.sh"; then
   echo "PASS: affinity loop polls before classifying the hit"
 else
