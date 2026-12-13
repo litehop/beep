@@ -25,10 +25,10 @@ WORKER=.claude/agents/worker.md
 
 # The canonical 5 commands, in the order CI runs them across its jobs.
 C1='cargo fmt --check'
-C2='cargo clippy --tests -- -D warnings'
-C3='cargo test -p beep-common'
-C4='cargo clippy --release --target bpfel-unknown-none -Z build-std=core -- -D warnings'
-C5='cargo build --release'
+C2='cargo clippy --locked --tests -- -D warnings'
+C3='cargo test --locked -p beep-common'
+C4='cargo clippy --locked --release --target bpfel-unknown-none -Z build-std=core -- -D warnings'
+C5='cargo build --locked --release'
 
 # The full gate must appear in both the push-time hook and pre-push.
 for f in "$SETTINGS" "$PREPUSH"; do

@@ -89,7 +89,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - run: cargo test -p "${{ matrix.component }}"
+      - run: cargo test --locked -p "${{ matrix.component }}"
   
   test-gate:
     if: ${{ always() }}
@@ -153,13 +153,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - if: matrix.component != 'beep-ebpf'
-        run: cargo clippy --tests -p "${{ matrix.component }}" -- -D warnings
+        run: cargo clippy --locked --tests -p "${{ matrix.component }}" -- -D warnings
 
       - if: matrix.component == 'beep-ebpf'
         # beep-ebpf is #![no_std] and only builds for bpfel-unknown-none; clippy
         # needs the same target + build-std the real build uses, run from ebpf/.
         working-directory: ebpf
-        run: cargo clippy --release --target bpfel-unknown-none -Z build-std=core -- -D warnings
+        run: cargo clippy --locked --release --target bpfel-unknown-none -Z build-std=core -- -D warnings
 
       # controller/Cargo.toml's dhat-heap feature is opt-in so the shipped
       # binary never links dhat's profiling allocator; this catches a future
@@ -282,7 +282,7 @@ jobs:
           version: 0.15.2
 
       - name: Cross-compile beep-controller for aarch64-gnu
-        run: scripts/cargo-zigbuild.sh -p beep-controller --target aarch64-unknown-linux-gnu.2.36
+        run: scripts/cargo-zigbuild.sh --locked -p beep-controller --target aarch64-unknown-linux-gnu.2.36
 
   # Loads the real programs and drives one client->front->backend round trip
   # natively on ubuntu-latest (no Lima/cross-build), then asserts the discovered
