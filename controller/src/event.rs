@@ -194,6 +194,7 @@ pub async fn report_restore_failure(
 pub enum NodeCondition {
     FrontMapCapacity,
     FrontMapOutOfMemory,
+    NodeAllowCapacity,
     LeaseUnavailable,
     WatchForbidden,
 }
@@ -203,6 +204,7 @@ impl NodeCondition {
         match self {
             Self::FrontMapCapacity => "FrontMapCapacity",
             Self::FrontMapOutOfMemory => "FrontMapOutOfMemory",
+            Self::NodeAllowCapacity => "NodeAllowCapacity",
             Self::LeaseUnavailable => "LeaseUnavailable",
             Self::WatchForbidden => "WatchForbidden",
         }
@@ -212,6 +214,7 @@ impl NodeCondition {
         let what = match self {
             Self::FrontMapCapacity => "front map writes no longer hit the capacity limit",
             Self::FrontMapOutOfMemory => "front map writes no longer fail for lack of memory",
+            Self::NodeAllowCapacity => "every node address now fits in NODE_ALLOW",
             Self::LeaseUnavailable => "the node Lease is being renewed again",
             Self::WatchForbidden => "the API watch is permitted again",
         };
