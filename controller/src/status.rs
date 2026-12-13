@@ -100,6 +100,10 @@ pub const PORT_CONDITION_TYPE: &str = "beep.litehop.io/PortNotFronted";
 /// are not CIDRs.
 pub const SOURCE_RANGES_CONDITION_TYPE: &str = "beep.litehop.io/SourceRangesInvalid";
 
+/// `status.conditions` type reporting a Service cut to its share of the
+/// node-wide front maps.
+pub const QUOTA_CONDITION_TYPE: &str = "beep.litehop.io/FrontQuotaExceeded";
+
 /// One condition beep wants set on a Service. It also becomes a Warning Event
 /// when it first appears or its message changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
