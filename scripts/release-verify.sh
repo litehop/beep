@@ -68,7 +68,7 @@ rig_def() {
 host_prep() { # host_prep <binary the rig will run>
   [ "${RV_OS:-$(uname -s)}" = Linux ] || { echo "host rig needs a Linux host" >&2; return 77; }
   # shellcheck disable=SC2086
-  ( cd "$REPO_ROOT" && ${RV_HOST_BUILD:-cargo build --release -p beep -p beep-controller} ) || return 1
+  ( cd "$REPO_ROOT" && ${RV_HOST_BUILD:-cargo build --locked --release -p beep -p beep-controller} ) || return 1
   local hash
   hash="$("$SCRIPT_DIR/rc-sha256.sh" "$1")" || return 1
   echo "RC-BUILD: $HEAD_SHA $hash"
