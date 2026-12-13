@@ -69,19 +69,19 @@ use aya_ebpf::{
 use beep_common::{
     address_rewrite_checksums, backend_port_resolution, decap_forward_pod_admission,
     decode_addr_option, egress_fragment_verdict, egress_return_admission,
-    egress_return_early_verdict, encode_flow_key, encode_tcp_flow_key, flow_step, flow_step_flags,
-    forward_admission, front_flow_hash, fwd_pending_affinity_pin, geneve_vni_class, ingress_steer,
-    ipv4_fragment, ipv4_mapped_v6, ipv6_is_real_fragment, is_redirected_return_mark,
-    node_allow_key, occupant_conflicts, peer_node_admission, pending_client_step,
-    pending_return_step, promote_reverse_pair, resolve_backend_src_port, return_authorization,
-    reverse_occupant, source_admitted, source_range_prefix_len, tunnel_remote_addr, unmap_ipv4,
-    AddrOption, AddressRewriteChecksums, BackendPortDecision, BackendPortResolution, Config,
-    DecapForwardPodAdmission, EgressFragmentVerdict, EgressReturnAdmission, FlowDirection, FlowKey,
-    FlowSide, FlowStep, FlowValue, ForwardAdmission, ForwardFlowValue, FrontEndpoint,
-    FrontEndpointKey, FrontMeta, FwdPendingPin, GcParity, GeneveVniClass, IngressSteer,
-    Ipv4Fragment, LbFrontBackend, LbFrontKey, PeerNodeAdmission, PendingForwardValue,
-    PendingReverseValue, PendingStep, PortMemoValue, ReturnAuthorization, RevFlowValue,
-    SourceRangeData, SynAck, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC,
+    egress_return_early_verdict, encode_flow_key, encode_tcp_flow_key, family_agrees, flow_step,
+    flow_step_flags, forward_admission, front_flow_hash, fwd_pending_affinity_pin,
+    geneve_vni_class, ingress_steer, ipv4_fragment, ipv4_mapped_v6, ipv6_is_real_fragment,
+    is_redirected_return_mark, node_allow_key, occupant_conflicts, peer_node_admission,
+    pending_client_step, pending_return_step, promote_reverse_pair, resolve_backend_src_port,
+    return_authorization, reverse_occupant, source_admitted, source_range_prefix_len,
+    tunnel_remote_addr, unmap_ipv4, AddrOption, AddressRewriteChecksums, BackendPortDecision,
+    BackendPortResolution, Config, DecapForwardPodAdmission, EgressFragmentVerdict,
+    EgressReturnAdmission, FlowDirection, FlowKey, FlowSide, FlowStep, FlowValue, ForwardAdmission,
+    ForwardFlowValue, FrontEndpoint, FrontEndpointKey, FrontMeta, FwdPendingPin, GcParity,
+    GeneveVniClass, IngressSteer, Ipv4Fragment, LbFrontBackend, LbFrontKey, PeerNodeAdmission,
+    PendingForwardValue, PendingReverseValue, PendingStep, PortMemoValue, ReturnAuthorization,
+    RevFlowValue, SourceRangeData, SynAck, TcpFlowKey, UplinkConfig, BPF_F_NO_PREALLOC,
     EGRESS_FRAGMENT_DROP_SLOT, FLOW_TABLE_FULL_REFUSED_SLOT, FLOW_TABLE_NEW_FLOW_SLOT,
     FRONT_MISS_SLOT, FRONT_MISS_SLOTS, GENEVE_OPT_TYPE_FRONT_ECHO, GENEVE_OPT_TYPE_POD_ID,
     IPPROTO_FRAGMENT, IPPROTO_TCP, IPPROTO_UDP, REDIRECTED_RETURN_MARK, TCP_FLOW_KEY_LEN, VNI_FWD,
@@ -1547,7 +1547,11 @@ fn try_geneve_decap_forward(
         return Some(TC_ACT_SHOT);
     }
 
-    match ctx.load::<u8>(0).ok()? >> 4 {
+    let ip_version = ctx.load::<u8>(0).ok()? >> 4;
+    if !family_agrees(ip_version, &pod_ip_v6) {
+        return Some(TC_ACT_SHOT);
+    }
+    match ip_version {
         4 => try_geneve_decap_forward_v4(ctx, tkey, used_ipv6, pod_ip_v6, target_port),
         6 => try_geneve_decap_forward_v6(ctx, tkey, used_ipv6, pod_ip_v6, target_port),
         _ => Some(TC_ACT_OK),

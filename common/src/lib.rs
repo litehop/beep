@@ -50,6 +50,18 @@ pub fn unmap_ipv4(v6: &[u8; 16]) -> Option<u32> {
     }
 }
 
+/// Whether the stamped pod address has the same family as the inner packet
+/// (`ip_version`, the IP header's version nibble): an IPv4 front needs a
+/// mapped pod, an IPv6 front a genuine one. Any other version is not ours to
+/// judge and agrees trivially (the caller passes it through untouched).
+pub fn family_agrees(ip_version: u8, pod_ip_v6: &[u8; 16]) -> bool {
+    match ip_version {
+        4 => unmap_ipv4(pod_ip_v6).is_some(),
+        6 => unmap_ipv4(pod_ip_v6).is_none(),
+        _ => true,
+    }
+}
+
 /// The GET-side decision every peer-attestation / `ingress_node_ip` read in
 /// `beep-ebpf`'s `geneve_ingress` needs (`peer_node_admission`'s doc comment
 /// for the threat this closes): `bpf_skb_get_tunnel_key` populates exactly
@@ -2003,6 +2015,23 @@ pub fn new_flows_rate(total: u64, before: Option<u64>, elapsed_secs: f64) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mismatched_family_is_rejected_so_no_stale_reverse_row_is_committed() {
+        let mapped = ipv4_mapped_v6(0x0a00_0001);
+        let native = [0x20, 0x01, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert!(family_agrees(4, &mapped));
+        assert!(family_agrees(6, &native));
+        assert!(
+            !family_agrees(4, &native),
+            "v6 pod behind a v4 front must drop before any map write"
+        );
+        assert!(
+            !family_agrees(6, &mapped),
+            "v4 pod behind a v6 front must drop before any map write"
+        );
+        assert!(family_agrees(5, &native), "unknown versions pass through");
+    }
 
     // `beep-ebpf` used to hard-code a 14-byte Ethernet skip for every
     // uplink, so a WireGuard (L3-only, no L2 header) uplink silently
