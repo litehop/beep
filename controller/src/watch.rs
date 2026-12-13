@@ -843,10 +843,9 @@ impl WatchState {
                     PortVerdict::Reserved => Some(format!(
                         "{label} is a reserved port (--reserved-ports) and is never fronted"
                     )),
-                    PortVerdict::Lost(owner) => Some(format!(
-                        "{label} is already fronted by the older Service {}/{}",
-                        owner.namespace, owner.name
-                    )),
+                    PortVerdict::Lost(_) => {
+                        Some(format!("{label} is already claimed by an older Service"))
+                    }
                 }
             })
             .collect();
@@ -5230,11 +5229,33 @@ mod tests {
             assert_eq!(loser.len(), 1);
             assert_eq!(loser[0].type_, crate::status::PORT_CONDITION_TYPE);
             assert!(
-                loser[0].message.contains("80/TCP") && loser[0].message.contains("default/zeta"),
-                "the condition names the port and the owner: {}",
+                loser[0].message.contains("80/TCP"),
+                "the condition names the port: {}",
                 loser[0].message
             );
         }
+    }
+
+    // The loser's condition and Event are readable by its own namespace's
+    // users; naming the owner would reveal another tenant's Service to a
+    // principal who cannot read it.
+    #[test]
+    fn port_notice_does_not_name_another_namespaces_service() {
+        let old = lb_svc("secret-old", "2026-01-01T00:00:00Z", 80);
+        let mut new = lb_svc("new", "2026-06-01T00:00:00Z", 80);
+        new["metadata"]["namespace"] = "ns-b".into();
+        let state = state_with(Vec::new(), &[old, new], &[]);
+        let loser = state.notices(&ServiceKey {
+            namespace: "ns-b".into(),
+            name: "new".into(),
+        });
+        assert_eq!(loser.len(), 1, "the younger Service must be told it lost");
+        let msg = &loser[0].message;
+        assert!(msg.contains("80/TCP"), "{msg}");
+        assert!(
+            !msg.contains("default") && !msg.contains("secret-old"),
+            "the message leaks the owner's namespace/name: {msg}"
+        );
     }
 
     // Identical timestamps (one-second resolution) must still resolve the
