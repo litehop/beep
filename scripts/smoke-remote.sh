@@ -243,6 +243,7 @@ release_restart_signal() {
 }
 
 NEIGH_MON_LOG=/tmp/beep-smoke-neigh-monitor.log
+NEIGH_MON_PID_FILE=/tmp/beep-smoke-neigh-monitor.pid
 NEIGH_MON_PID=""
 stop_neigh_monitor() {
   [ -n "$NEIGH_MON_PID" ] && kill "$NEIGH_MON_PID" 2>/dev/null || true
@@ -255,9 +256,9 @@ cleanup() {
   # blocked, since nothing else will ever write to this fifo.
   release_restart_signal
   pkill -f "$BIN" 2>/dev/null || true
-  pkill -f "ip -ts monitor neigh link" 2>/dev/null || true
-  rm -f "$NEIGH_MON_LOG"
-  pkill -f "nc -l -N ${POD_IP} ${TARGET_PORT}"2>/dev/null || true
+  [ -r "$NEIGH_MON_PID_FILE" ] && kill "$(cat "$NEIGH_MON_PID_FILE")" 2>/dev/null || true
+  rm -f "$NEIGH_MON_LOG" "$NEIGH_MON_PID_FILE"
+  pkill -f "nc -l -N ${POD_IP} ${TARGET_PORT}" 2>/dev/null || true
   pkill -f "nc -l -N ${POD_IP} ${TARGET_PORT2}" 2>/dev/null || true
   pkill -f "nc -l -N ${POD_IP} ${UPLINK2_TARGET_PORT}" 2>/dev/null || true
   pkill -f "nc -l -N ${POD_IP} ${EVICT_TARGET_PORT}" 2>/dev/null || true
@@ -369,6 +370,7 @@ ip -6 neigh replace "${INCLUSTER_IP6}" lladdr "$client_mac" dev smoke-veth0 nud 
 # deletes a PERMANENT entry mid-run; dumped by fragreply_fail.
 ip -ts monitor neigh link >"$NEIGH_MON_LOG" 2>&1 &
 NEIGH_MON_PID=$!
+echo "$NEIGH_MON_PID" >"$NEIGH_MON_PID_FILE"
 
 echo "==> creating $UPLINK2_IFACE/$UPLINK2_PEER_IFACE + $UPLINK2_NETNS netns (second uplink, stands in for e.g. a WireGuard mesh alongside the public NIC above)"
 ip link add "$UPLINK2_IFACE" type veth peer name "$UPLINK2_PEER_IFACE"

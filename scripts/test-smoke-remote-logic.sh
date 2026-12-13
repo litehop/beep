@@ -173,14 +173,30 @@ eval "$(sed -n '/^stop_neigh_monitor() {/,/^}/p' "$SCRIPT_DIR/smoke-remote.sh")"
 declare -F stop_neigh_monitor >/dev/null || { echo "FAIL: stop_neigh_monitor not found in smoke-remote.sh" >&2; exit 1; }
 sleep 300 >/dev/null 2>&1 &
 NEIGH_MON_PID=$!
+until [ "$(ps -o comm= -p "$NEIGH_MON_PID")" = sleep ]; do sleep 0.05; done
 stop_neigh_monitor
-wait "$NEIGH_MON_PID" 2>/dev/null || true
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  kill -0 "$NEIGH_MON_PID" 2>/dev/null || break
+  sleep 0.1
+done
 if kill -0 "$NEIGH_MON_PID" 2>/dev/null; then
   echo "FAIL: stop_neigh_monitor left the monitor running" >&2
   kill "$NEIGH_MON_PID" 2>/dev/null || true
   fail=1
 else
   echo "PASS: stop_neigh_monitor kills the monitor"
+fi
+if grep -Fq 'pkill -f "nc -l -N ${POD_IP} ${TARGET_PORT}" 2>/dev/null' "$SCRIPT_DIR/smoke-remote.sh"; then
+  echo "PASS: cleanup's TARGET_PORT listener kill pattern is intact"
+else
+  echo "FAIL: cleanup's TARGET_PORT pkill is malformed; the first backend listener would outlive the run" >&2
+  fail=1
+fi
+if grep -Fq 'pkill -f "ip -ts monitor' "$SCRIPT_DIR/smoke-remote.sh"; then
+  echo "FAIL: cleanup kills the monitor by unanchored substring; it could hit unrelated processes" >&2
+  fail=1
+else
+  echo "PASS: cleanup kills the monitor by recorded PID, not by pattern"
 fi
 if grep -Eq "^trap '.*stop_neigh_monitor.*' EXIT" "$SCRIPT_DIR/smoke-remote.sh"; then
   echo "PASS: the EXIT trap stops the monitor on success and failure"
