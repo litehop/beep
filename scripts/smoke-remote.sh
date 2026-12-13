@@ -242,6 +242,27 @@ release_restart_signal() {
   { exec {sigfd}<>"$RESTART_SIGNAL_FIFO"; } 2>/dev/null && printf '\n' >&"$sigfd" 2>/dev/null || true
 }
 
+NEIGH_MON_LOG=/tmp/beep-smoke-neigh-monitor.log
+NEIGH_MON_PID_FILE=/tmp/beep-smoke-neigh-monitor.pid
+NEIGH_MON_PID=""
+stop_neigh_monitor() {
+  [ -n "$NEIGH_MON_PID" ] && kill "$NEIGH_MON_PID" 2>/dev/null || true
+  rm -f "$NEIGH_MON_PID_FILE"
+}
+
+# A recorded PID may have been recycled by an unrelated process: only kill it
+# if it is really an `ip ... monitor neigh` process.
+kill_recorded_neigh_monitor() {
+  local pid cmd
+  [ -r "$NEIGH_MON_PID_FILE" ] || return 0
+  pid=$(cat "$NEIGH_MON_PID_FILE")
+  cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || cmd=""
+  case "$cmd" in
+    *ip*monitor*neigh*) kill "$pid" 2>/dev/null || true ;;
+  esac
+  rm -f "$NEIGH_MON_PID_FILE"
+}
+
 cleanup() {
   # Backstop for a `run` invocation that got SIGKILLed rather than exiting
   # normally (its own EXIT trap below never fires for that): without this,
@@ -249,6 +270,8 @@ cleanup() {
   # blocked, since nothing else will ever write to this fifo.
   release_restart_signal
   pkill -f "$BIN" 2>/dev/null || true
+  kill_recorded_neigh_monitor
+  rm -f "$NEIGH_MON_LOG"
   pkill -f "nc -l -N ${POD_IP} ${TARGET_PORT}" 2>/dev/null || true
   pkill -f "nc -l -N ${POD_IP} ${TARGET_PORT2}" 2>/dev/null || true
   pkill -f "nc -l -N ${POD_IP} ${UPLINK2_TARGET_PORT}" 2>/dev/null || true
@@ -313,7 +336,7 @@ case "$cmd" in
     ;;
 esac
 
-trap release_restart_signal EXIT
+trap 'stop_neigh_monitor; release_restart_signal' EXIT
 
 command -v bpftool >/dev/null || {
   echo "FAIL: bpftool not found in the VM (install bpftool; Debian: bpftool, Ubuntu: linux-tools-\$(uname -r))" >&2
@@ -355,6 +378,12 @@ ip -6 route add "${INCLUSTER_IP6}/128" dev smoke-veth0
 # Static neighbours: the client would not answer ARP/NDP asked from a source
 # outside its subnet, and the capture needs the frames on the wire.
 client_mac=$(ip netns exec smoke-client cat /sys/class/net/smoke-veth1/address)
+# Timestamped neigh/link events for the fixture's lifetime (started before the
+# PERMANENT entries so their creation is logged): names whatever deletes one
+# mid-run; dumped by fragreply_fail.
+ip -ts monitor neigh link >"$NEIGH_MON_LOG" 2>&1 &
+NEIGH_MON_PID=$!
+echo "$NEIGH_MON_PID" >"$NEIGH_MON_PID_FILE"
 ip neigh replace "${INCLUSTER_IP}" lladdr "$client_mac" dev smoke-veth0 nud permanent
 ip -6 neigh replace "${INCLUSTER_IP6}" lladdr "$client_mac" dev smoke-veth0 nud permanent
 
@@ -2220,6 +2249,8 @@ if have_tcpdump "backend reply fragment assertions (no src=PodIP packet may reac
     echo "--- link stats" >&2
     ip -s link show smoke-veth0 >&2 || true
     ip netns exec smoke-client ip -s link show smoke-veth1 >&2 || true
+    echo "--- last 60 neigh/link events (ip -ts monitor since fixture setup)" >&2
+    tail -n 60 "$NEIGH_MON_LOG" >&2 || true
     exit 1
   }
   # The in-cluster controls send to an address only a static neighbour entry
