@@ -18,8 +18,8 @@ use std::{
 use anyhow::Context;
 use aya::programs::TcAttachType;
 use beep::{
-    attach_and_pin, disable_rp_filter, ensure_geneve_iface, front_map_max_entries, load_ebpf,
-    parse_iface_name, populate_config, populate_uplink_config, CLOSED_TCP_TIMEOUT,
+    attach_and_pin, disable_rp_filter, ensure_geneve_iface, ensure_pin_dir, front_map_max_entries,
+    load_ebpf, parse_iface_name, populate_config, populate_uplink_config, CLOSED_TCP_TIMEOUT,
     DEFAULT_ENDPOINTS_PER_FRONT, DEFAULT_MAX_FRONTS, DEFAULT_NODE_ALLOW_MAX_ENTRIES,
     DEFAULT_POD_TARGETS_MAX_ENTRIES,
 };
@@ -1430,8 +1430,8 @@ async fn main() -> anyhow::Result<()> {
     // Pin dir must exist before `load_ebpf`: a fresh pin path's
     // `create_pinned_by_name` calls `bpf_obj_pin` on a miss, which fails if
     // its parent directory isn't there yet.
-    std::fs::create_dir_all(&args.pin_dir)
-        .with_context(|| format!("creating pin dir {}", args.pin_dir.display()))?;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    ensure_pin_dir(&args.pin_dir, unsafe { libc::geteuid() })?;
 
     let (front_meta_max_entries, front_endpoints_max_entries) =
         front_map_max_entries(args.max_fronts, args.endpoints_per_front)?;

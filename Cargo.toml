@@ -45,6 +45,7 @@ aya-obj = "0.6"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 libc = "0.2"
+serde_json = "1"
 beep-common = { path = "common", features = ["user"] }
 
 [build-dependencies]
@@ -58,3 +59,9 @@ path = "src/lib.rs"
 [[bin]]
 name = "beep"
 path = "src/main.rs"
+
+# Test-only failure injection read from BEEP_FAULT_* env vars. Off by default so
+# a shipped binary cannot be told to abort or fail restores through its
+# environment (e.g. via the ConfigMap).
+[features]
+fault-hooks = []

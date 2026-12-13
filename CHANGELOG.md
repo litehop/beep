@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Loader and controller hardening: `BEEP_FAULT_*` fault injection is compiled
+  in only with the `fault-hooks` cargo feature (release builds ignore it);
+  interface names starting with `-` or `.` are rejected; the pin dir is
+  created 0700 by the controller too and a symlinked pin dir is refused;
+  link pins for uplinks dropped from the config are unpinned at start;
+  `geneve0` L3 detection parses the `ip -j` JSON instead of matching text.
+
 - `geneve_ingress` decap paths read the inner IP and L4 headers with one
   `bpf_skb_pull_data` plus direct packet loads instead of a helper call per
   field: the stripped eBPF object shrinks from 127,520 B to 120,936 B. A

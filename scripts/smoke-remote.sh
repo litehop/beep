@@ -1639,7 +1639,7 @@ if timeout 30 env BEEP_FAULT_ABORT_BEFORE_RESTORE=1 "$BIN" \
   exit 1
 fi
 grep -q "BEEP_FAULT_ABORT_BEFORE_RESTORE" "$CRASH_LOADER_LOG" || {
-  echo "FAIL: the loader exited without hitting the injected fault (timeout or another error). Loader log:" >&2
+  echo "FAIL: the loader exited without hitting the injected fault (timeout or another error; if the log has no BEEP_FAULT line, the loader was probably built without --features fault-hooks). Loader log:" >&2
   cat "$CRASH_LOADER_LOG" >&2
   exit 1
 }

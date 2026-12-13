@@ -254,8 +254,8 @@ start stay attached and keep serving from the old pins. The controller posts a
 best-effort `MapRestoreFailed` Warning Event (Node and Pod) with an
 errno-specific remediation before exiting non-zero. Only `HASH`/`LRU_HASH`
 pins are migrated (`BPF_NOEXIST` on an `ARRAY` slot never writes); any other
-resized type is recreated empty. Dev/test hook:
-`BEEP_FAULT_ABORT_BEFORE_RESTORE=1` makes the loader exit after creating the
+resized type is recreated empty. Dev/test hook (only in builds with the
+`fault-hooks` cargo feature): `BEEP_FAULT_ABORT_BEFORE_RESTORE=1` makes the loader exit after creating the
 new maps and before restoring them, to exercise that recovery
 (`scripts/smoke-remote.sh`, "crash-safe migration").
 
