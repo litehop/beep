@@ -534,12 +534,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     // SAFETY: geteuid takes no arguments and cannot fail.
-    prepare_pin_dir(
-        &pin_dir,
-        unsafe { libc::geteuid() },
-        &geneve_iface,
-        geneve_iface_is_l3,
-    )?;
+    let euid = unsafe { libc::geteuid() };
+    prepare_pin_dir(&pin_dir, euid, &geneve_iface, geneve_iface_is_l3)?;
 
     let mut ebpf = load_ebpf(
         &pin_dir,
