@@ -533,18 +533,13 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Pin dir must exist before `loader.load()`: `map_pin_path`'s
-    // `create_pinned_by_name` calls `bpf_obj_pin` on a miss, which fails if
-    // its parent directory isn't there yet.
     // SAFETY: geteuid takes no arguments and cannot fail.
-    ensure_pin_dir(&pin_dir, unsafe { libc::geteuid() })?;
-
-    if !geneve_iface_is_l3(&geneve_iface)? {
-        return Err(anyhow!(
-            "{geneve_iface} is an Ethernet (L2) Geneve device but the dataplane parses L3 at offset 0 and would drop every packet; \
-             recreate it: `ip link del {geneve_iface} && ip link add {geneve_iface} type geneve external innerprotoinherit && ip link set {geneve_iface} up` (Linux >= 5.18)"
-        ));
-    }
+    prepare_pin_dir(
+        &pin_dir,
+        unsafe { libc::geteuid() },
+        &geneve_iface,
+        geneve_iface_is_l3,
+    )?;
 
     let mut ebpf = load_ebpf(
         &pin_dir,
@@ -771,6 +766,26 @@ fn require_explicit_pin_dir(pin_dir: Option<PathBuf>) -> Result<PathBuf, String>
          set, so it must not use the controller's default pin dir (/sys/fs/bpf/beep)"
             .to_string()
     })
+}
+
+/// Rejects an Ethernet (L2) Geneve device, then creates the pin dir. The
+/// device check runs first so a rejected start leaves no empty pin dir. The
+/// dir must exist before `loader.load()`: `map_pin_path`'s
+/// `create_pinned_by_name` calls `bpf_obj_pin` on a miss, which fails if its
+/// parent directory isn't there yet.
+fn prepare_pin_dir(
+    pin_dir: &Path,
+    euid: u32,
+    geneve_iface: &str,
+    is_l3: impl FnOnce(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<()> {
+    if !is_l3(geneve_iface)? {
+        return Err(anyhow!(
+            "{geneve_iface} is an Ethernet (L2) Geneve device but the dataplane parses L3 at offset 0; no round trip completes through it; \
+             recreate it: `ip link del {geneve_iface} && ip link add {geneve_iface} type geneve external innerprotoinherit && ip link set {geneve_iface} up` (Linux >= 5.18)"
+        ));
+    }
+    ensure_pin_dir(pin_dir, euid)
 }
 
 /// Creates `pin_dir` mode 0700 (missing parents too) and refuses one that is
@@ -1390,6 +1405,26 @@ mod tests {
             mode & 0o077,
             0,
             "pin dir must not be group/other accessible"
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn l2_geneve_rejection_leaves_no_pin_dir_behind() {
+        let d = scratch("l2");
+        let err = prepare_pin_dir(&d, euid(), "geneve0", |_| Ok(false)).unwrap_err();
+        assert!(
+            err.to_string().contains("innerprotoinherit"),
+            "the error must name the fix: {err}"
+        );
+        assert!(
+            !d.exists(),
+            "a rejected start must not leave an empty pin dir for the next run to trip over"
+        );
+        prepare_pin_dir(&d, euid(), "geneve0", |_| Ok(true)).unwrap();
+        assert!(
+            d.is_dir(),
+            "an L3 device must proceed to create the pin dir"
         );
         std::fs::remove_dir_all(&d).unwrap();
     }

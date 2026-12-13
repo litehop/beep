@@ -29,9 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A front with more than 65535 endpoints is refused whole instead of wrapping
   its endpoint count and aliasing slots.
 - The standalone loader exits non-zero, naming the fix command, when
-  `--geneve-iface` is an Ethernet (L2) Geneve device, which the L3 dataplane
-  silently black-holes. The README now creates `geneve0` with
-  `innerprotoinherit` (Linux >= 5.18).
+  `--geneve-iface` is an Ethernet (L2) Geneve device, through which a TCP
+  round trip was observed to time out. The README now creates `geneve0` with
+  `innerprotoinherit` (Linux >= 5.18). The check runs before the pin dir is
+  created, so a rejected start leaves no empty pin dir.
 
 ### Security
 
