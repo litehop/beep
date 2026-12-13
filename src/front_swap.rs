@@ -341,6 +341,20 @@ pub fn capacity_shortfall(
     used: FrontUsage,
     cap: FrontCapacity,
 ) -> Option<FrontFailure> {
+    let slots = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s, FrontWrite::PutEndpoint(..)))
+        .count();
+    if slots > usize::from(u16::MAX) {
+        return Some(FrontFailure {
+            kind: FailureKind::Capacity,
+            message: format!(
+                "front has {slots} endpoints, above the {} a front can hold; nothing written",
+                u16::MAX
+            ),
+        });
+    }
     let (_, ep_peak, meta_peak) = plan_effect(plan, front_had_meta);
     let (map, need, used, max) = if used.endpoints + ep_peak > cap.endpoints as usize {
         ("FRONT_ENDPOINTS", ep_peak, used.endpoints, cap.endpoints)
@@ -1218,6 +1232,37 @@ mod tests {
             "a refused swap must not leave partial rows of the new generation"
         );
         assert_eq!(store.meta[&f].generation, 1);
+    }
+
+    fn front_of(n: usize) -> DesiredFront {
+        DesiredFront {
+            prefer_local: false,
+            flags: 0,
+            endpoints: (0..n).map(|i| endpoint(1, i as u16)).collect(),
+        }
+    }
+
+    #[test]
+    fn a_front_above_u16_max_endpoints_is_refused_not_wrapped() {
+        // count and slot are u16 on the wire: 65536 endpoints would publish
+        // count 0 and 65537 would alias slot 0, silently misrouting traffic.
+        let f = front(1, 443);
+        let cap = FrontCapacity {
+            meta: 8,
+            endpoints: 400_000,
+        };
+
+        let mut store = Store::default();
+        let ok = run_all(&mut store, &desired(&[(f, front_of(65535))]), cap);
+        assert!(ok.is_empty(), "65535 endpoints is the largest valid front");
+        assert_eq!(store.meta[&f].count, 65535);
+
+        for n in [65536, 65537] {
+            let mut store = Store::default();
+            let failures = run_all(&mut store, &desired(&[(f, front_of(n))]), cap);
+            assert_eq!(failures.len(), 1, "{n} endpoints must be refused");
+            assert!(store.endpoints.is_empty() && store.meta.is_empty());
+        }
     }
 
     #[test]
