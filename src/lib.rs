@@ -208,12 +208,19 @@ pub fn parse_fixture(s: &str) -> Result<Fixture, String> {
             return Err(usage());
         }
     }
+    let not_mapped = |what: &str, raw: &str| -> Result<IpAddr, String> {
+        let ip: IpAddr = raw.parse().map_err(|e| format!("{what} `{raw}`: {e}"))?;
+        match ip {
+            IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => Err(format!(
+                "{what} `{raw}`: v4-mapped IPv6 literals collide with the IPv4 key; write the IPv4 address"
+            )),
+            ip => Ok(ip),
+        }
+    };
     Ok(Fixture {
         client_ip_affinity,
         source_range,
-        front_ip: front_ip
-            .parse()
-            .map_err(|e| format!("front_ip `{front_ip}`: {e}"))?,
+        front_ip: not_mapped("front_ip", front_ip)?,
         front_port: front_port
             .parse()
             .map_err(|e| format!("front_port `{front_port}`: {e}"))?,
@@ -225,9 +232,7 @@ pub fn parse_fixture(s: &str) -> Result<Fixture, String> {
         backend_node_ip: backend_node_ip
             .parse()
             .map_err(|e| format!("backend_node_ip `{backend_node_ip}`: {e}"))?,
-        pod_ip: pod_ip
-            .parse()
-            .map_err(|e| format!("pod_ip `{pod_ip}`: {e}"))?,
+        pod_ip: not_mapped("pod_ip", pod_ip)?,
         target_port: target_port
             .parse()
             .map_err(|e| format!("target_port `{target_port}`: {e}"))?,
@@ -1768,6 +1773,13 @@ mod tests {
                 "{bad:?} must be rejected at parse, not read as a sysfs path"
             );
         }
+    }
+
+    #[test]
+    fn fixture_rejects_v4_mapped_front_and_pod_because_they_alias_the_v4_key() {
+        assert!(parse_fixture("[::ffff:10.0.0.5]:80:tcp:10.0.0.6:10.244.1.7:8080").is_err());
+        assert!(parse_fixture("10.0.0.5:80:tcp:10.0.0.6:[::ffff:10.244.1.7]:8080").is_err());
+        assert!(parse_fixture("[fd00::5]:80:tcp:10.0.0.6:[fd00:244::7]:8080").is_ok());
     }
 
     #[test]
