@@ -401,7 +401,7 @@ jobs:
           done
 
       - name: Build beep-ebpf + beep + beep-controller
-        run: cargo build --locked --release -p beep -p beep-controller
+        run: cargo build --locked --release -p beep -p beep-controller --features beep/fault-hooks
 
       # Joined before the smoke fixture so k3s's flannel/coredns churn has
       # settled (and a failed install fails here, not as a confusing RSS-gate

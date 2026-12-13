@@ -338,9 +338,9 @@ run the DaemonSet in another namespace, change their `namespace` (and the
 ServiceAccount subject) or the Pod event is rejected with 403 and only the
 Node event appears.
 
-Test hook, off by default: setting `BEEP_FAULT_FAIL_RESTORE_WRITE=1` on the
-controller makes the first restore write fail with `ENOMEM`, to exercise this
-path. Never set it in production.
+Test hook, compiled out of release builds: in a build with the `fault-hooks`
+cargo feature, setting `BEEP_FAULT_FAIL_RESTORE_WRITE=1` on the controller
+makes the first restore write fail with `ENOMEM`, to exercise this path.
 
 Behaviour changes to expect:
 

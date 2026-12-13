@@ -38,7 +38,7 @@ use aya::{
     Ebpf,
 };
 use beep::{
-    attach_and_pin, capacity_hint, evict_pod_flows, front_map_max_entries,
+    attach_and_pin, capacity_hint, ensure_pin_dir, evict_pod_flows, front_map_max_entries,
     front_swap::{plan_front_writes, run_front_plan, DesiredFront, FrontPlan, FrontWrite},
     geneve_iface_is_l3, load_ebpf, local_pod_ips, mark_node_allow_ready, parse_fixture,
     parse_iface_name, populate_config, populate_uplink_config, random_seed,
@@ -784,41 +784,6 @@ fn prepare_pin_dir(
     ensure_pin_dir(pin_dir, euid)
 }
 
-/// Creates `pin_dir` mode 0700 (missing parents too) and refuses one that is
-/// not owned by `euid` or is group/other-writable: anyone who can write there
-/// can replace pinned maps and links the dataplane trusts.
-fn ensure_pin_dir(pin_dir: &Path, euid: u32) -> anyhow::Result<()> {
-    use std::os::unix::{
-        fs::{DirBuilderExt, MetadataExt},
-        prelude::PermissionsExt,
-    };
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(pin_dir)
-        .with_context(|| format!("creating pin dir {}", pin_dir.display()))?;
-    let meta = std::fs::metadata(pin_dir)
-        .with_context(|| format!("stat pin dir {}", pin_dir.display()))?;
-    if !meta.is_dir() {
-        return Err(anyhow!("pin dir {} is not a directory", pin_dir.display()));
-    }
-    if meta.uid() != euid {
-        return Err(anyhow!(
-            "pin dir {} is owned by uid {}, not the loader's uid {euid}",
-            pin_dir.display(),
-            meta.uid()
-        ));
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if mode & 0o022 != 0 {
-        return Err(anyhow!(
-            "pin dir {} is group/other-writable (mode {mode:o}); chmod 0700 it",
-            pin_dir.display()
-        ));
-    }
-    Ok(())
-}
-
 fn populate_fixtures(
     ebpf: &mut Ebpf,
     fixtures: &[Fixture],
@@ -1391,16 +1356,37 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let d = scratch("new");
         let euid = euid();
-        ensure_pin_dir(&d.join("a/b"), euid).unwrap();
+        // umask 0 so only the explicit 0700 request keeps the dir private; a
+        // restrictive ambient umask would hide a dropped mode.
+        // SAFETY: umask takes no pointers and cannot fail.
+        let old = unsafe { libc::umask(0) };
+        let res = ensure_pin_dir(&d.join("a/b"), euid);
+        // SAFETY: as above.
+        unsafe { libc::umask(old) };
+        res.unwrap();
         let mode = std::fs::metadata(d.join("a/b"))
             .unwrap()
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(
-            mode & 0o077,
-            0,
-            "pin dir must not be group/other accessible"
+            mode, 0o700,
+            "pin dir must be private regardless of the process umask"
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn symlinked_pin_dir_is_refused_so_pins_cannot_be_redirected() {
+        let d = scratch("link");
+        std::fs::create_dir_all(&d).unwrap();
+        let target = d.join("real");
+        ensure_pin_dir(&target, euid()).unwrap();
+        let link = d.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            ensure_pin_dir(&link, euid()).is_err(),
+            "a symlinked pin dir lets whoever controls the link choose where pins land"
         );
         std::fs::remove_dir_all(&d).unwrap();
     }

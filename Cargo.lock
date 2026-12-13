@@ -270,6 +270,7 @@ dependencies = [
  "beep-common",
  "clap",
  "libc",
+ "serde_json",
 ]
 
 [[package]]

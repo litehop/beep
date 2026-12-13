@@ -767,9 +767,7 @@ pub fn load_ebpf(
     let ebpf = loader
         .load(ebpf_object())
         .context("loading the beep-ebpf object")?;
-    if !parked.is_empty()
-        && std::env::var_os(FAULT_BEFORE_RESTORE_ENV).is_some_and(|v| !v.is_empty())
-    {
+    if !parked.is_empty() && fault_set(FAULT_BEFORE_RESTORE_ENV) {
         bail!("{FAULT_BEFORE_RESTORE_ENV} set: aborting before restoring migrated map entries");
     }
     restore_migrated(pin_dir, recreated, &requested).context("restoring migrated map entries")?;
@@ -923,15 +921,28 @@ fn migrating_name(name: &str) -> String {
     format!("{name}{MIGRATING_SUFFIX}")
 }
 
-/// Setting this to a non-empty value makes `load_ebpf` fail after the new
-/// maps are created and before the old entries are restored into them: a test
-/// hook for the crash window the `_migrating` pin protects. Unset in
-/// production.
+/// Whether the fault-injection env var `name` is set to a non-empty value.
+/// Always false unless built with the `fault-hooks` feature, so a release
+/// binary ignores every `BEEP_FAULT_*` variable.
+#[cfg(feature = "fault-hooks")]
+pub(crate) fn fault_set(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(not(feature = "fault-hooks"))]
+pub(crate) fn fault_set(_name: &str) -> bool {
+    false
+}
+
+/// With the `fault-hooks` feature, setting this to a non-empty value makes
+/// `load_ebpf` fail after the new maps are created and before the old entries
+/// are restored into them: a test hook for the crash window the `_migrating`
+/// pin protects.
 pub const FAULT_BEFORE_RESTORE_ENV: &str = "BEEP_FAULT_ABORT_BEFORE_RESTORE";
 
-/// Setting this to a non-empty value makes the first restore write fail with
-/// `ENOMEM`, so the start fails with a `RestoreFailure` and the controller
-/// posts its `MapRestoreFailed` Events: a test hook. Unset in production.
+/// With the `fault-hooks` feature, setting this to a non-empty value makes the
+/// first restore write fail with `ENOMEM`, so the start fails with a
+/// `RestoreFailure` and the controller posts its `MapRestoreFailed` Events.
 pub const FAULT_FAIL_RESTORE_WRITE_ENV: &str = "BEEP_FAULT_FAIL_RESTORE_WRITE";
 
 /// A pin `recreate_mismatched_pins` replaced. `snapshot` holds the old entries
@@ -1163,10 +1174,53 @@ pub fn parse_iface_name(name: &str) -> Result<String, String> {
             "interface name {name:?} must not contain whitespace or ':'"
         ));
     }
-    if name == "." || name == ".." {
-        return Err(format!("interface name {name:?} is not a valid name"));
+    if name.starts_with(['-', '.']) {
+        return Err(format!(
+            "interface name {name:?} must not start with '-' or '.'"
+        ));
     }
     Ok(name.to_owned())
+}
+
+/// Creates `pin_dir` mode 0700 (missing parents too) and refuses one that is a
+/// symlink, is not owned by `euid`, or is group/other-writable: anyone who can
+/// write there can replace pinned maps and links the dataplane trusts.
+pub fn ensure_pin_dir(pin_dir: &Path, euid: u32) -> anyhow::Result<()> {
+    use std::os::unix::{
+        fs::{DirBuilderExt, MetadataExt},
+        prelude::PermissionsExt,
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(pin_dir)
+        .with_context(|| format!("creating pin dir {}", pin_dir.display()))?;
+    let meta = std::fs::symlink_metadata(pin_dir)
+        .with_context(|| format!("stat pin dir {}", pin_dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(anyhow!(
+            "pin dir {} is a symlink; refusing to pin through it",
+            pin_dir.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(anyhow!("pin dir {} is not a directory", pin_dir.display()));
+    }
+    if meta.uid() != euid {
+        return Err(anyhow!(
+            "pin dir {} is owned by uid {}, not the loader's uid {euid}",
+            pin_dir.display(),
+            meta.uid()
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o022 != 0 {
+        return Err(anyhow!(
+            "pin dir {} is group/other-writable (mode {mode:o}); chmod 0700 it",
+            pin_dir.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Reads the uplink's Linux ARPHRD_* hardware type from sysfs -- the no_std
@@ -1263,14 +1317,19 @@ fn run_ip(args: &[&str]) -> anyhow::Result<String> {
 /// the device on every start. The kernel-derived `link_type":"none"` (no
 /// Ethernet header) is accepted alongside iproute2's `inner_proto_inherit`.
 fn geneve_is_l3(ip_json: &str) -> anyhow::Result<bool> {
-    let compact: String = ip_json.split_whitespace().collect();
-    if !compact.contains(r#""info_kind":"geneve""#) {
-        return Err(anyhow!(
-            "no Geneve link info in `ip -d -j` output: {ip_json}"
-        ));
-    }
-    Ok(compact.contains(r#""inner_proto_inherit":true"#)
-        || compact.contains(r#""link_type":"none""#))
+    let links: serde_json::Value = serde_json::from_str(ip_json)
+        .with_context(|| format!("parsing `ip -d -j` output: {ip_json}"))?;
+    let link = links
+        .as_array()
+        .and_then(|a| a.first())
+        .filter(|l| l.pointer("/linkinfo/info_kind").and_then(|v| v.as_str()) == Some("geneve"))
+        .ok_or_else(|| anyhow!("no Geneve link info in `ip -d -j` output: {ip_json}"))?;
+    let inherit = link
+        .pointer("/linkinfo/info_data/inner_proto_inherit")
+        .and_then(|v| v.as_bool())
+        == Some(true);
+    let headerless = link.get("link_type").and_then(|v| v.as_str()) == Some("none");
+    Ok(inherit || headerless)
 }
 
 /// Fixed drop-in path, independent of the iface name: the DaemonSet bind-mounts
@@ -1537,6 +1596,23 @@ pub fn attach_and_pin(
         .try_into()?;
     program.load()?;
 
+    // A link pinned for an uplink dropped from the config would keep the
+    // program attached to it after restart.
+    if let Ok(dir) = std::fs::read_dir(pin_dir) {
+        let present: Vec<String> = dir
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect();
+        for stale in stale_link_pins(&present, name, ifaces) {
+            let path = pin_dir.join(&stale);
+            eprintln!(
+                "beep: unpinning link {} for an interface no longer configured",
+                path.display()
+            );
+            std::fs::remove_file(&path)
+                .with_context(|| format!("removing stale link pin {}", path.display()))?;
+        }
+    }
+
     for iface in ifaces {
         // Pin filenames must not contain a literal `.`: this kernel's bpffs
         // rejects `BPF_OBJ_PIN`/`BPF_OBJ_GET` on any path whose final
@@ -1601,6 +1677,20 @@ pub fn attach_and_pin(
     program.pin(&prog_pin_path)?;
 
     Ok(())
+}
+
+/// Pin-dir entries named `{name}-{iface}-link` whose `iface` is not in `ifaces`.
+fn stale_link_pins(present: &[String], name: &str, ifaces: &[&str]) -> Vec<String> {
+    present
+        .iter()
+        .filter(|f| {
+            f.strip_prefix(name)
+                .and_then(|r| r.strip_prefix('-'))
+                .and_then(|r| r.strip_suffix("-link"))
+                .is_some_and(|iface| !ifaces.contains(&iface))
+        })
+        .cloned()
+        .collect()
 }
 
 /// `bpf_link_update` fails with ENOLINK once the link's target device has been
@@ -1767,6 +1857,9 @@ mod tests {
             "eth0\n",
             "\teth0",
             "eth0:1",
+            "-eth0",
+            "--help",
+            ".hidden",
         ] {
             assert!(
                 parse_iface_name(bad).is_err(),
@@ -1849,6 +1942,50 @@ mod tests {
         let lo = r#"[{"ifindex":1,"ifname":"lo","link_type":"loopback"}]"#;
         assert!(geneve_is_l3(lo).is_err());
         assert!(geneve_is_l3("").is_err());
+    }
+
+    #[test]
+    fn fault_env_is_honoured_only_in_fault_hooks_builds() {
+        // A release binary that read BEEP_FAULT_* would let anyone who can set
+        // the pod environment abort or fail the restore of live map state.
+        std::env::set_var("BEEP_FAULT_UNIT_TEST_PROBE", "1");
+        assert_eq!(
+            fault_set("BEEP_FAULT_UNIT_TEST_PROBE"),
+            cfg!(feature = "fault-hooks")
+        );
+        std::env::remove_var("BEEP_FAULT_UNIT_TEST_PROBE");
+        assert!(!fault_set("BEEP_FAULT_UNIT_TEST_PROBE"));
+    }
+
+    #[test]
+    fn link_pin_of_a_dropped_uplink_is_stale_but_other_pins_are_kept() {
+        // A stale pin keeps the classifier attached to an uplink the operator
+        // removed, so it keeps rewriting that NIC's traffic after restart.
+        let present: Vec<String> = [
+            "uplink_ingress-eth0-link",
+            "uplink_ingress-eth1-link",
+            "uplink_egress_return-eth1-link",
+            "uplink_ingress-prog",
+            "FRONT_META",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            stale_link_pins(&present, "uplink_ingress", &["eth0"]),
+            vec!["uplink_ingress-eth1-link"]
+        );
+        assert!(stale_link_pins(&present, "uplink_ingress", &["eth0", "eth1"]).is_empty());
+    }
+
+    #[test]
+    fn geneve_text_in_an_unrelated_field_does_not_make_a_link_l3() {
+        // A substring match finds these keys in nested objects and classifies
+        // an Ethernet-framed geneve0 as L3, so the loader would accept it and
+        // drop every packet.
+        let decoy = r#"[{"ifindex":3,"link_type":"ether","other":{"link_type":"none","inner_proto_inherit":true},"linkinfo":{"info_kind":"geneve","info_data":{"external":true}}}]"#;
+        assert!(!geneve_is_l3(decoy).unwrap());
+        let not_geneve = r#"[{"ifindex":3,"link_type":"none","other":{"info_kind":"geneve"},"linkinfo":{"info_kind":"veth"}}]"#;
+        assert!(geneve_is_l3(not_geneve).is_err());
     }
 
     const _: () = assert!(
