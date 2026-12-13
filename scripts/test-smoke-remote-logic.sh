@@ -262,4 +262,25 @@ else
   fail=1
 fi
 
+# nc replies before it writes the request to its output file (seen on Ubuntu
+# 24.04's netcat-openbsd 1.226), so the affinity step must wait for the file
+# rather than test it once; otherwise a correct pod is reported as "neither".
+eval "$(sed -n '/^poll_until() {/,/^}/p;/^aff_request_seen() {/p' "$SCRIPT_DIR/smoke-remote.sh")"
+rm -f /tmp/beep-smoke-affinity-a /tmp/beep-smoke-affinity-b
+(sleep 0.3; echo req > /tmp/beep-smoke-affinity-b) &
+if poll_until 5 aff_request_seen && [ -s /tmp/beep-smoke-affinity-b ]; then
+  echo "PASS: affinity waits for a late-written request file"
+else
+  echo "FAIL: aff_request_seen missed a request written after the reply" >&2
+  fail=1
+fi
+wait
+rm -f /tmp/beep-smoke-affinity-a /tmp/beep-smoke-affinity-b
+if grep -Fq 'poll_until 5 aff_request_seen' "$SCRIPT_DIR/smoke-remote.sh"; then
+  echo "PASS: affinity loop polls before classifying the hit"
+else
+  echo "FAIL: affinity loop no longer waits for the request file" >&2
+  fail=1
+fi
+
 exit "$fail"
