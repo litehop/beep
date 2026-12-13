@@ -435,22 +435,35 @@ impl ReconcileTrigger {
     }
 }
 
-/// Reconciles once per batch of watch events. Never returns.
-async fn run_reconcile_loop(
+/// Everything the reconcile loop reads or writes besides its trigger.
+struct ReconcileContext {
     client: Arc<HyperApiClient>,
     pending: Arc<Mutex<PublishRetry>>,
-    trigger: Arc<ReconcileTrigger>,
     state: Arc<Mutex<WatchState>>,
     maps: Arc<Mutex<PinnedMaps>>,
     retry: Arc<Mutex<RetryBackoff>>,
     last_applied: Arc<LastApplied>,
     node: NodeContext,
     events: NodeEvents,
+}
+
+/// Reconciles once per batch of watch events. Never returns.
+async fn run_reconcile_loop(
+    trigger: Arc<ReconcileTrigger>,
+    cx: ReconcileContext,
 ) -> anyhow::Result<()> {
     loop {
         trigger.next_batch().await;
-        apply_reconcile(&state, &maps, &retry, &last_applied, &node, &events, false);
-        publish_quota_changes(&client, &pending, &state, &node);
+        apply_reconcile(
+            &cx.state,
+            &cx.maps,
+            &cx.retry,
+            &cx.last_applied,
+            &cx.node,
+            &cx.events,
+            false,
+        );
+        publish_quota_changes(&cx.client, &cx.pending, &cx.state, &cx.node);
     }
 }
 
@@ -1320,15 +1333,17 @@ async fn run_controller_loop(
         ),
         run_list_watch(&client, "/api/v1/nodes", on_node, on_nodes_relist, &events),
         run_reconcile_loop(
-            Arc::clone(&client),
-            Arc::clone(&pending),
             trigger,
-            Arc::clone(&state),
-            Arc::clone(&maps),
-            Arc::clone(&retry),
-            Arc::clone(&last_applied),
-            node,
-            events.clone(),
+            ReconcileContext {
+                client: Arc::clone(&client),
+                pending: Arc::clone(&pending),
+                state: Arc::clone(&state),
+                maps: Arc::clone(&maps),
+                retry: Arc::clone(&retry),
+                last_applied: Arc::clone(&last_applied),
+                node,
+                events: events.clone(),
+            },
         ),
         run_retry_loop(
             Arc::clone(&state),

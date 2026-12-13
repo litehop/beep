@@ -192,29 +192,47 @@ impl Default for FrontQuota {
     }
 }
 
-/// What `truncate_to_quota` saw before cutting.
+/// What `truncate_to_quota` saw before cutting, and what it kept.
+#[derive(Clone, Copy, Default)]
 struct Cut {
     fronts_total: usize,
     rows_total: usize,
-    fronts_cut: bool,
+    fronts_kept: usize,
+    rows_kept: usize,
+}
+
+impl Cut {
+    fn add(&mut self, other: Cut) {
+        self.fronts_total += other.fronts_total;
+        self.rows_total += other.rows_total;
+        self.fronts_kept += other.fronts_kept;
+        self.rows_kept += other.rows_kept;
+    }
+
+    fn exceeded(&self) -> bool {
+        self.fronts_kept < self.fronts_total || self.rows_kept < self.rows_total
+    }
 }
 
 /// Cuts `fronts` to at most `max_fronts` fronts and `max_rows` endpoint rows.
 /// Over-many fronts are dropped from the highest port down; over-many rows
 /// shorten every front's endpoint list to the longest common prefix that fits.
-/// Endpoint lists are already ordered by pod IP, so the kept set depends only
-/// on the input set, not on list or event order.
+/// Endpoint lists are already ordered (by pod IP, local endpoints first under
+/// a local-preferring policy), so the kept set depends only on the input set
+/// and this node, not on list or event order. Nodes under such a policy keep
+/// different sets, each serving its own view; the Condition is the
+/// cluster-wide signal.
 fn truncate_to_quota(
     fronts: &mut HashMap<LbFrontKey, DesiredFront>,
     max_fronts: usize,
     max_rows: usize,
 ) -> Cut {
-    let cut = Cut {
+    let mut cut = Cut {
         fronts_total: fronts.len(),
         rows_total: fronts.values().map(|f| f.endpoints.len()).sum(),
-        fronts_cut: fronts.len() > max_fronts,
+        ..Cut::default()
     };
-    if cut.fronts_cut {
+    if fronts.len() > max_fronts {
         let mut keys: Vec<LbFrontKey> = fronts.keys().copied().collect();
         keys.sort_by_key(|k| (u16::from_be(k.front_port), k.proto, k.front_ip));
         for key in &keys[max_fronts..] {
@@ -236,7 +254,38 @@ fn truncate_to_quota(
     for front in fronts.values_mut() {
         front.endpoints.truncate(len);
     }
+    cut.fronts_kept = fronts.len();
+    cut.rows_kept = fronts.values().map(|f| f.endpoints.len()).sum();
     cut
+}
+
+/// `truncate_to_quota` over one Service's per-family front sets sharing one
+/// budget. The smaller family is cut first against an even split of what is
+/// left, so what it does not use flows to the larger one: a dual-stack Service
+/// never loses a whole family because the other filled the budget.
+fn truncate_families(
+    families: &mut [HashMap<LbFrontKey, DesiredFront>],
+    max_fronts: usize,
+    max_rows: usize,
+) -> Cut {
+    let demand = |f: &HashMap<LbFrontKey, DesiredFront>| {
+        (
+            f.values().map(|f| f.endpoints.len()).sum::<usize>(),
+            f.len(),
+        )
+    };
+    let mut order: Vec<usize> = (0..families.len()).collect();
+    order.sort_by_key(|&i| demand(&families[i]));
+    let (mut fronts_left, mut rows_left) = (max_fronts, max_rows);
+    let mut total = Cut::default();
+    for (done, &i) in order.iter().enumerate() {
+        let share = order.len() - done;
+        let cut = truncate_to_quota(&mut families[i], fronts_left / share, rows_left / share);
+        fronts_left -= cut.fronts_kept;
+        rows_left -= cut.rows_kept;
+        total.add(cut);
+    }
+    total
 }
 
 /// Accumulated view of every known LoadBalancer Service, its EndpointSlices,
@@ -1526,8 +1575,8 @@ impl WatchState {
             // address just because that node happens to have one.
             // Endpoint selection depends on the family, not the address, so
             // it runs once per family and every front of that family shares it.
-            let (mut svc_fronts, mut svc_rows) = (0usize, 0usize);
-            let (mut total_fronts, mut total_rows, mut fronts_cut) = (0usize, 0usize, false);
+            let mut per_family = Vec::new();
+            let mut canonical = Vec::new();
             for family in [Family::V4, Family::V6] {
                 if !svc.fronts_family(family) {
                     continue;
@@ -1550,18 +1599,20 @@ impl WatchState {
                         .copied()
                         .collect(),
                 };
-                let mut fronts =
+                let fronts =
                     reconcile::reconcile_fronts(&view, &family_fronts, &endpoint_slices, node);
-                let cut = truncate_to_quota(
-                    &mut fronts,
-                    self.front_quota.fronts.saturating_sub(svc_fronts),
-                    self.front_quota.rows.saturating_sub(svc_rows),
-                );
-                svc_fronts += fronts.len();
-                svc_rows += fronts.values().map(|f| f.endpoints.len()).sum::<usize>();
-                total_fronts += cut.fronts_total;
-                total_rows += cut.rows_total;
-                fronts_cut |= cut.fronts_cut;
+                if svc.policy != EndpointPolicy::Uniform {
+                    let uniform = ServiceView {
+                        policy: EndpointPolicy::Uniform,
+                        ..view.clone()
+                    };
+                    canonical.push(reconcile::reconcile_fronts(
+                        &uniform,
+                        &family_fronts,
+                        &endpoint_slices,
+                        node,
+                    ));
+                }
                 for port in reconcile::ports_without_same_family_endpoint(&view, &endpoint_slices) {
                     for front_ip in &family_fronts {
                         warnings.insert(format!(
@@ -1575,15 +1626,40 @@ impl WatchState {
                         ));
                     }
                 }
+                per_family.push(fronts);
+            }
+            let served = truncate_families(
+                &mut per_family,
+                self.front_quota.fronts,
+                self.front_quota.rows,
+            );
+            // The condition is the cluster-wide signal and every node writes
+            // it, so it is computed from every ready endpoint regardless of
+            // policy and locality: all nodes then agree byte for byte.
+            let cut = if svc.policy == EndpointPolicy::Uniform {
+                served
+            } else {
+                truncate_families(
+                    &mut canonical,
+                    self.front_quota.fronts,
+                    self.front_quota.rows,
+                )
+            };
+            for fronts in per_family {
                 aggregate.add_source_ranges(&svc.source_ranges, fronts);
             }
-            if svc_fronts < total_fronts || svc_rows < total_rows {
+            if cut.exceeded() {
                 let message = format!(
-                    "front quota exceeded: serving {svc_fronts} of {total_fronts} front(s) and \
-                     {svc_rows} of {total_rows} endpoint row(s) (fronts x endpoints, per node \
-                     address and port); quota is {} and {}. The endpoints with the lowest IPs \
-                     are kept",
-                    self.front_quota.fronts, self.front_quota.rows,
+                    "front quota exceeded: serving {} of {} front(s) and {} of {} endpoint \
+                     row(s) (fronts x endpoints, per node address and port); quota is {} and \
+                     {}. Each address family gets an even share of the quota, and the endpoints \
+                     with the lowest IPs are kept",
+                    cut.fronts_kept,
+                    cut.fronts_total,
+                    cut.rows_kept,
+                    cut.rows_total,
+                    self.front_quota.fronts,
+                    self.front_quota.rows,
                 );
                 warnings.insert(format!(
                     "controller: WARN service {}/{}: {message}",
@@ -1593,7 +1669,7 @@ impl WatchState {
                     key.clone(),
                     Notice {
                         type_: crate::status::QUOTA_CONDITION_TYPE,
-                        reason: if fronts_cut {
+                        reason: if cut.fronts_kept < cut.fronts_total {
                             "FrontsTruncated"
                         } else {
                             "EndpointsTruncated"
@@ -2350,7 +2426,7 @@ mod tests {
         assert_eq!(
             big[0].iter().map(IpAddr::to_string).collect::<Vec<_>>(),
             ["10.244.0.10", "10.244.0.11", "10.244.0.12"],
-            "the lowest IPs are kept so the set is the same on every node"
+            "the lowest IPs are kept, so the set depends on the endpoints alone and not on event order"
         );
         assert!(
             rows.iter().any(|r| r.0 == 80 && r.1.len() == 1),
@@ -2483,6 +2559,150 @@ mod tests {
             state.take_quota_changed(),
             [key],
             "the clearing must be re-published"
+        );
+    }
+
+    fn dual_stack_node() -> NodeContext {
+        NodeContext {
+            pod_cidr: reconcile::PodCidrs::new([
+                reconcile::IpCidr::V4(reconcile::Ipv4Cidr::new(Ipv4Addr::new(10, 244, 0, 0), 16)),
+                reconcile::IpCidr::V6(reconcile::Ipv6Cidr::new("fd00:244::".parse().unwrap(), 64)),
+            ])
+            .unwrap(),
+            ..quota_node()
+        }
+    }
+
+    #[test]
+    fn a_dual_stack_service_keeps_endpoints_of_both_families_when_one_family_fills_the_budget() {
+        // Filling the budget v4 first would leave the v6 front with no
+        // endpoints and silently drop every v6 client of the Service.
+        let mut state = WatchState {
+            front_quota: FrontQuota { fronts: 4, rows: 6 },
+            ..Default::default()
+        };
+        state.apply_service_event(&serde_json::json!({
+            "type": "ADDED",
+            "object": {
+                "metadata": {"namespace": "default", "name": "svc-dual"},
+                "spec": {
+                    "type": "LoadBalancer",
+                    "ports": [{"port": 81, "protocol": "TCP"}],
+                    "ipFamilies": ["IPv4", "IPv6"],
+                },
+            },
+        }));
+        for (name, v4, v6) in [
+            ("node-a", "10.0.0.5", "fd00::5"),
+            ("node-b", "10.0.0.6", "fd00::6"),
+        ] {
+            state.apply_node_event(&added(&serde_json::json!({
+                "metadata": {"name": name},
+                "status": {"addresses": [
+                    {"type": "InternalIP", "address": v4},
+                    {"type": "InternalIP", "address": v6},
+                ]},
+            })));
+        }
+        state.mark_fully_listed();
+        let mut pods: Vec<&str> = BIG_PODS.to_vec();
+        pods.push("fd00:244::1");
+        let endpoints: Vec<Value> = pods
+            .iter()
+            .map(|ip| {
+                serde_json::json!({
+                    "addresses": [ip], "nodeName": "node-a", "conditions": {"ready": true},
+                })
+            })
+            .collect();
+        state.apply_endpoint_slice_event(&serde_json::json!({
+            "type": "ADDED",
+            "object": {
+                "metadata": {
+                    "namespace": "default",
+                    "name": "svc-dual-aaaaa",
+                    "labels": {"kubernetes.io/service-name": "svc-dual"},
+                },
+                "ports": [{"port": 8081, "protocol": "TCP"}],
+                "endpoints": endpoints,
+            },
+        }));
+        let desired = state.desired(&dual_stack_node());
+        let rows_of = |v6: bool| -> Vec<usize> {
+            desired
+                .fronts
+                .iter()
+                .filter(|(k, _)| (unmap_ipv4(&k.front_ip).is_none()) == v6)
+                .map(|(_, f)| f.endpoints.len())
+                .collect()
+        };
+        let (v4, v6) = (rows_of(false), rows_of(true));
+        assert_eq!((v4.len(), v6.len()), (2, 2), "all four fronts must stay");
+        assert!(
+            v6.iter().all(|&n| n == 1),
+            "the v6 family keeps its one endpoint per front, got {v6:?}"
+        );
+        assert!(
+            v4.iter().all(|&n| n == 2),
+            "v4 gets what v6 did not use (6 rows - 2), got {v4:?}"
+        );
+    }
+
+    /// One state per simulated node: the same Local-policy Service whose
+    /// endpoints sit on node-a (four) and node-b (one).
+    fn local_policy_quota_state() -> WatchState {
+        let mut state = quota_state(
+            FrontQuota { fronts: 4, rows: 6 },
+            &[("svc-big", 81, BIG_PODS.to_vec())],
+        );
+        state.apply_service_event(&serde_json::json!({
+            "type": "MODIFIED",
+            "object": {
+                "metadata": {"namespace": "default", "name": "svc-big"},
+                "spec": {
+                    "type": "LoadBalancer",
+                    "externalTrafficPolicy": "Local",
+                    "ports": [{"port": 81, "protocol": "TCP"}],
+                    "ipFamilies": ["IPv4"],
+                },
+            },
+        }));
+        let mut slice = quota_slice("MODIFIED", "svc-big", 81, &BIG_PODS);
+        slice["object"]["endpoints"][0]["nodeName"] = "node-b".into();
+        state.apply_endpoint_slice_event(&slice);
+        state
+    }
+
+    #[test]
+    fn nodes_with_different_local_endpoints_publish_the_same_quota_condition() {
+        // Every node PATCHes the Condition. If its text followed the node's
+        // own truncated view, nodes would overwrite each other's message and
+        // re-fire the Warning Event on every flip; a node whose local set
+        // fits would clear a Condition the others still need.
+        let key = ServiceKey {
+            namespace: "default".into(),
+            name: "svc-big".into(),
+        };
+        let node_a = quota_node();
+        let node_b = node(Ipv4Addr::new(10, 0, 0, 6));
+        let (state_a, state_b) = (local_policy_quota_state(), local_policy_quota_state());
+        let (rows_a, rows_b) = (
+            front_rows(&state_a.desired(&node_a)),
+            front_rows(&state_b.desired(&node_b)),
+        );
+        assert_ne!(
+            rows_a, rows_b,
+            "premise: the two nodes serve different local views"
+        );
+        assert!(
+            rows_b.iter().map(|r| r.1.len()).sum::<usize>() < 6,
+            "premise: node-b is under the quota on its own, got {rows_b:?}"
+        );
+        let (notices_a, notices_b) = (state_a.notices(&key), state_b.notices(&key));
+        assert_eq!(notices_a.len(), 1, "the Condition is set cluster-wide");
+        assert_eq!(
+            notices_a, notices_b,
+            "every node must write a byte-identical Condition"
         );
     }
 
