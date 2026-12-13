@@ -1574,21 +1574,25 @@ fn resolve_decap_reverse_key(
     proto: u8,
 ) -> Option<(FlowKey, u16)> {
     let new_front = (front_ip_v6, front_port);
-    let mut candidate_key = encode_flow_key(
-        client_ip_v6,
-        client_port,
-        pod_ip_v6,
-        target_port,
-        proto,
-        FlowDirection::Reverse,
-    );
-    let natural_row = reverse_row_get(&candidate_key);
+    // Scoped so the 38-byte key and the row copy are dead before the memo
+    // lookup below (the 6.6 verifier caps combined stack at 512 bytes); the
+    // Probe arm re-reads the natural row instead of holding it.
     // A live row of this very flow in its natural slot proves it is not
     // remapped (a remapped flow's row sits at its synthetic port).
-    if natural_reverse_slot(natural_row.as_ref(), new_front, client_port).skips_port_memo() {
-        return Some((candidate_key, client_port));
+    {
+        let natural_key = encode_flow_key(
+            client_ip_v6,
+            client_port,
+            pod_ip_v6,
+            target_port,
+            proto,
+            FlowDirection::Reverse,
+        );
+        let natural_row = reverse_row_get(&natural_key);
+        if natural_reverse_slot(natural_row.as_ref(), new_front, client_port).skips_port_memo() {
+            return Some((natural_key, client_port));
+        }
     }
-    let existing_occupant = natural_row.and_then(|v| reverse_occupant(&v));
 
     // Keyed on the flow's natural (real client port, never a remapped one)
     // tuple, so it's the same key on every packet of this flow regardless of
@@ -1640,6 +1644,17 @@ fn resolve_decap_reverse_key(
             // ports until PROBE_LIMIT is exhausted, or silently clobbers
             // another flow's entry.
             //
+            let mut candidate_key = encode_flow_key(
+                client_ip_v6,
+                client_port,
+                pod_ip_v6,
+                target_port,
+                proto,
+                FlowDirection::Reverse,
+            );
+            let existing_occupant =
+                reverse_row_get(&candidate_key).and_then(|v| reverse_occupant(&v));
+
             // `candidate_key` is built ONCE and patched in place per candidate:
             // its address escapes into `bpf_map_lookup_elem` on every probe
             // call, so the compiler can't hoist the build itself, and
@@ -1787,7 +1802,10 @@ fn try_geneve_decap_forward_v6(
 
     pull_l4_head(ctx, L4_OFF_V6, proto)?;
     let client_ip_v6: [u8; 16] = load_direct(ctx, IP6_SRC)?;
-    let client_port: u16 = load_direct(ctx, L4_SPORT_V6)?;
+    // `black_box` keeps the port one register-sized value: left alone, LLVM
+    // spills its two packet bytes separately across the map calls below, which
+    // costs 24 bytes of the 512-byte stack the 6.6 verifier enforces.
+    let client_port: u16 = core::hint::black_box(load_direct(ctx, L4_SPORT_V6)?);
     let front_ip_v6: [u8; 16] = load_direct(ctx, IP6_DST)?; // captured before rewrite
     let front_port: u16 = load_direct(ctx, L4_DPORT_V6)?; // captured before rewrite
     let tcp_flags = tcp_flags_head(ctx, proto, L4_OFF_V6)?;
