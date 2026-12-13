@@ -462,15 +462,16 @@ impl PinnedMaps {
         };
         self.fronts_ever_known =
             node_allow_may_delete(desired.fronts_known, self.fronts_ever_known);
-        let (node_allow_refused, node_allow_result) = apply_node_allow(
+        let (node_allow_report, node_allow_result) = apply_node_allow(
             &mut self.node_allow,
             self.node_allow_max,
             &desired.node_allow,
             self.fronts_ever_known,
         );
         let node_allow_result = node_allow_result.context("applying NODE_ALLOW");
-        self.node_allow_overflow = node_allow_overflow_message(
-            &node_allow_refused,
+        self.node_allow_overflow = node_allow_overflow_after(
+            self.node_allow_overflow.take(),
+            &node_allow_report,
             self.node_allow_max,
             desired.node_allow.len(),
         );
@@ -969,21 +970,26 @@ fn describe_node_allow_peer(peer: [u8; 16]) -> String {
 /// previous run already pinned, and wiping down to that subset would drop
 /// Geneve traffic from every not-yet-relisted peer.
 ///
-/// Returns the peers refused for lack of room alongside the outcome, so the
-/// caller can report them even though the tick fails.
+/// Returns what was refused for lack of room alongside the outcome, so the
+/// caller can report it even though the tick fails.
 fn apply_node_allow(
     map: &mut AyaHashMap<MapData, [u8; 16], u8>,
     capacity: usize,
     desired: &HashSet<[u8; 16]>,
     may_delete: bool,
-) -> (Vec<[u8; 16]>, anyhow::Result<()>) {
-    let existing = match node_allow_existing(map.keys().collect::<Result<Vec<_>, _>>(), may_delete)
-    {
+) -> (NodeAllowRefusals, anyhow::Result<()>) {
+    let read = map.keys().collect::<Result<Vec<_>, _>>();
+    let held_known = read.is_ok();
+    let existing = match node_allow_existing(read, may_delete) {
         Ok(existing) => existing,
-        Err(e) => return (Vec::new(), Err(e)),
+        Err(e) => return (NodeAllowRefusals::unread(), Err(e)),
     };
     let live: Vec<[u8; 16]> = desired.iter().copied().collect();
     let mut failed = 0;
+    let mut refusals = NodeAllowRefusals {
+        held_known,
+        ..NodeAllowRefusals::default()
+    };
     let mut held: HashSet<[u8; 16]> = existing.iter().copied().collect();
     for stale in node_allow_stale_peers(&existing, &live, may_delete) {
         held.remove(&stale);
@@ -997,9 +1003,13 @@ fn apply_node_allow(
     }
     let (inserts, refused) = plan_inserts(desired, &held, capacity);
     failed += refused.len();
+    refusals.refused = refused;
     for ip in &inserts {
         if let Err(e) = map.insert(ip, &1u8, 0) {
             failed += 1;
+            if is_capacity_refusal(&e) {
+                refusals.refused.push(*ip);
+            }
             eprintln!(
                 "controller: NODE_ALLOW upsert for peer {} failed (node left unreachable): \
                  {e:#}",
@@ -1015,7 +1025,55 @@ fn apply_node_allow(
     } else {
         Ok(())
     };
-    (refused, result)
+    (refusals, result)
+}
+
+/// What one `NODE_ALLOW` sync could not fit.
+#[derive(Debug, Default, PartialEq)]
+struct NodeAllowRefusals {
+    /// Peers left out for lack of room: planned out, or refused by the kernel
+    /// with a full-map errno.
+    refused: Vec<[u8; 16]>,
+    /// `false` when the `keys()` read failed, so the map's fill level (and
+    /// with it the planned refusals) is unknown.
+    held_known: bool,
+    /// The sync stopped before writing anything; the previous verdict stands.
+    aborted: bool,
+}
+
+impl NodeAllowRefusals {
+    fn unread() -> Self {
+        Self {
+            aborted: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// `E2BIG`/`ENOSPC` are what a full hash map returns on insert.
+fn is_capacity_refusal(e: &aya::maps::MapError) -> bool {
+    match e {
+        aya::maps::MapError::SyscallError(s) => {
+            matches!(s.io_error.raw_os_error(), Some(libc::E2BIG | libc::ENOSPC))
+        }
+        _ => false,
+    }
+}
+
+/// The overflow verdict after a sync. `apply` always reaches this (its
+/// failures are collected, not returned early), so a verdict never outlives
+/// the tick that produced it; only a sync that could not read the map keeps
+/// the previous one, since clearing it would claim everything fits.
+fn node_allow_overflow_after(
+    previous: Option<String>,
+    report: &NodeAllowRefusals,
+    capacity: usize,
+    desired: usize,
+) -> Option<String> {
+    if report.aborted {
+        return previous;
+    }
+    node_allow_overflow_message(&report.refused, capacity, desired, report.held_known)
 }
 
 /// The peers already pinned in `NODE_ALLOW`, from the `keys()` read's result.
@@ -1049,10 +1107,18 @@ fn node_allow_overflow_message(
     refused: &[[u8; 16]],
     capacity: usize,
     desired: usize,
+    held_known: bool,
 ) -> Option<String> {
     if refused.is_empty() {
         return None;
     }
+    let fill = if held_known {
+        String::new()
+    } else {
+        " (NODE_ALLOW could not be read, so how full it is is unknown; refusals are the \
+         kernel's)"
+            .to_owned()
+    };
     let mut sorted = refused.to_vec();
     sorted.sort_unstable();
     let shown: Vec<String> = sorted
@@ -1063,7 +1129,7 @@ fn node_allow_overflow_message(
     let more = sorted.len().saturating_sub(NODE_ALLOW_REFUSED_LISTED);
     Some(format!(
         "NODE_ALLOW holds at most {capacity} node addresses but the cluster has {desired}; \
-         {} refused ({}{}). Traffic from those nodes is dropped and the egress fragment \
+         {} refused ({}{}){fill}. Traffic from those nodes is dropped and the egress fragment \
          drop stays disarmed (fail-open) until it fits. {}",
         sorted.len(),
         shown.join(", "),
@@ -1144,7 +1210,7 @@ mod tests {
         // with nothing telling the operator to raise NODE_ALLOW.
         let desired: HashSet<_> = (1..=10).map(key).collect();
         let (_, refused) = plan_inserts(&desired, &HashSet::new(), 4);
-        let msg = node_allow_overflow_message(&refused, 4, desired.len()).unwrap();
+        let msg = node_allow_overflow_message(&refused, 4, desired.len(), true).unwrap();
         assert!(msg.contains("at most 4"), "{msg}");
         assert!(msg.contains("has 10"), "{msg}");
         assert!(msg.contains("6 refused"), "{msg}");
@@ -1156,7 +1222,62 @@ mod tests {
         // A stale warning would never recover otherwise.
         let desired: HashSet<_> = (1..=3).map(key).collect();
         let (_, refused) = plan_inserts(&desired, &HashSet::new(), 4);
-        assert_eq!(node_allow_overflow_message(&refused, 4, 3), None);
+        assert_eq!(node_allow_overflow_message(&refused, 4, 3, true), None);
+    }
+
+    fn full_map_error(errno: i32) -> aya::maps::MapError {
+        aya::maps::MapError::SyscallError(aya::sys::SyscallError {
+            call: "bpf_map_update_elem",
+            io_error: std::io::Error::from_raw_os_error(errno),
+        })
+    }
+
+    #[test]
+    fn kernel_full_map_errnos_count_as_capacity_refusals_other_errors_do_not() {
+        // A full NODE_ALLOW whose keys() read failed is only visible through
+        // the insert errno; counting EPERM too would blame capacity for a
+        // permissions fault.
+        assert!(is_capacity_refusal(&full_map_error(libc::E2BIG)));
+        assert!(is_capacity_refusal(&full_map_error(libc::ENOSPC)));
+        assert!(!is_capacity_refusal(&full_map_error(libc::EPERM)));
+    }
+
+    #[test]
+    fn kernel_refusals_with_an_unreadable_map_still_raise_overflow_and_say_capacity_is_unknown() {
+        // Without this a genuinely full map hidden behind a failed keys()
+        // read leaves the egress fragment drop disarmed with no Event.
+        let report = NodeAllowRefusals {
+            refused: vec![key(7)],
+            held_known: false,
+            aborted: false,
+        };
+        let msg = node_allow_overflow_after(None, &report, 4, 5).expect("overflow must be raised");
+        assert!(msg.contains("unknown"), "{msg}");
+        assert!(msg.contains("1 refused"), "{msg}");
+    }
+
+    #[test]
+    fn a_sync_that_fits_clears_the_previous_overflow_verdict() {
+        // A stale overflow would keep the Event and the operator alarm up
+        // after the node set shrank.
+        let report = NodeAllowRefusals {
+            held_known: true,
+            ..NodeAllowRefusals::default()
+        };
+        assert_eq!(
+            node_allow_overflow_after(Some("old".into()), &report, 4, 3),
+            None
+        );
+    }
+
+    #[test]
+    fn an_aborted_sync_keeps_the_previous_overflow_verdict() {
+        // A failed delete-sync read says nothing about capacity; clearing the
+        // verdict would claim every node fits while the map may be full.
+        assert_eq!(
+            node_allow_overflow_after(Some("old".into()), &NodeAllowRefusals::unread(), 4, 3),
+            Some("old".to_owned())
+        );
     }
 
     #[test]
