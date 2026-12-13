@@ -437,6 +437,8 @@ impl ReconcileTrigger {
 
 /// Reconciles once per batch of watch events. Never returns.
 async fn run_reconcile_loop(
+    client: Arc<HyperApiClient>,
+    pending: Arc<Mutex<PublishRetry>>,
     trigger: Arc<ReconcileTrigger>,
     state: Arc<Mutex<WatchState>>,
     maps: Arc<Mutex<PinnedMaps>>,
@@ -448,6 +450,7 @@ async fn run_reconcile_loop(
     loop {
         trigger.next_batch().await;
         apply_reconcile(&state, &maps, &retry, &last_applied, &node, &events, false);
+        publish_quota_changes(&client, &pending, &state, &node);
     }
 }
 
@@ -1113,6 +1116,20 @@ fn republish_if_own_ips_changed(
     }
 }
 
+/// Re-publishes the Services whose over-quota condition appeared, changed or
+/// cleared in the last reconcile.
+fn publish_quota_changes(
+    client: &Arc<HyperApiClient>,
+    pending: &Arc<Mutex<PublishRetry>>,
+    state: &Mutex<WatchState>,
+    node: &NodeContext,
+) {
+    let keys = state.lock().unwrap().take_quota_changed();
+    for key in keys {
+        publish_ingress_for(client, pending, state, node, key, None);
+    }
+}
+
 /// Creates the readiness marker once every initial LIST has completed.
 /// Returns whether the node is ready.
 fn sync_ready_marker(state: &Mutex<WatchState>, path: &Path) -> std::io::Result<bool> {
@@ -1203,6 +1220,7 @@ async fn run_controller_loop(
             let was_ready = state.lock().unwrap().ingress_decidable();
             let keys = state.lock().unwrap().replace_services(&items)?;
             apply_reconcile(&state, &maps, &retry, &last_applied, &node, &events, false);
+            publish_quota_changes(&client, &pending, &state, &node);
             for (work, key) in services_relist_work(keys, &items) {
                 run_ingress_work(&client, &pending, &state, &node, work, key, None);
             }
@@ -1236,6 +1254,7 @@ async fn run_controller_loop(
             let was_ready = state.lock().unwrap().ingress_decidable();
             state.lock().unwrap().replace_endpoint_slices(&items)?;
             apply_reconcile(&state, &maps, &retry, &last_applied, &node, &events, false);
+            publish_quota_changes(&client, &pending, &state, &node);
             let keys = state.lock().unwrap().local_policy_service_keys();
             for key in keys {
                 publish_ingress_for(&client, &pending, &state, &node, key, None);
@@ -1274,6 +1293,7 @@ async fn run_controller_loop(
             let before = state.lock().unwrap().own_node_ips(node.node_ip);
             state.lock().unwrap().replace_nodes(&items, node.node_ip)?;
             apply_reconcile(&state, &maps, &retry, &last_applied, &node, &events, false);
+            publish_quota_changes(&client, &pending, &state, &node);
             republish_if_own_ips_changed(&client, &pending, &state, &node, &before);
             after_list(&client, &pending, &state, &node, &ready_file, was_ready);
             Ok(())
@@ -1300,6 +1320,8 @@ async fn run_controller_loop(
         ),
         run_list_watch(&client, "/api/v1/nodes", on_node, on_nodes_relist, &events),
         run_reconcile_loop(
+            Arc::clone(&client),
+            Arc::clone(&pending),
             trigger,
             Arc::clone(&state),
             Arc::clone(&maps),

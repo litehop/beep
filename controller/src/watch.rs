@@ -14,7 +14,9 @@
 use std::{collections::HashMap, net::IpAddr, time::Duration};
 
 use anyhow::Context;
+use beep::front_swap::DesiredFront;
 use beep::tunnel_remote_v6;
+use beep_common::LbFrontKey;
 use hyper::Method;
 use politeia::HyperApiClient;
 use serde_json::Value;
@@ -190,6 +192,53 @@ impl Default for FrontQuota {
     }
 }
 
+/// What `truncate_to_quota` saw before cutting.
+struct Cut {
+    fronts_total: usize,
+    rows_total: usize,
+    fronts_cut: bool,
+}
+
+/// Cuts `fronts` to at most `max_fronts` fronts and `max_rows` endpoint rows.
+/// Over-many fronts are dropped from the highest port down; over-many rows
+/// shorten every front's endpoint list to the longest common prefix that fits.
+/// Endpoint lists are already ordered by pod IP, so the kept set depends only
+/// on the input set, not on list or event order.
+fn truncate_to_quota(
+    fronts: &mut HashMap<LbFrontKey, DesiredFront>,
+    max_fronts: usize,
+    max_rows: usize,
+) -> Cut {
+    let cut = Cut {
+        fronts_total: fronts.len(),
+        rows_total: fronts.values().map(|f| f.endpoints.len()).sum(),
+        fronts_cut: fronts.len() > max_fronts,
+    };
+    if cut.fronts_cut {
+        let mut keys: Vec<LbFrontKey> = fronts.keys().copied().collect();
+        keys.sort_by_key(|k| (u16::from_be(k.front_port), k.proto, k.front_ip));
+        for key in &keys[max_fronts..] {
+            fronts.remove(key);
+        }
+    }
+    let rows_at = |len: usize, fronts: &HashMap<LbFrontKey, DesiredFront>| -> usize {
+        fronts.values().map(|f| f.endpoints.len().min(len)).sum()
+    };
+    let longest = fronts
+        .values()
+        .map(|f| f.endpoints.len())
+        .max()
+        .unwrap_or(0);
+    let len = (0..=longest)
+        .rev()
+        .find(|&len| rows_at(len, fronts) <= max_rows)
+        .unwrap_or(0);
+    for front in fronts.values_mut() {
+        front.endpoints.truncate(len);
+    }
+    cut
+}
+
 /// Accumulated view of every known LoadBalancer Service, its EndpointSlices,
 /// and the Node-name -> IP-list map needed to resolve `EndpointSlice.
 /// endpoints[].nodeName` into `reconcile::Endpoint.node_ip`. Fed exclusively
@@ -235,6 +284,11 @@ pub struct WatchState {
     other_family_warned: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// Ports no Service may front (`--reserved-ports`).
     reserved_ports: Vec<u16>,
+    // The over-quota condition `desired` last computed per Service, and the
+    // Services whose condition appeared, changed or cleared since the caller
+    // last drained them (`take_quota_changed`).
+    quota_notices: std::sync::Mutex<HashMap<ServiceKey, Notice>>,
+    quota_changed: std::sync::Mutex<std::collections::HashSet<ServiceKey>>,
 }
 
 /// Replaces `warned` with `current` and returns the messages in `current`
@@ -945,7 +999,25 @@ impl WatchState {
             .into_iter()
             .chain(self.port_notice(key))
             .chain(self.source_ranges_notice(key))
+            .chain(self.quota_notices.lock().unwrap().get(key).cloned())
             .collect()
+    }
+
+    fn record_quota_notices(&self, current: HashMap<ServiceKey, Notice>) {
+        let mut stored = self.quota_notices.lock().unwrap();
+        let mut changed = self.quota_changed.lock().unwrap();
+        for key in stored.keys().chain(current.keys()) {
+            if stored.get(key) != current.get(key) {
+                changed.insert(key.clone());
+            }
+        }
+        *stored = current;
+    }
+
+    /// The Services whose over-quota condition changed since the last call;
+    /// their status needs re-publishing.
+    pub fn take_quota_changed(&self) -> Vec<ServiceKey> {
+        self.quota_changed.lock().unwrap().drain().collect()
     }
 
     /// Whether this node may publish `status.loadBalancer.ingress` yet: only
@@ -1252,6 +1324,7 @@ impl WatchState {
             ));
         }
         let no_slices = HashMap::new();
+        let mut quota_notices = HashMap::new();
         // The front-IP model (ebpf-lb-dataplane.md's "Packet flow" step 1):
         // every node's own address is a valid front for every Service, so
         // FRONT_META/FRONT_ENDPOINTS need one entry per KNOWN node address, not
@@ -1454,6 +1527,7 @@ impl WatchState {
             // Endpoint selection depends on the family, not the address, so
             // it runs once per family and every front of that family shares it.
             let (mut svc_fronts, mut svc_rows) = (0usize, 0usize);
+            let (mut total_fronts, mut total_rows, mut fronts_cut) = (0usize, 0usize, false);
             for family in [Family::V4, Family::V6] {
                 if !svc.fronts_family(family) {
                     continue;
@@ -1476,27 +1550,18 @@ impl WatchState {
                         .copied()
                         .collect(),
                 };
-                let fronts =
+                let mut fronts =
                     reconcile::reconcile_fronts(&view, &family_fronts, &endpoint_slices, node);
-                let rows: usize = fronts.values().map(|f| f.endpoints.len()).sum();
-                if svc_fronts + fronts.len() > self.front_quota.fronts
-                    || svc_rows + rows > self.front_quota.rows
-                {
-                    warnings.insert(format!(
-                        "controller: WARN service {}/{} refused: it needs {} front(s) and {} \
-                         endpoint row(s) (fronts x endpoints, per node address and port), above \
-                         its quota of {} and {}; it gets no front until it shrinks",
-                        key.namespace,
-                        key.name,
-                        svc_fronts + fronts.len(),
-                        svc_rows + rows,
-                        self.front_quota.fronts,
-                        self.front_quota.rows,
-                    ));
-                    continue;
-                }
+                let cut = truncate_to_quota(
+                    &mut fronts,
+                    self.front_quota.fronts.saturating_sub(svc_fronts),
+                    self.front_quota.rows.saturating_sub(svc_rows),
+                );
                 svc_fronts += fronts.len();
-                svc_rows += rows;
+                svc_rows += fronts.values().map(|f| f.endpoints.len()).sum::<usize>();
+                total_fronts += cut.fronts_total;
+                total_rows += cut.rows_total;
+                fronts_cut |= cut.fronts_cut;
                 for port in reconcile::ports_without_same_family_endpoint(&view, &endpoint_slices) {
                     for front_ip in &family_fronts {
                         warnings.insert(format!(
@@ -1512,6 +1577,34 @@ impl WatchState {
                 }
                 aggregate.add_source_ranges(&svc.source_ranges, fronts);
             }
+            if svc_fronts < total_fronts || svc_rows < total_rows {
+                let message = format!(
+                    "front quota exceeded: serving {svc_fronts} of {total_fronts} front(s) and \
+                     {svc_rows} of {total_rows} endpoint row(s) (fronts x endpoints, per node \
+                     address and port); quota is {} and {}. The endpoints with the lowest IPs \
+                     are kept",
+                    self.front_quota.fronts, self.front_quota.rows,
+                );
+                warnings.insert(format!(
+                    "controller: WARN service {}/{}: {message}",
+                    key.namespace, key.name
+                ));
+                quota_notices.insert(
+                    key.clone(),
+                    Notice {
+                        type_: crate::status::QUOTA_CONDITION_TYPE,
+                        reason: if fronts_cut {
+                            "FrontsTruncated"
+                        } else {
+                            "EndpointsTruncated"
+                        },
+                        message,
+                    },
+                );
+            }
+        }
+        if fully_listed {
+            self.record_quota_notices(quota_notices);
         }
         for msg in newly_warned(&mut self.other_family_warned.lock().unwrap(), warnings) {
             eprintln!("{msg}");
@@ -2144,14 +2237,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_over_quota_service_is_refused_while_other_services_still_program() {
-        // One tenant's Service with a huge endpoint list must not fill the
-        // shared front maps: every other Service's later updates would be
-        // refused as "map full" and keep serving stale backends.
-        let mut state = WatchState::default();
-        state.front_quota = FrontQuota { fronts: 4, rows: 2 };
-        for (name, port) in [("svc-small", 80), ("svc-big", 81)] {
+    /// Two nodes (so two fronts per port) and one single-port Service per
+    /// entry of `services`: `(name, port, pod IPs)`.
+    fn quota_state(quota: FrontQuota, services: &[(&str, u16, Vec<&str>)]) -> WatchState {
+        let mut state = WatchState {
+            front_quota: quota,
+            ..Default::default()
+        };
+        for (name, port, _) in services {
             state.apply_service_event(&serde_json::json!({
                 "type": "ADDED",
                 "object": {
@@ -2168,49 +2261,228 @@ mod tests {
             state.apply_node_event(&added(&node_obj(name, ip)));
         }
         state.mark_fully_listed();
-        for (svc, port, pods) in [
-            ("svc-small", 8080, vec!["10.244.0.9"]),
-            (
-                "svc-big",
-                8081,
-                vec!["10.244.0.10", "10.244.0.11", "10.244.0.12"],
-            ),
-        ] {
-            let endpoints: Vec<Value> = pods
-                .iter()
-                .map(|ip| {
-                    serde_json::json!({
-                        "addresses": [ip], "nodeName": "node-a", "conditions": {"ready": true},
-                    })
-                })
-                .collect();
-            state.apply_endpoint_slice_event(&serde_json::json!({
-                "type": "ADDED",
-                "object": {
-                    "metadata": {
-                        "namespace": "default",
-                        "name": format!("{svc}-aaaaa"),
-                        "labels": {"kubernetes.io/service-name": svc},
-                    },
-                    "ports": [{"port": port, "protocol": "TCP"}],
-                    "endpoints": endpoints,
-                },
-            }));
+        for (svc, port, pods) in services {
+            state.apply_endpoint_slice_event(&quota_slice("ADDED", svc, *port, pods));
         }
+        state
+    }
 
-        let desired = state.desired(&node(Ipv4Addr::new(10, 0, 0, 5)));
-        let ports: Vec<u16> = desired
-            .fronts
-            .keys()
-            .map(|k| u16::from_be(k.front_port))
+    fn quota_slice(kind: &str, svc: &str, port: u16, pods: &[&str]) -> Value {
+        let endpoints: Vec<Value> = pods
+            .iter()
+            .map(|ip| {
+                serde_json::json!({
+                    "addresses": [ip], "nodeName": "node-a", "conditions": {"ready": true},
+                })
+            })
             .collect();
+        serde_json::json!({
+            "type": kind,
+            "object": {
+                "metadata": {
+                    "namespace": "default",
+                    "name": format!("{svc}-aaaaa"),
+                    "labels": {"kubernetes.io/service-name": svc},
+                },
+                "ports": [{"port": port + 8000, "protocol": "TCP"}],
+                "endpoints": endpoints,
+            },
+        })
+    }
+
+    /// `(port, pod IPs)` per front of `desired`, ports ascending.
+    fn front_rows(desired: &DesiredEntries) -> Vec<(u16, Vec<IpAddr>)> {
+        let mut rows: Vec<(u16, Vec<IpAddr>)> = desired
+            .fronts
+            .iter()
+            .map(|(k, f)| {
+                let pods = f
+                    .endpoints
+                    .iter()
+                    .map(|e| {
+                        IpAddr::V4(
+                            unmap_ipv4(&e.backend.pod_ip)
+                                .expect("v4 pod")
+                                .to_ne_bytes()
+                                .into(),
+                        )
+                    })
+                    .collect();
+                (u16::from_be(k.front_port), pods)
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn quota_node() -> NodeContext {
+        node(Ipv4Addr::new(10, 0, 0, 5))
+    }
+
+    const BIG_PODS: [&str; 5] = [
+        "10.244.0.14",
+        "10.244.0.10",
+        "10.244.0.12",
+        "10.244.0.11",
+        "10.244.0.13",
+    ];
+
+    #[test]
+    fn an_over_quota_service_keeps_the_most_endpoints_that_fit_and_others_still_program() {
+        // One tenant's Service with a huge endpoint list must not fill the
+        // shared front maps (other Services' updates would be refused as
+        // "map full" and serve stale backends), yet it must keep serving
+        // rather than go dark.
+        let state = quota_state(
+            FrontQuota { fronts: 4, rows: 6 },
+            &[
+                ("svc-small", 80, vec!["10.244.0.9"]),
+                ("svc-big", 81, BIG_PODS.to_vec()),
+            ],
+        );
+        let rows = front_rows(&state.desired(&quota_node()));
+        let big: Vec<&Vec<IpAddr>> = rows.iter().filter(|r| r.0 == 81).map(|r| &r.1).collect();
+        assert_eq!(big.len(), 2, "one front per node address must remain");
         assert!(
-            ports.contains(&80),
-            "the within-quota Service must still program; got fronts on {ports:?}"
+            big.iter().all(|pods| pods.len() == 3),
+            "6 rows over 2 fronts is 3 endpoints each, got {big:?}"
+        );
+        assert_eq!(
+            big[0].iter().map(IpAddr::to_string).collect::<Vec<_>>(),
+            ["10.244.0.10", "10.244.0.11", "10.244.0.12"],
+            "the lowest IPs are kept so the set is the same on every node"
         );
         assert!(
-            !ports.contains(&81),
-            "the Service over its quota must get no front, got fronts on {ports:?}"
+            rows.iter().any(|r| r.0 == 80 && r.1.len() == 1),
+            "the within-quota Service must program in full; got {rows:?}"
+        );
+    }
+
+    #[test]
+    fn the_truncated_set_does_not_flap_across_reconciles_with_shuffled_input() {
+        // A flapping kept set would churn FRONT_ENDPOINTS and re-pin live
+        // connections on every reconcile or controller restart.
+        let quota = FrontQuota { fronts: 4, rows: 6 };
+        let first = quota_state(quota, &[("svc-big", 81, BIG_PODS.to_vec())]);
+        let mut shuffled = BIG_PODS.to_vec();
+        shuffled.reverse();
+        shuffled.swap(1, 3);
+        let second = quota_state(quota, &[("svc-big", 81, shuffled)]);
+        let node = quota_node();
+        assert_eq!(
+            front_rows(&first.desired(&node)),
+            front_rows(&first.desired(&node)),
+            "two reconciles of one state must agree"
+        );
+        assert_eq!(
+            front_rows(&first.desired(&node)),
+            front_rows(&second.desired(&node)),
+            "a restart that lists the endpoints in another order must keep the same set"
+        );
+    }
+
+    #[test]
+    fn too_many_fronts_are_cut_from_the_highest_port_down() {
+        // The fronts share of FRONT_META can be exceeded by ports alone; the
+        // cut must be deterministic or the surviving ports flap.
+        let mut state = quota_state(
+            FrontQuota {
+                fronts: 2,
+                rows: 100,
+            },
+            &[("svc-a", 80, vec!["10.244.0.9"])],
+        );
+        state.apply_service_event(&serde_json::json!({
+            "type": "MODIFIED",
+            "object": {
+                "metadata": {"namespace": "default", "name": "svc-a"},
+                "spec": {
+                    "type": "LoadBalancer",
+                    "ports": [
+                        {"name": "b", "port": 90, "protocol": "TCP"},
+                        {"name": "a", "port": 80, "protocol": "TCP"},
+                    ],
+                    "ipFamilies": ["IPv4"],
+                },
+            },
+        }));
+        let slice = serde_json::json!({
+            "type": "MODIFIED",
+            "object": {
+                "metadata": {
+                    "namespace": "default",
+                    "name": "svc-a-aaaaa",
+                    "labels": {"kubernetes.io/service-name": "svc-a"},
+                },
+                "ports": [
+                    {"name": "a", "port": 8080, "protocol": "TCP"},
+                    {"name": "b", "port": 8090, "protocol": "TCP"},
+                ],
+                "endpoints": [{
+                    "addresses": ["10.244.0.9"], "nodeName": "node-a",
+                    "conditions": {"ready": true},
+                }],
+            },
+        });
+        state.apply_endpoint_slice_event(&slice);
+        let ports: Vec<u16> = front_rows(&state.desired(&quota_node()))
+            .iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(
+            ports,
+            [80, 80],
+            "port 90 is cut; both node addresses of port 80 stay"
+        );
+        let key = ServiceKey {
+            namespace: "default".into(),
+            name: "svc-a".into(),
+        };
+        assert_eq!(state.notices(&key)[0].reason, "FrontsTruncated");
+    }
+
+    #[test]
+    fn the_quota_condition_is_set_when_over_quota_and_cleared_when_back_under() {
+        // The tenant must be able to see why endpoints are missing, and a
+        // stale condition after scaling back down would mislead.
+        let state = quota_state(
+            FrontQuota { fronts: 4, rows: 6 },
+            &[("svc-big", 81, BIG_PODS.to_vec())],
+        );
+        let key = ServiceKey {
+            namespace: "default".into(),
+            name: "svc-big".into(),
+        };
+        let node = quota_node();
+        assert!(state.notices(&key).is_empty(), "nothing computed yet");
+        state.desired(&node);
+        let notices = state.notices(&key);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].type_, "beep.litehop.io/FrontQuotaExceeded");
+        assert_eq!(notices[0].reason, "EndpointsTruncated");
+        assert!(
+            notices[0].message.contains("6 of 10 endpoint row(s)"),
+            "message carries kept/total: {}",
+            notices[0].message
+        );
+        assert_eq!(state.take_quota_changed(), [key.clone()]);
+        state.desired(&node);
+        assert!(
+            state.take_quota_changed().is_empty(),
+            "an unchanged condition must not re-publish every reconcile"
+        );
+
+        let mut state = state;
+        state.apply_endpoint_slice_event(&quota_slice("MODIFIED", "svc-big", 81, &BIG_PODS[..2]));
+        state.desired(&node);
+        assert!(
+            state.notices(&key).is_empty(),
+            "the condition must clear once the Service fits"
+        );
+        assert_eq!(
+            state.take_quota_changed(),
+            [key],
+            "the clearing must be re-published"
         );
     }
 

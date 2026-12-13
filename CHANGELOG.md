@@ -13,9 +13,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `bpf_skb_pull_data` plus direct packet loads instead of a helper call per
   field: the stripped eBPF object shrinks from 127,520 B to 120,936 B. A
   packet too short for its TCP/UDP header is still dropped.
+- Each Service may take at most 1/4 of the steady-state `FRONT_ENDPOINTS` rows
+  and 1/4 of `FRONT_META`. An over-quota Service keeps serving, truncated to
+  the endpoints with the lowest IPs (and, if its fronts alone exceed the
+  share, to the lowest ports), and carries a
+  `beep.litehop.io/FrontQuotaExceeded` status condition with the kept and
+  total counts until it fits again.
+- Node `status.addresses` keep only routable unicast addresses (unspecified,
+  loopback, multicast, link-local and broadcast are dropped), at most 4 per
+  type; an address already claimed by another Node stays with the first
+  claimant.
 
 ### Fixed
 
+- A front with more than 65535 endpoints is refused whole instead of wrapping
+  its endpoint count and aliasing slots.
 - The standalone loader exits non-zero, naming the fix command, when
   `--geneve-iface` is an Ethernet (L2) Geneve device, which the L3 dataplane
   silently black-holes. The README now creates `geneve0` with
