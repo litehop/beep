@@ -35,8 +35,8 @@ use beep_controller::{
     seed::{converge_seed, load_or_create_seed, read_config_parity, write_config_parity},
     status::{ensure_node_ingress, update_ingress, ConditionSync, Notice, ServiceGone},
     watch::{
-        deleted_service_key, run_list_watch, stale_ingress_key, stale_ingress_keys, PortOwners,
-        ServiceKey, WatchState,
+        deleted_service_key, run_list_watch, stale_ingress_key, stale_ingress_keys, FrontQuota,
+        PortOwners, ServiceKey, WatchState,
     },
 };
 use clap::Parser;
@@ -1517,10 +1517,10 @@ async fn main() -> anyhow::Result<()> {
         .node_name
         .clone()
         .expect("clap requires --node-name unless --node-prep, which already returned above");
-    let state = Arc::new(Mutex::new(WatchState::for_node(
-        node_name.clone(),
-        args.reserved_ports.clone(),
-    )));
+    let mut watch_state = WatchState::for_node(node_name.clone(), args.reserved_ports.clone());
+    watch_state.front_quota =
+        FrontQuota::for_capacity(front_meta_max_entries, front_endpoints_max_entries);
+    let state = Arc::new(Mutex::new(watch_state));
     let maps = Arc::new(Mutex::new(
         PinnedMaps::open(&args.pin_dir).context("opening pinned dataplane maps")?,
     ));

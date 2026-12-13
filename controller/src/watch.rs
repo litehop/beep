@@ -161,6 +161,35 @@ struct RawEndpointSlice {
     endpoints: Vec<RawEndpoint>,
 }
 
+/// One Service's ceiling on the node-wide front maps: a quarter of the
+/// steady-state rows (the endpoint map's other half is swap headroom), so no
+/// single Service can fill the maps other Services' updates need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrontQuota {
+    /// `FRONT_META` entries: one per port and node front address.
+    pub fronts: usize,
+    /// `FRONT_ENDPOINTS` entries: endpoints x fronts.
+    pub rows: usize,
+}
+
+impl FrontQuota {
+    pub fn for_capacity(front_meta: u32, front_endpoints: u32) -> Self {
+        Self {
+            fronts: (front_meta / 4) as usize,
+            rows: (front_endpoints / 8) as usize,
+        }
+    }
+}
+
+impl Default for FrontQuota {
+    fn default() -> Self {
+        Self::for_capacity(
+            beep::DEFAULT_MAX_FRONTS,
+            beep::DEFAULT_MAX_FRONTS * beep::DEFAULT_ENDPOINTS_PER_FRONT * 2,
+        )
+    }
+}
+
 /// Accumulated view of every known LoadBalancer Service, its EndpointSlices,
 /// and the Node-name -> IP-list map needed to resolve `EndpointSlice.
 /// endpoints[].nodeName` into `reconcile::Endpoint.node_ip`. Fed exclusively
@@ -169,6 +198,8 @@ struct RawEndpointSlice {
 pub struct WatchState {
     /// This node's name, the reporter of Service Events.
     pub node_name: String,
+    /// What one Service may take of the shared front maps.
+    pub front_quota: FrontQuota,
     services: HashMap<ServiceKey, RawService>,
     // Keyed on (owning Service, this EndpointSlice's own object name): a
     // Service can be sharded across more than one EndpointSlice, and each
@@ -1422,6 +1453,7 @@ impl WatchState {
             // address just because that node happens to have one.
             // Endpoint selection depends on the family, not the address, so
             // it runs once per family and every front of that family shares it.
+            let (mut svc_fronts, mut svc_rows) = (0usize, 0usize);
             for family in [Family::V4, Family::V6] {
                 if !svc.fronts_family(family) {
                     continue;
@@ -1446,6 +1478,25 @@ impl WatchState {
                 };
                 let fronts =
                     reconcile::reconcile_fronts(&view, &family_fronts, &endpoint_slices, node);
+                let rows: usize = fronts.values().map(|f| f.endpoints.len()).sum();
+                if svc_fronts + fronts.len() > self.front_quota.fronts
+                    || svc_rows + rows > self.front_quota.rows
+                {
+                    warnings.insert(format!(
+                        "controller: WARN service {}/{} refused: it needs {} front(s) and {} \
+                         endpoint row(s) (fronts x endpoints, per node address and port), above \
+                         its quota of {} and {}; it gets no front until it shrinks",
+                        key.namespace,
+                        key.name,
+                        svc_fronts + fronts.len(),
+                        svc_rows + rows,
+                        self.front_quota.fronts,
+                        self.front_quota.rows,
+                    ));
+                    continue;
+                }
+                svc_fronts += fronts.len();
+                svc_rows += rows;
                 for port in reconcile::ports_without_same_family_endpoint(&view, &endpoint_slices) {
                     for front_ip in &family_fronts {
                         warnings.insert(format!(
@@ -2090,6 +2141,76 @@ mod tests {
         assert!(
             state.desired(&ingress).cluster_backends.is_empty(),
             "a departed backend must leave the set so the sweep sees it go"
+        );
+    }
+
+    #[test]
+    fn an_over_quota_service_is_refused_while_other_services_still_program() {
+        // One tenant's Service with a huge endpoint list must not fill the
+        // shared front maps: every other Service's later updates would be
+        // refused as "map full" and keep serving stale backends.
+        let mut state = WatchState::default();
+        state.front_quota = FrontQuota { fronts: 4, rows: 2 };
+        for (name, port) in [("svc-small", 80), ("svc-big", 81)] {
+            state.apply_service_event(&serde_json::json!({
+                "type": "ADDED",
+                "object": {
+                    "metadata": {"namespace": "default", "name": name},
+                    "spec": {
+                        "type": "LoadBalancer",
+                        "ports": [{"port": port, "protocol": "TCP"}],
+                        "ipFamilies": ["IPv4"],
+                    },
+                },
+            }));
+        }
+        for (name, ip) in [("node-a", "10.0.0.5"), ("node-b", "10.0.0.6")] {
+            state.apply_node_event(&added(&node_obj(name, ip)));
+        }
+        state.mark_fully_listed();
+        for (svc, port, pods) in [
+            ("svc-small", 8080, vec!["10.244.0.9"]),
+            (
+                "svc-big",
+                8081,
+                vec!["10.244.0.10", "10.244.0.11", "10.244.0.12"],
+            ),
+        ] {
+            let endpoints: Vec<Value> = pods
+                .iter()
+                .map(|ip| {
+                    serde_json::json!({
+                        "addresses": [ip], "nodeName": "node-a", "conditions": {"ready": true},
+                    })
+                })
+                .collect();
+            state.apply_endpoint_slice_event(&serde_json::json!({
+                "type": "ADDED",
+                "object": {
+                    "metadata": {
+                        "namespace": "default",
+                        "name": format!("{svc}-aaaaa"),
+                        "labels": {"kubernetes.io/service-name": svc},
+                    },
+                    "ports": [{"port": port, "protocol": "TCP"}],
+                    "endpoints": endpoints,
+                },
+            }));
+        }
+
+        let desired = state.desired(&node(Ipv4Addr::new(10, 0, 0, 5)));
+        let ports: Vec<u16> = desired
+            .fronts
+            .keys()
+            .map(|k| u16::from_be(k.front_port))
+            .collect();
+        assert!(
+            ports.contains(&80),
+            "the within-quota Service must still program; got fronts on {ports:?}"
+        );
+        assert!(
+            !ports.contains(&81),
+            "the Service over its quota must get no front, got fronts on {ports:?}"
         );
     }
 
