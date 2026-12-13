@@ -1543,6 +1543,44 @@ pub fn reverse_occupant(row: &RevFlowValue) -> Option<(([u8; 16], u16), u16)> {
     }
 }
 
+/// Who holds a flow's natural reverse slot (the one keyed on its real client
+/// port), which decides whether the port memo needs consulting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NaturalReverseSlot {
+    /// A live row of this very flow (same front and original client port).
+    /// A remapped flow's row sits at its synthetic port, so the flow is
+    /// provably not remapped: no memo lookup is needed.
+    Own,
+    /// A live row of a different flow: this flow is, or must become, remapped.
+    Other,
+    /// No live row. The flow may still be remapped (its natural slot freed
+    /// since), and only the memo knows, so the memo must be consulted. LRU can
+    /// have evicted it, in which case the flow is re-probed.
+    Free,
+}
+
+/// Classifies the natural reverse slot's occupant for the flow arriving
+/// through `front` with `client_port`. A closed row counts as free
+/// (`reverse_occupant`).
+pub fn natural_reverse_slot(
+    row: Option<&RevFlowValue>,
+    front: ([u8; 16], u16),
+    client_port: u16,
+) -> NaturalReverseSlot {
+    match row.and_then(reverse_occupant) {
+        None => NaturalReverseSlot::Free,
+        Some(identity) if identity == (front, client_port) => NaturalReverseSlot::Own,
+        Some(_) => NaturalReverseSlot::Other,
+    }
+}
+
+impl NaturalReverseSlot {
+    /// Whether the memo lookup can be skipped and the natural key used as is.
+    pub fn skips_port_memo(self) -> bool {
+        matches!(self, NaturalReverseSlot::Own)
+    }
+}
+
 /// IANA dynamic/private port range (RFC 6335 SS6) -- this dataplane
 /// controls both ends of the backend<->Pod segment the remapped port is
 /// visible on, so it doesn't need to avoid the client's own ephemeral
@@ -4744,6 +4782,59 @@ mod tests {
             None,
             "a closed row lingering for retransmits must not block new connections"
         );
+    }
+
+    fn slot_row(front: ([u8; 16], u16), client_port: u16, flags: u16) -> RevFlowValue {
+        RevFlowValue {
+            ingress_node_ip: [0; 16],
+            front_ip: front.0,
+            front_port: front.1,
+            original_client_port: client_port,
+            _pad: 0,
+            flags,
+        }
+    }
+
+    #[test]
+    fn own_natural_row_skips_the_port_memo() {
+        let front = ([1; 16], 80);
+        let slot = natural_reverse_slot(Some(&slot_row(front, 1000, 0)), front, 1000);
+        assert_eq!(slot, NaturalReverseSlot::Own);
+        assert!(
+            slot.skips_port_memo(),
+            "an established flow must not pay two memo lookups per packet"
+        );
+    }
+
+    #[test]
+    fn natural_row_of_another_flow_still_consults_the_port_memo() {
+        let slot =
+            natural_reverse_slot(Some(&slot_row(([2; 16], 80), 1000, 0)), ([1; 16], 80), 1000);
+        assert_eq!(slot, NaturalReverseSlot::Other);
+        assert!(
+            !slot.skips_port_memo(),
+            "a remapped flow would be sent out on its natural port and misrouted"
+        );
+        let same_front_other_port =
+            natural_reverse_slot(Some(&slot_row(([1; 16], 80), 5000, 0)), ([1; 16], 80), 1000);
+        assert_eq!(
+            same_front_other_port,
+            NaturalReverseSlot::Other,
+            "a flow whose real port equals another flow's synthetic port must not read its row as its own"
+        );
+    }
+
+    #[test]
+    fn free_natural_slot_still_consults_the_port_memo() {
+        let front = ([1; 16], 80);
+        for row in [None, Some(slot_row(front, 1000, FLOW_FLAG_CLOSED))] {
+            let slot = natural_reverse_slot(row.as_ref(), front, 1000);
+            assert_eq!(slot, NaturalReverseSlot::Free);
+            assert!(
+                !slot.skips_port_memo(),
+                "the other occupant may have expired since the flow was remapped; skipping the memo would move it mid-connection"
+            );
+        }
     }
 
     // The live smoke's port-remap stage: front A's connection is half-closed
