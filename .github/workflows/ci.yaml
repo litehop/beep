@@ -486,7 +486,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build beep-ebpf + beep
-        run: cargo build --locked --release -p beep
+        run: cargo build --locked --release -p beep --features fault-hooks
 
       - name: Upload the loader for kernel-smoke
         continue-on-error: true
