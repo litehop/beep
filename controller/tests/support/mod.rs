@@ -153,7 +153,12 @@ impl Server {
         // The client side installs the process-default crypto provider.
         let ca = ca_cert.der().clone();
         let _ = politeia::build_ca_only_tls_connector(std::slice::from_ref(&ca)).unwrap();
-        let mut config = rustls::ServerConfig::builder()
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .unwrap()
+            .clone();
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![leaf_cert.der().clone()],
