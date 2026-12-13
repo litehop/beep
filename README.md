@@ -86,14 +86,14 @@ $ sudo ./target/release/beep \
 
 `--pod-cidr` guards against a real collision: a hostNetwork Pod's IP equals its node's IP, so that IP lives in front-IP space, not pod-IP space. If a `--fixture`'s front_ip falls inside `--pod-cidr`, the two spaces overlap, and a forward flow key can byte-collide with a reverse one. The loader checks this at startup and refuses to run if it happens.
 
-`geneve0` must exist before you run the loader, as a "collect metadata" external Geneve device:
+`geneve0` must exist before you run the loader, as a "collect metadata" external L3 Geneve device:
 
 ```console
-$ ip link add geneve0 type geneve external
+$ ip link add geneve0 type geneve external innerprotoinherit
 $ ip link set geneve0 up
 ```
 
-The loader only attaches classifiers to `geneve0` — it doesn't create the device for you.
+`innerprotoinherit` (Linux >= 5.18) drops the inner Ethernet header; without it the dataplane, which parses L3 at offset 0, drops every packet. The loader checks this, refuses to start on an Ethernet `geneve0`, and otherwise only attaches classifiers to it — it doesn't create the device for you.
 
 You need `CAP_BPF` and `CAP_NET_ADMIN` (root today, or the DaemonSet's intended capability set in later phases). On a successful run, the loader attaches all three classifiers, populates the fixture maps, and pins each link under `--pin-dir`.
 
